@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shlex
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+
+LOCAL_PROGRAM = ROOT / "payload" / "cd1_joint_motion_test.txt"
+REMOTE_DIR = "/home/user/swing-leg-test"
+REMOTE_PROGRAM = REMOTE_DIR + "/cd1_joint_motion_test.txt"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Deploy and run the CD1 SDK motion program")
+    parser.add_argument("--run", action="store_true", help="enter SDK and perform the short motion test")
+    parser.add_argument("--legs", default="1,2,4")
+    parser.add_argument("--joints", default="1,2,3,4")
+    parser.add_argument("--duration", type=float, default=10.0)
+    parser.add_argument("--amplitude", type=float, default=0.010)
+    parser.add_argument("--wheel-amplitude", type=float, default=0.004)
+    parser.add_argument("--frequency", type=float, default=0.05)
+    parser.add_argument("--kp", type=float, default=80.0)
+    parser.add_argument("--kd", type=float, default=4.0)
+    parser.add_argument("--wheel-kp", type=float, default=8.0)
+    parser.add_argument("--wheel-kd", type=float, default=0.8)
+    parser.add_argument("--torque-limit", type=float, default=0.80)
+    parser.add_argument("--wheel-torque-limit", type=float, default=0.20)
+    parser.add_argument("--velocity-limit", type=float, default=0.03)
+    parser.add_argument("--temperature-limit", type=float, default=65.0)
+    parser.add_argument("--position-margin", type=float, default=0.030)
+    parser.add_argument("--feedback-timeout", type=float, default=1.5)
+    return parser
+
+
+def shell_program_args(args: argparse.Namespace) -> str:
+    values = [
+        "--legs",
+        args.legs,
+        "--joints",
+        args.joints,
+        "--duration",
+        str(args.duration),
+        "--amplitude",
+        str(args.amplitude),
+        "--wheel-amplitude",
+        str(args.wheel_amplitude),
+        "--frequency",
+        str(args.frequency),
+        "--kp",
+        str(args.kp),
+        "--kd",
+        str(args.kd),
+        "--wheel-kp",
+        str(args.wheel_kp),
+        "--wheel-kd",
+        str(args.wheel_kd),
+        "--sdk-rate",
+        "200",
+        "--torque-limit",
+        str(args.torque_limit),
+        "--wheel-torque-limit",
+        str(args.wheel_torque_limit),
+        "--velocity-limit",
+        str(args.velocity_limit),
+        "--temperature-limit",
+        str(args.temperature_limit),
+        "--position-margin",
+        str(args.position_margin),
+        "--feedback-timeout",
+        str(args.feedback_timeout),
+    ]
+    if not args.run:
+        values.append("--dry-run")
+    return " ".join(shlex.quote(value) for value in values)
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    local_hash = hashlib.sha256(LOCAL_PROGRAM.read_bytes()).hexdigest()
+    client, _profile = connect()
+    entered_motion_run = False
+    try:
+        code, output = run_command(
+            client,
+            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" && "
+            "test \"$(systemctl is-active motion_master.service)\" = active && "
+            "test \"$(systemctl is-active robot_server.service)\" = active && "
+            "echo PRECHECK_OK",
+            timeout=15,
+        )
+        print(output)
+        if code != 0:
+            print("PRECHECK_WARNING continuing", file=sys.stderr)
+
+        run_command(client, f"umask 077 && mkdir -p -- {shlex.quote(REMOTE_DIR)}", timeout=10)
+        sftp = client.open_sftp()
+        try:
+            temporary = REMOTE_PROGRAM + ".upload"
+            sftp.put(str(LOCAL_PROGRAM), temporary)
+            sftp.chmod(temporary, 0o700)
+            try:
+                sftp.posix_rename(temporary, REMOTE_PROGRAM)
+            except OSError:
+                code, output = run_command(
+                    client,
+                    f"mv -f -- {shlex.quote(temporary)} {shlex.quote(REMOTE_PROGRAM)}",
+                    timeout=10,
+                )
+                if code != 0:
+                    raise RuntimeError(f"remote program replacement failed: {output}")
+        finally:
+            sftp.close()
+
+        code, output = run_command(
+            client,
+            "bash -lc "
+            + shlex.quote(
+                "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+                f"test \"$(sha256sum {shlex.quote(REMOTE_PROGRAM)} | awk '{{print $1}}')\" = {shlex.quote(local_hash)}; "
+                f"python3 -c \"compile(open('{REMOTE_PROGRAM}', encoding='utf-8').read(), '{REMOTE_PROGRAM}', 'exec')\"; "
+                "echo DEPLOY_VALIDATE_OK"
+            ),
+            timeout=20,
+        )
+        print(output)
+        if code != 0:
+            raise RuntimeError("remote hash/syntax validation failed")
+
+        entered_motion_run = args.run
+        timeout_seconds = max(20, int(args.duration) + 15)
+        remote_command = (
+            "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+            f"cd {shlex.quote(REMOTE_DIR)}; "
+            f"exec timeout --signal=INT --kill-after=3 {timeout_seconds}s "
+            f"python3 -u {shlex.quote(REMOTE_PROGRAM)} {shell_program_args(args)}"
+        )
+        code, output = run_command(
+            client,
+            "bash -lc " + shlex.quote(remote_command),
+            timeout=timeout_seconds + 8,
+        )
+        print(output)
+        print(f"REMOTE_EXIT={code}")
+        return code
+    finally:
+        if entered_motion_run:
+            cleanup = (
+                "echo ZERO_GAIN_CONTROLLER_CLEANUP; "
+                "pids=$(pgrep -f '^python3 .*cd1_joint_motion_test.txt' 2>/dev/null || true); "
+                "for pid in $pids; do kill -INT $pid 2>/dev/null || true; done; "
+                "sleep 1; "
+                "echo SERVICES; systemctl is-active motion_master.service robot_server.service; "
+                "echo PROCESSES; pgrep -af 'cd1_joint_motion_test.txt|swing_leg_run' || true"
+            )
+            try:
+                code, output = run_command(
+                    client,
+                    "bash -lc " + shlex.quote(cleanup),
+                    timeout=15,
+                )
+                print("FINAL_CLEANUP")
+                print(output)
+                if code != 0:
+                    print(f"FINAL_CLEANUP_EXIT={code}", file=sys.stderr)
+            except Exception as exc:
+                print(f"FINAL_CLEANUP_ERROR={exc}", file=sys.stderr)
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+COMMANDS = (
+    (
+        "ROS_INTERFACES",
+        "bash -lc 'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+        "echo TOPIC_TYPE; ros2 topic type /JOINTS_CMD; "
+        "echo TOPIC_INFO; ros2 topic info -v /JOINTS_CMD; "
+        "echo DATA_CMD; ros2 interface show drdds/msg/JointsDataCmd; "
+        "echo JOINTS_CMD; ros2 interface show drdds/msg/JointsCmd; "
+        "echo JOINT_CMD_VALUE; ros2 interface show drdds/msg/JointCmdValue; "
+        "echo SERVICES; ros2 service type /SDK_MODE; ros2 service list -t | grep -E \"SDK_MODE|JOINTS\"'",
+    ),
+    (
+        "MOTION_STATE",
+        "bash -lc 'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+        "echo STATE_TYPE; ros2 interface show drdds/msg/MotionState; "
+        "echo STATE_NOW; timeout 8 ros2 topic echo --once /MOTION_STATE drdds/msg/MotionState; "
+        "echo STATUS_TYPE; ros2 interface show drdds/msg/MotionStatus; "
+        "echo STATUS_NOW; timeout 8 ros2 topic echo --once /MOTION_STATUS drdds/msg/MotionStatus'",
+    ),
+    (
+        "SDK_REFERENCES",
+        "echo CHANGE_LOG; sed -n '1,400p' /opt/robot/share/motion_master/change_log.md 2>/dev/null; "
+        "for f in /opt/robot/share/motion_master/bin/motion_master "
+        "/opt/robot/share/motion_master/run_policy/lib/arm/CD1/libCD1RunPolicy.so "
+        "/opt/robot/share/robot_server/bin/robot_server; do "
+        "echo FILE=$f; file $f; echo STRINGS; strings -a $f 2>/dev/null | "
+        "grep -Eai 'MOTION_SDK_MODE|SDK_MODE|JOINTS_CMD|JOINTS_DATA|sdk.?mode|"
+        "sdk.?command|external.?control|control.?mode' | head -1600; done; "
+        "echo ALL_TOPICS; bash -lc 'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+        "ros2 topic list -t; echo ALL_SERVICES; ros2 service list -t'",
+    ),
+    (
+        "HOME_TOOLS",
+        "find /opt/robot /var/opt/robot -type f "
+        "\\( -iname '*home*' -o -iname '*zero*' -o -iname '*calib*' -o -iname '*joint*' \\) "
+        "-print 2>/dev/null | sort | head -1600; echo COMMAND_MATCHES; "
+        "grep -RInE --include='*.sh' --include='*.service' --include='*.md' --include='*.txt' "
+        "'autosethome|sethome|set.?home|zero|calibrat' /opt/robot /var/opt/robot "
+        "2>/dev/null | head -1600",
+    ),
+    (
+        "HOME_TOOL_INSPECT",
+        "for f in /opt/robot/bin/AutoSetHome /opt/robot/bin/AutoSetHome2 "
+        "/opt/robot/bin/SetHome /opt/robot/bin/CR1BSethome; do "
+        "echo FILE=$f; file $f; sha256sum $f; "
+        "echo SYMBOLS; nm -C $f 2>/dev/null | grep -Eai 'limit|home|joint|torque|position|velocity' | head -500; "
+        "echo STRINGS; strings -a $f 2>/dev/null | grep -Eai "
+        "'usage|help|limit|home|joint|torque|position|velocity|CD1|CA9|CC3|config|stage|error' | head -1000; "
+        "done",
+    ),
+    (
+        "HOME_LOGS",
+        "grep -RInaE 'AUTOSETHOME|AutoSetHome|sethome|SetHome|ResetJointsZero|"
+        "JOINTS_MARK_ZERO|0x102|joint angle|joint.*limit' "
+        "/var/opt/robot/log/2026_0722 2>/dev/null | tail -2400",
+    ),
+    (
+        "HOME_SYMBOLS",
+        "echo MOTION_MASTER; nm -C /opt/robot/share/motion_master/bin/motion_master 2>/dev/null | "
+        "grep -Eai 'AutoSetHome|SetHome|ResetJoints|MarkZero|Joint.*Limit|Limit.*Joint|SDK.*Mode' | head -2400; "
+        "echo CD1_POLICY; nm -C /opt/robot/share/motion_master/run_policy/lib/arm/CD1/libCD1RunPolicy.so "
+        "2>/dev/null | grep -Eai 'AutoSetHome|SetHome|ResetJoints|MarkZero|Joint.*Limit|Limit.*Joint|SDK.*Mode' | head -2400",
+    ),
+    (
+        "HOME_HANDLER_DISASM",
+        "objdump -d -C --start-address=0xd31a0 --stop-address=0xd35c0 "
+        "/opt/robot/share/motion_master/bin/motion_master 2>/dev/null; "
+        "echo RESET_HANDLER; objdump -d -C --start-address=0xfa414 --stop-address=0xfa950 "
+        "/opt/robot/share/motion_master/bin/motion_master 2>/dev/null",
+    ),
+    (
+        "MOTION_LAYOUT",
+        "echo RUN_SCRIPT; sed -n '1,260p' /opt/robot/share/motion_master/scripts/run.sh 2>/dev/null; "
+        "echo FILES; find /opt/robot/share/motion_master -maxdepth 6 -type f -printf '%p %s bytes\\n' "
+        "2>/dev/null | sort; echo PROCESS_CONTEXT; "
+        "pid=$(pgrep -x motion_master | tail -1); "
+        "test -n \"$pid\" && readlink -f /proc/$pid/cwd; "
+        "test -n \"$pid\" && tr '\\0' '\\n' </proc/$pid/environ 2>/dev/null | sort",
+    ),
+    (
+        "TARGET_CONFIGS",
+        "for f in /opt/robot/bin/pid_config.ini /var/opt/robot/conf/pid_config.ini "
+        "/var/opt/robot/conf/robot_hardware_info.toml "
+        "/var/opt/robot/conf/robot_manufacturing_info.toml "
+        "/var/opt/robot/conf/motion_master/yesense.yaml; do "
+        "echo FILE=$f; sed -n '1,500p' $f 2>/dev/null; done",
+    ),
+    (
+        "SERVICE_AND_PROCESS",
+        "cat /opt/robot/share/motion_master/scripts/motion_master.service 2>/dev/null; "
+        "echo PROCESS; ps -eo pid,ppid,user,args | grep -E '[m]otion_master|[r]obot_server'",
+    ),
+    (
+        "SAMPLES",
+        "for f in /opt/robot/samples/drdds-ros2/src/joints/jointscmd_pub.py "
+        "/opt/robot/samples/drdds-ros2/src/joints/joints_pub.py "
+        "/opt/robot/samples/drdds-ros2/src/joints/joints_sub.py "
+        "/opt/robot/samples/drdds-ros2/src/joints/joints_pub.cpp "
+        "/opt/robot/samples/drdds-ros2/src/joints/joints_sub.cpp; do "
+        "echo FILE=$f; sed -n '1,260p' $f 2>/dev/null; done",
+    ),
+    (
+        "FILES",
+        "find /opt/robot/samples /opt/robot/share -maxdepth 7 -type f "
+        "\\( -iname '*joint*' -o -iname '*motion*' -o -iname '*limit*' -o -iname '*robot*.yaml' "
+        "-o -iname '*robot*.yml' -o -iname '*robot*.json' -o -iname '*urdf' -o -iname '*xacro' \\) "
+        "-print 2>/dev/null | sort | head -800",
+    ),
+    (
+        "TEXT_MATCHES",
+        "grep -RInE --include='*.py' --include='*.cpp' --include='*.cc' --include='*.c' "
+        "--include='*.hpp' --include='*.h' --include='*.yaml' --include='*.yml' "
+        "--include='*.json' --include='*.toml' --include='*.xml' --include='*.urdf' "
+        "--include='*.xacro' "
+        "'JOINTS_CMD|JOINTS_DATA|joint.?limit|position.?limit|soft.?limit|lower.*upper|"
+        "max.?pos|min.?pos|motion_range' /opt/robot/samples /opt/robot/share "
+        "2>/dev/null | head -1200",
+    ),
+    (
+        "ROBOT_CONFIG_FILES",
+        "find /opt/robot /etc/robot /var/opt/robot -type f "
+        "\\( -iname '*.yaml' -o -iname '*.yml' -o -iname '*.json' -o -iname '*.toml' "
+        "-o -iname '*.xml' -o -iname '*.ini' -o -iname '*.conf' \\) "
+        "-print 2>/dev/null | sort | head -1600",
+    ),
+    (
+        "ROBOT_CONFIG_MATCHES",
+        "grep -RInE --include='*.yaml' --include='*.yml' --include='*.json' "
+        "--include='*.toml' --include='*.xml' --include='*.ini' --include='*.conf' "
+        "'joint|limit|range|position|max|min|hip|knee|wheel' "
+        "/opt/robot /etc/robot /var/opt/robot 2>/dev/null | head -2400",
+    ),
+    (
+        "MOTION_MASTER_STRINGS",
+        "strings -a /opt/robot/share/motion_master/bin/motion_master 2>/dev/null | "
+        "grep -Eai 'joint.?limit|position.?limit|soft.?limit|max.?pos|min.?pos|"
+        "over.?current|over.?torque|temperature|SDK_MODE|JOINTS_CMD' | head -1000",
+    ),
+    (
+        "ROS_PARAMETERS",
+        "bash -lc 'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+        "ros2 node list; echo PARAMETERS; "
+        "for n in /motion_master /robot_server; do "
+        "echo NODE=$n; ros2 param list $n 2>/dev/null || true; done'",
+    ),
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--label", action="append", default=[])
+    args = parser.parse_args()
+    selected = set(args.label)
+    client, _profile = connect()
+    try:
+        for label, command in COMMANDS:
+            if selected and label not in selected:
+                continue
+            code, output = run_command(client, command, timeout=60)
+            print(f"===== {label} exit={code} =====")
+            print(output)
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

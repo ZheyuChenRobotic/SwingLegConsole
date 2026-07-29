@@ -1,0 +1,100 @@
+import hashlib
+import shlex
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command, sudo_script
+
+
+BINARY = ROOT.parent / "swing-leg-test-260603" / "swing_leg_run"
+CONFIG = ROOT / "payload" / "cd1_direct_test_config.txt"
+FEEDBACK_WATCH = ROOT / "payload" / "cd1_joint_feedback_watch.txt"
+REMOTE_DIR = "/home/user/swing-leg-test-direct"
+
+
+client, profile = connect()
+try:
+    code, output = run_command(
+        client,
+        "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" && "
+        "test \"$(systemctl is-active motion_master.service)\" = active && "
+        "test \"$(systemctl is-active robot_server.service)\" = active && "
+        "echo PRECHECK_OK",
+        timeout=15,
+    )
+    print(output)
+    if code != 0:
+        raise RuntimeError("precheck failed")
+
+    code, output = run_command(
+        client, f"umask 077 && mkdir -p -- {shlex.quote(REMOTE_DIR)}", timeout=10
+    )
+    if code != 0:
+        raise RuntimeError(output)
+    sftp = client.open_sftp()
+    try:
+        sftp.put(str(BINARY), REMOTE_DIR + "/swing_leg_run")
+        sftp.put(str(CONFIG), REMOTE_DIR + "/swing_leg_run.ini")
+        sftp.put(str(FEEDBACK_WATCH), REMOTE_DIR + "/cd1_joint_feedback_watch.txt")
+        sftp.chmod(REMOTE_DIR + "/swing_leg_run", 0o700)
+        sftp.chmod(REMOTE_DIR + "/swing_leg_run.ini", 0o600)
+        sftp.chmod(REMOTE_DIR + "/cd1_joint_feedback_watch.txt", 0o600)
+    finally:
+        sftp.close()
+
+    expected_hash = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    code, output = run_command(
+        client,
+        f"cd {shlex.quote(REMOTE_DIR)} && "
+        f"test \"$(sha256sum swing_leg_run | awk '{{print $1}}')\" = {shlex.quote(expected_hash)} && "
+        "echo CONFIG && cat swing_leg_run.ini && echo DEPENDENCIES && ldd ./swing_leg_run",
+        timeout=20,
+    )
+    print(output)
+    if code != 0 or "not found" in output.lower():
+        raise RuntimeError("deploy validation failed")
+
+    monitored_command = (
+        "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+        f"cd {shlex.quote(REMOTE_DIR)}; "
+        "python3 -u ./cd1_joint_feedback_watch.txt --duration 16 & monitor=$!; "
+        "sleep 0.5; set +e; "
+        "sudo -n timeout --signal=INT --kill-after=1 14s stdbuf -oL -eL ./swing_leg_run 2>&1; "
+        "run_rc=$?; wait $monitor; exit $run_rc"
+    )
+    code, output = sudo_script(
+        client,
+        profile,
+        "bash -lc " + shlex.quote(monitored_command),
+        timeout=30,
+    )
+    print("===== FOURTEEN_SECOND_MOTION_TEST =====")
+    print(output)
+    print(f"STARTUP_EXIT={code}")
+
+    code, output = run_command(
+        client,
+        "echo PROCESSES; pgrep -af swing_leg_run || true; "
+        "echo SERVICES; systemctl is-active motion_master.service robot_server.service; "
+        "echo LOG; tail -80 /home/user/2026_0722/Joints_test.2026_0722.log 2>/dev/null || true",
+        timeout=20,
+    )
+    print(output)
+finally:
+    try:
+        sudo_script(
+            client,
+            profile,
+            "pids=$(pgrep -x swing_leg_run 2>/dev/null || true); "
+            "for pid in $pids; do sudo -n kill -INT $pid 2>/dev/null || true; done; "
+            "sleep 1; pgrep -af swing_leg_run || true; "
+            "systemctl is-active motion_master.service robot_server.service",
+            timeout=15,
+        )
+    finally:
+        client.close()

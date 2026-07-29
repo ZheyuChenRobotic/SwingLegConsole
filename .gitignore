@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Build and packaged output
+.build/
+build/
+dist/
+dist_*/
+*.spec
+
+# Local device/runtime state
+.runtime*/
+run_logs/
+known_hosts
+*.log
+*.pid
+
+# Editors and Windows
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini

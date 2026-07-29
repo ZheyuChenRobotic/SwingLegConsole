@@ -1,0 +1,43 @@
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+
+COMMANDS = (
+    "bash -lc 'source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+    "ros2 service type /JOINTS/POWER; ros2 interface show drdds/srv/StdSrvInt32'",
+    "grep -RInE --exclude='*.so*' 'JOINTS/POWER|JOINTS_POWER|joints.power' "
+    "/opt/robot/share /opt/robot/samples 2>/dev/null | head -300",
+    "ps -eo pid,ppid,user,args | grep -Ei '[d]eviceCtrl|[b]attery_node|[r]obot_server'",
+    "find /opt/robot/share -maxdepth 5 -type f "
+    "\\( -iname '*device*' -o -iname '*power*' -o -iname '*battery*' \\) "
+    "-print 2>/dev/null | sort | head -400",
+    "exe=/opt/robot/share/robot_drivers/bin/deviceCtrl_node; "
+    "echo FILE; file $exe; echo SYMBOLS; nm -S -C $exe 2>/dev/null | "
+    "grep -Ei 'joint|power|StdSrvInt32' | head -800; echo STRINGS; "
+    "strings -a -t x $exe 2>/dev/null | grep -Ei 'JOINTS/POWER|joint|power' | head -800",
+    "systemctl list-units --type=service --all --no-pager | grep -Ei 'device|battery|driver'; "
+    "systemctl list-unit-files --type=service --no-pager | grep -Ei 'device|battery|driver'",
+    "grep -RInaE 'JOINTS/POWER|JOINTS_POWER|joint.*power|power.*joint' "
+    "/var/opt/robot/log/2026_0722 /opt/robot/samples 2>/dev/null | tail -500",
+    "journalctl -u deviceCtrl_node.service --no-pager -o cat 2>/dev/null | "
+    "grep -Eai 'joint|power|service|command' | tail -500",
+    "grep -RInE --include='*.py' --include='*.cpp' --include='*.hpp' --include='*.md' "
+    "'StdSrvInt32|command[[:space:]]*=[[:space:]]*[01]' /opt/robot/samples 2>/dev/null | head -1000",
+)
+
+
+client, _profile = connect()
+try:
+    for command in COMMANDS:
+        code, output = run_command(client, command, timeout=40)
+        print(f"===== exit={code} =====")
+        print(output)
+finally:
+    client.close()

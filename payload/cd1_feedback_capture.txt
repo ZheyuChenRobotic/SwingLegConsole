@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+import argparse
+import math
+import time
+
+import rclpy
+from drdds.msg import JointsData
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+
+class Capture(Node):
+    def __init__(self) -> None:
+        super().__init__("cd1_feedback_capture")
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=20,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.create_subscription(JointsData, "/JOINTS_DATA", self.on_data, qos)
+        self.create_subscription(JointsData, "/JOINTS_DATA_10HZ", self.on_data, qos)
+        self.minimum = [math.inf] * 16
+        self.maximum = [-math.inf] * 16
+        self.torque_max = [0.0] * 16
+        self.velocity_max = [0.0] * 16
+        self.frames = 0
+        self.started = time.monotonic()
+
+    def on_data(self, message: JointsData) -> None:
+        joints = message.data.joints_data
+        if len(joints) != 16:
+            return
+        for index, joint in enumerate(joints):
+            position = float(joint.position)
+            velocity = float(joint.velocity)
+            torque = float(joint.torque)
+            if math.isfinite(position):
+                self.minimum[index] = min(self.minimum[index], position)
+                self.maximum[index] = max(self.maximum[index], position)
+            if math.isfinite(velocity):
+                self.velocity_max[index] = max(self.velocity_max[index], abs(velocity))
+            if math.isfinite(torque):
+                self.torque_max[index] = max(self.torque_max[index], abs(torque))
+        self.frames += 1
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--duration", type=float, default=30.0)
+args = parser.parse_args()
+rclpy.init()
+node = Capture()
+deadline = time.monotonic() + args.duration
+try:
+    while rclpy.ok() and time.monotonic() < deadline:
+        rclpy.spin_once(node, timeout_sec=0.05)
+    print(f"CAPTURE_FRAMES={node.frames}", flush=True)
+    for index in range(16):
+        if not math.isfinite(node.minimum[index]):
+            continue
+        print(
+            f"CAPTURE_RESULT leg={index // 4 + 1} joint={index % 4 + 1} "
+            f"min={node.minimum[index]:.6f} max={node.maximum[index]:.6f} "
+            f"range={node.maximum[index] - node.minimum[index]:.6f} "
+            f"torque_abs_max={node.torque_max[index]:.6f} "
+            f"velocity_abs_max={node.velocity_max[index]:.6f}",
+            flush=True,
+        )
+finally:
+    node.destroy_node()
+    rclpy.shutdown()

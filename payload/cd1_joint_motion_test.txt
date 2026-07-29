@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import queue
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass
+
+import rclpy
+from drdds.msg import JointsData, JointsDataCmd
+from drdds.srv import StdSrvInt32
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+
+JOINT_COUNT = 16
+JOINTS_PER_LEG = 4
+PREVIOUSLY_FAULTY_JOINT_INDEX = 8
+PUBLISH_PERIOD = 0.005
+RETURN_DURATION = 2.0
+SDK_ENTRY_PRELOAD_SECONDS = 0.35
+SDK_ENTRY_SETTLE_SECONDS = 0.75
+SDK_ENTRY_MOVEMENT_LIMIT = 0.020
+
+
+@dataclass(frozen=True)
+class MotionConfig:
+    legs: tuple[int, ...]
+    joints: tuple[int, ...]
+    amplitude: float
+    wheel_amplitude: float
+    frequency: float
+    duration: float
+    kp: float
+    kd: float
+    wheel_kp: float
+    wheel_kd: float
+    sdk_rate: int
+    torque_limit: float
+    wheel_torque_limit: float
+    velocity_limit: float
+    temperature_limit: float
+    position_margin: float
+    feedback_timeout: float
+
+
+def parse_selection(value: str, *, upper: int, label: str) -> tuple[int, ...]:
+    try:
+        items = tuple(sorted({int(part.strip()) for part in value.split(",") if part.strip()}))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{label} must be comma-separated integers") from exc
+    if not items or any(item < 1 or item > upper for item in items):
+        raise argparse.ArgumentTypeError(f"{label} must be within 1..{upper}")
+    return items
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CD1 joint motion test through motion_master SDK")
+    parser.add_argument("--legs", default="1,2,4", help="selected legs, e.g. 1 or 1,2,4")
+    parser.add_argument("--joints", default="1,2,3,4", help="swinging joints on each selected leg")
+    parser.add_argument("--amplitude", type=float, default=0.010, help="joint 1-3 amplitude in rad")
+    parser.add_argument("--wheel-amplitude", type=float, default=0.004, help="joint 4 amplitude in rad")
+    parser.add_argument("--frequency", type=float, default=0.05, help="swing frequency in Hz")
+    parser.add_argument("--duration", type=float, default=10.0, help="motion duration in seconds")
+    parser.add_argument("--kp", type=float, default=80.0)
+    parser.add_argument("--kd", type=float, default=4.0)
+    parser.add_argument("--wheel-kp", type=float, default=8.0)
+    parser.add_argument("--wheel-kd", type=float, default=0.8)
+    parser.add_argument("--sdk-rate", type=int, default=200, help="requested JOINTS_DATA rate, 1..200")
+    parser.add_argument("--torque-limit", type=float, default=3.0, help="body-joint feedback warning threshold in Nm")
+    parser.add_argument("--wheel-torque-limit", type=float, default=2.0, help="wheel-joint feedback warning threshold in Nm")
+    parser.add_argument("--velocity-limit", type=float, default=0.03, help="feedback warning threshold in rad/s")
+    parser.add_argument("--temperature-limit", type=float, default=65.0, help="motor/driver warning threshold in C")
+    parser.add_argument("--position-margin", type=float, default=0.030, help="allowed feedback overshoot beyond command amplitude")
+    parser.add_argument("--feedback-timeout", type=float, default=1.5, help="maximum continuous feedback gap in seconds")
+    parser.add_argument("--dry-run", action="store_true", help="read and validate feedback only")
+    parser.add_argument("--server", action="store_true", help="keep one ROS node alive and accept JSON commands on stdin")
+    return parser
+
+
+def validate_args(args: argparse.Namespace) -> MotionConfig:
+    legs = parse_selection(args.legs, upper=4, label="legs")
+    joints = parse_selection(args.joints, upper=4, label="joints")
+    if not 0.001 <= args.amplitude <= 0.10:
+        raise ValueError("amplitude must be within 0.001..0.10 rad")
+    if not 0.001 <= args.wheel_amplitude <= 0.20:
+        raise ValueError("wheel amplitude must be within 0.001..0.20 rad")
+    if not 0.05 <= args.frequency <= 0.50:
+        raise ValueError("frequency must be within 0.05..0.50 Hz")
+    if not 1.0 <= args.duration <= 15.0:
+        raise ValueError("duration must be within 1..15 seconds")
+    if not 0.0 <= args.kp <= 180.0 or not 0.0 <= args.kd <= 12.0:
+        raise ValueError("body gains are outside the test limit")
+    if not 0.0 <= args.wheel_kp <= 30.0 or not 0.0 <= args.wheel_kd <= 3.0:
+        raise ValueError("wheel gains are outside the test limit")
+    if not 1 <= args.sdk_rate <= 200:
+        raise ValueError("sdk-rate must be within 1..200")
+    if not 0.05 <= args.torque_limit <= 20.0:
+        raise ValueError("torque-limit must be within 0.05..20.0 Nm")
+    if not 0.05 <= args.wheel_torque_limit <= 20.0:
+        raise ValueError("wheel-torque-limit must be within 0.05..20.0 Nm")
+    if not 0.01 <= args.velocity_limit <= 1.0:
+        raise ValueError("velocity-limit must be within 0.01..1.0 rad/s")
+    if not 45.0 <= args.temperature_limit <= 75.0:
+        raise ValueError("temperature-limit must be within 45..75 C")
+    if not 0.005 <= args.position_margin <= 0.10:
+        raise ValueError("position-margin must be within 0.005..0.10 rad")
+    if not 0.3 <= args.feedback_timeout <= 5.0:
+        raise ValueError("feedback-timeout must be within 0.3..5.0 seconds")
+    return MotionConfig(
+        legs=legs,
+        joints=joints,
+        amplitude=args.amplitude,
+        wheel_amplitude=args.wheel_amplitude,
+        frequency=args.frequency,
+        duration=args.duration,
+        kp=args.kp,
+        kd=args.kd,
+        wheel_kp=args.wheel_kp,
+        wheel_kd=args.wheel_kd,
+        sdk_rate=args.sdk_rate,
+        torque_limit=args.torque_limit,
+        wheel_torque_limit=args.wheel_torque_limit,
+        velocity_limit=args.velocity_limit,
+        temperature_limit=args.temperature_limit,
+        position_margin=args.position_margin,
+        feedback_timeout=args.feedback_timeout,
+    )
+
+
+class CD1JointMotion(Node):
+    def __init__(self, config: MotionConfig):
+        super().__init__("cd1_joint_motion_test")
+        self.config = config
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.publisher = self.create_publisher(JointsDataCmd, "/JOINTS_CMD", qos)
+        self.primary_feedback_time = 0.0
+        self.subscription = self.create_subscription(
+            JointsData, "/JOINTS_DATA", self._on_primary_feedback, qos
+        )
+        self.subscription_10hz = self.create_subscription(
+            JointsData, "/JOINTS_DATA_10HZ", self._on_10hz_feedback, qos
+        )
+        self.sdk_client = self.create_client(StdSrvInt32, "/SDK_MODE")
+        self.power_client = self.create_client(StdSrvInt32, "/JOINTS/POWER")
+        self.sdk_owned = False
+        self.entry_reference: list[float] | None = None
+        self.entry_max_deviation = [0.0] * JOINT_COUNT
+        self.timer = self.create_timer(PUBLISH_PERIOD, self._publish_command)
+        self.latest_positions: list[float] | None = None
+        self.base_positions: list[float] | None = None
+        self.feedback_frames = 0
+        self.latest_feedback_time = 0.0
+        self.phase = "idle"
+        self.phase_started = time.monotonic()
+        self.selected_indices = tuple(
+            (leg - 1) * JOINTS_PER_LEG + (joint - 1)
+            for leg in config.legs
+            for joint in config.joints
+        )
+        self.measured_min = {index: math.inf for index in self.selected_indices}
+        self.measured_max = {index: -math.inf for index in self.selected_indices}
+        self.last_publish_time = 0.0
+        self.published_frames = 0
+        self.abort_reason: str | None = None
+        self.invalid_indices: set[int] = set()
+        self.feedback_timeout_active = False
+        self.position_min = [math.inf] * JOINT_COUNT
+        self.position_max = [-math.inf] * JOINT_COUNT
+        self.motion_position_min = [math.inf] * JOINT_COUNT
+        self.motion_position_max = [-math.inf] * JOINT_COUNT
+        self.torque_abs_max = [0.0] * JOINT_COUNT
+        self.velocity_abs_max = [0.0] * JOINT_COUNT
+        self.motion_temp_max = [-math.inf] * JOINT_COUNT
+        self.driver_temp_max = [-math.inf] * JOINT_COUNT
+        self.latest_status = [0] * JOINT_COUNT
+        self.current_wave = 0.0
+        self.return_start_wave = 0.0
+        self.entry_reference = None
+        self.entry_max_deviation = [0.0] * JOINT_COUNT
+        self.position_min = [math.inf] * JOINT_COUNT
+        self.position_max = [-math.inf] * JOINT_COUNT
+        self.motion_position_min = [math.inf] * JOINT_COUNT
+        self.motion_position_max = [-math.inf] * JOINT_COUNT
+        self.torque_abs_max = [0.0] * JOINT_COUNT
+        self.velocity_abs_max = [0.0] * JOINT_COUNT
+        self.motion_temp_max = [-math.inf] * JOINT_COUNT
+        self.driver_temp_max = [-math.inf] * JOINT_COUNT
+        self.latest_torque = [0.0] * JOINT_COUNT
+        self.latest_velocity = [0.0] * JOINT_COUNT
+        self.motion_torque_abs_max = {index: 0.0 for index in self.selected_indices}
+        self.motion_velocity_abs_max = {index: 0.0 for index in self.selected_indices}
+        self.motion_tracking_error_max = {index: 0.0 for index in self.selected_indices}
+        self.monitor_warnings: set[tuple[str, int]] = set()
+        self.last_live_log_time = 0.0
+
+    def configure(self, config: MotionConfig) -> None:
+        self.config = config
+        self.selected_indices = tuple(
+            (leg - 1) * JOINTS_PER_LEG + (joint - 1)
+            for leg in config.legs
+            for joint in config.joints
+        )
+        self.abort_reason = None
+        self.invalid_indices = set()
+        self.feedback_timeout_active = False
+        self.current_wave = 0.0
+        self.return_start_wave = 0.0
+        self.measured_min = {index: math.inf for index in self.selected_indices}
+        self.measured_max = {index: -math.inf for index in self.selected_indices}
+        self.motion_torque_abs_max = {index: 0.0 for index in self.selected_indices}
+        self.motion_velocity_abs_max = {index: 0.0 for index in self.selected_indices}
+        self.motion_tracking_error_max = {index: 0.0 for index in self.selected_indices}
+        self.monitor_warnings = set()
+        self.last_live_log_time = 0.0
+        if self.latest_positions is None:
+            self.base_positions = None
+            self.set_phase("idle")
+        else:
+            refreshed = list(self.latest_positions)
+            self.invalid_indices = {
+                index for index, value in enumerate(refreshed) if not math.isfinite(value)
+            }
+            for index in self.invalid_indices:
+                refreshed[index] = 0.0
+            self.base_positions = refreshed
+            self.set_phase("hold")
+
+    def _on_primary_feedback(self, msg: JointsData) -> None:
+        self.primary_feedback_time = time.monotonic()
+        self._on_feedback(msg)
+
+    def _on_10hz_feedback(self, msg: JointsData) -> None:
+        # Prefer the requested high-rate SDK stream.  Fall back to the permanent
+        # 10 Hz stream only when the primary stream is absent, never mix both.
+        if time.monotonic() - self.primary_feedback_time > 0.20:
+            self._on_feedback(msg)
+
+    def _on_feedback(self, msg: JointsData) -> None:
+        joints = msg.data.joints_data
+        if len(joints) != JOINT_COUNT:
+            return
+        positions = [float(joint.position) for joint in joints]
+        if not any(math.isfinite(value) for value in positions):
+            return
+        self.latest_positions = positions
+        self.latest_feedback_time = time.monotonic()
+        self.feedback_frames += 1
+        for index, joint in enumerate(joints):
+            position = positions[index]
+            torque = float(joint.torque)
+            velocity = float(joint.velocity)
+            motion_temp = float(joint.motion_temp)
+            driver_temp = float(joint.driver_temp)
+            if math.isfinite(position):
+                self.position_min[index] = min(self.position_min[index], position)
+                self.position_max[index] = max(self.position_max[index], position)
+            if math.isfinite(torque):
+                self.latest_torque[index] = torque
+                self.torque_abs_max[index] = max(self.torque_abs_max[index], abs(torque))
+            if math.isfinite(velocity):
+                self.latest_velocity[index] = velocity
+                self.velocity_abs_max[index] = max(self.velocity_abs_max[index], abs(velocity))
+            if math.isfinite(motion_temp):
+                self.motion_temp_max[index] = max(self.motion_temp_max[index], motion_temp)
+            if math.isfinite(driver_temp):
+                self.driver_temp_max[index] = max(self.driver_temp_max[index], driver_temp)
+            self.latest_status[index] = int(joint.status_word)
+        if self.phase in ("hold", "motion", "return") and self.base_positions is not None:
+            self._observe_selected_feedback(joints)
+        if self.phase == "motion":
+            for index, value in enumerate(positions):
+                if not math.isfinite(value):
+                    continue
+                self.motion_position_min[index] = min(self.motion_position_min[index], value)
+                self.motion_position_max[index] = max(self.motion_position_max[index], value)
+            for index in self.selected_indices:
+                value = positions[index]
+                if not math.isfinite(value):
+                    continue
+                self.measured_min[index] = min(self.measured_min[index], value)
+                self.measured_max[index] = max(self.measured_max[index], value)
+        if self.phase == "entry" and self.entry_reference is not None:
+            for index, value in enumerate(positions):
+                reference = self.entry_reference[index]
+                if math.isfinite(value) and math.isfinite(reference):
+                    self.entry_max_deviation[index] = max(
+                        self.entry_max_deviation[index], abs(value - reference)
+                    )
+        if self.phase in ("motion", "return") and self.base_positions is not None:
+            now = time.monotonic()
+            live_rows = []
+            for index in self.selected_indices:
+                if not math.isfinite(positions[index]):
+                    continue
+                within_leg = index % JOINTS_PER_LEG + 1
+                amplitude = self.config.wheel_amplitude if within_leg == 4 else self.config.amplitude
+                target = self.base_positions[index] + amplitude * self.current_wave
+                tracking_error = abs(positions[index] - target)
+                self.motion_torque_abs_max[index] = max(
+                    self.motion_torque_abs_max[index], abs(self.latest_torque[index])
+                )
+                self.motion_velocity_abs_max[index] = max(
+                    self.motion_velocity_abs_max[index], abs(self.latest_velocity[index])
+                )
+                self.motion_tracking_error_max[index] = max(
+                    self.motion_tracking_error_max[index], tracking_error
+                )
+                if now - self.last_live_log_time >= 0.5:
+                    live_rows.append(
+                        f"leg={index // JOINTS_PER_LEG + 1} joint={within_leg} "
+                        f"target={target:.6f} actual={positions[index]:.6f} "
+                        f"error={tracking_error:.6f}rad torque={self.latest_torque[index]:.6f}Nm "
+                        f"velocity={self.latest_velocity[index]:.6f}rad/s"
+                    )
+            if live_rows:
+                print("LIVE " + " | ".join(live_rows), flush=True)
+                self.last_live_log_time = now
+
+    def _observe_selected_feedback(self, joints: object) -> None:
+        for index in self.selected_indices:
+            joint = joints[index]
+            within_leg = (index % JOINTS_PER_LEG) + 1
+            is_wheel = within_leg == 4
+            torque_limit = self.config.wheel_torque_limit if is_wheel else self.config.torque_limit
+            torque = abs(float(joint.torque))
+            velocity = abs(float(joint.velocity))
+            motor_temp = float(joint.motion_temp)
+            driver_temp = float(joint.driver_temp)
+            observations = (
+                ("torque", torque, torque_limit, "Nm"),
+                ("velocity", velocity, self.config.velocity_limit, "rad/s"),
+                ("motor_temp", motor_temp, self.config.temperature_limit, "C"),
+                ("driver_temp", driver_temp, self.config.temperature_limit, "C"),
+            )
+            for kind, value, threshold, unit in observations:
+                key = (kind, index)
+                if (
+                    key not in self.monitor_warnings
+                    and math.isfinite(value)
+                    and value > threshold
+                ):
+                    self.monitor_warnings.add(key)
+                    print(
+                        f"MONITOR_WARNING kind={kind} leg={index // 4 + 1} "
+                        f"joint={within_leg} value={value:.6f}{unit} "
+                        f"threshold={threshold:.6f}{unit}",
+                        flush=True,
+                    )
+
+    def feedback_ready(self) -> bool:
+        return (
+            self.latest_positions is not None
+            and self.feedback_frames >= 1
+            and all(math.isfinite(self.latest_positions[index]) for index in self.selected_indices)
+        )
+
+    def capture_base(self) -> list[float]:
+        if self.latest_positions is None:
+            raise RuntimeError("no joint feedback")
+        base = list(self.latest_positions)
+        self.invalid_indices = {
+            index
+            for index, value in enumerate(base)
+            if not math.isfinite(value)
+        }
+        selected_invalid = sorted(set(self.selected_indices) & self.invalid_indices)
+        if selected_invalid:
+            raise RuntimeError(
+                "selected joint feedback is not finite: "
+                + ",".join(str(index + 1) for index in selected_invalid)
+            )
+        for index in self.invalid_indices:
+            base[index] = 0.0
+        self.base_positions = base
+        self.set_phase("hold")
+        return base
+
+    def set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self.phase_started = time.monotonic()
+        if phase == "motion":
+            self.motion_position_min = [math.inf] * JOINT_COUNT
+            self.motion_position_max = [-math.inf] * JOINT_COUNT
+            self.measured_min = {index: math.inf for index in self.selected_indices}
+            self.measured_max = {index: -math.inf for index in self.selected_indices}
+            self.motion_torque_abs_max = {index: 0.0 for index in self.selected_indices}
+            self.motion_velocity_abs_max = {index: 0.0 for index in self.selected_indices}
+            self.motion_tracking_error_max = {index: 0.0 for index in self.selected_indices}
+            self.monitor_warnings = set()
+            self.last_live_log_time = 0.0
+
+    def begin_return(self) -> None:
+        self.return_start_wave = self.current_wave
+        self.set_phase("return")
+
+    def begin_sdk_entry_guard(self) -> None:
+        if self.latest_positions is None:
+            raise RuntimeError("no joint feedback before SDK entry")
+        reference = list(self.latest_positions)
+        if not all(math.isfinite(value) for value in reference):
+            raise RuntimeError("non-finite joint feedback before SDK entry")
+        self.entry_reference = reference
+        self.entry_max_deviation = [0.0] * JOINT_COUNT
+        self.base_positions = list(reference)
+        self.invalid_indices = set()
+        self.set_phase("entry")
+
+    def sdk_entry_report(self) -> list[tuple[int, float]]:
+        return list(enumerate(self.entry_max_deviation))
+
+    def _publish_command(self) -> None:
+        if self.base_positions is None or self.phase == "idle":
+            return
+        msg = JointsDataCmd()
+        msg.header.frame_id = self.published_frames
+        msg.header.stamp = self.get_clock().now().to_msg()
+        elapsed = time.monotonic() - self.phase_started
+        omega = 2.0 * math.pi * self.config.frequency
+        if self.phase == "motion":
+            wave = math.sin(omega * elapsed)
+            wave_velocity = omega * math.cos(omega * elapsed)
+        elif self.phase == "return":
+            progress = min(1.0, elapsed / RETURN_DURATION)
+            scale = 0.5 * (1.0 + math.cos(math.pi * progress))
+            scale_velocity = -0.5 * math.pi / RETURN_DURATION * math.sin(math.pi * progress)
+            wave = self.return_start_wave * scale
+            wave_velocity = self.return_start_wave * scale_velocity
+        else:
+            wave = 0.0
+            wave_velocity = 0.0
+        self.current_wave = wave
+
+        for index, joint in enumerate(msg.data.joints_data):
+            joint.data_id = index
+            joint.control_word = 1
+            joint.torque = 0.0
+            if self.phase in ("release", "entry"):
+                joint.position = 0.0
+                joint.velocity = 0.0
+                joint.kp = 0.0
+                joint.kd = 0.0
+                continue
+            if index in self.invalid_indices:
+                joint.position = 0.0
+                joint.velocity = 0.0
+                joint.kp = 0.0
+                joint.kd = 0.0
+                continue
+
+            within_leg = (index % JOINTS_PER_LEG) + 1
+            is_wheel = within_leg == 4
+            selected = index in self.selected_indices
+            live_position = (
+                self.latest_positions[index]
+                if self.latest_positions is not None
+                and math.isfinite(self.latest_positions[index])
+                else self.base_positions[index]
+            )
+            joint.position = self.base_positions[index] if selected else live_position
+            joint.velocity = 0.0
+            if not selected:
+                joint.kp = 0.0
+                joint.kd = 0.0
+                continue
+            if is_wheel:
+                joint.kp = self.config.wheel_kp
+                joint.kd = self.config.wheel_kd
+            else:
+                joint.kp = self.config.kp
+                joint.kd = self.config.kd
+            if selected and self.phase in ("motion", "return"):
+                amplitude = self.config.wheel_amplitude if is_wheel else self.config.amplitude
+                joint.position += amplitude * wave
+                joint.velocity = amplitude * wave_velocity
+
+        self.publisher.publish(msg)
+        self.published_frames += 1
+        self.last_publish_time = time.monotonic()
+
+    def wait_for_feedback(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while rclpy.ok() and time.monotonic() < deadline and not self.feedback_ready():
+            rclpy.spin_once(self, timeout_sec=0.1)
+        if not self.feedback_ready():
+            raise RuntimeError("timed out waiting for /JOINTS_DATA")
+
+    def run_for(self, duration: float, stop_event: threading.Event | None = None) -> None:
+        deadline = time.monotonic() + duration
+        while rclpy.ok() and time.monotonic() < deadline and not self.abort_reason:
+            if stop_event is not None and stop_event.is_set():
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.05, max(0.0, deadline - time.monotonic())))
+            if (
+                self.feedback_timeout_active
+                and self.latest_feedback_time
+                and time.monotonic() - self.latest_feedback_time > self.config.feedback_timeout
+            ):
+                self.abort_reason = f"feedback timeout >{self.config.feedback_timeout:.2f}s"
+                self.phase = "hold"
+
+    def require_safe(self) -> None:
+        if self.abort_reason:
+            raise RuntimeError(f"SAFETY_ABORT {self.abort_reason}")
+
+    def feedback_report(self) -> list[str]:
+        report = []
+        for index in range(JOINT_COUNT):
+            if not math.isfinite(self.position_min[index]) or not math.isfinite(self.position_max[index]):
+                continue
+            leg = index // JOINTS_PER_LEG + 1
+            joint = index % JOINTS_PER_LEG + 1
+            report.append(
+                f"BASELINE leg={leg} joint={joint} status={self.latest_status[index]} "
+                f"position_min={self.position_min[index]:.6f} position_max={self.position_max[index]:.6f} "
+                f"drift={self.position_max[index] - self.position_min[index]:.6f}rad "
+                f"torque_abs_max={self.torque_abs_max[index]:.6f}Nm "
+                f"velocity_abs_max={self.velocity_abs_max[index]:.6f}rad/s "
+                f"motor_temp_max={self.motion_temp_max[index]:.2f}C "
+                f"driver_temp_max={self.driver_temp_max[index]:.2f}C"
+            )
+        return report
+
+    def call_sdk(self, command: int, timeout: float = 5.0) -> int:
+        if not self.sdk_client.wait_for_service(timeout_sec=timeout):
+            raise RuntimeError("/SDK_MODE service is unavailable")
+        request = StdSrvInt32.Request()
+        request.command = command
+        future = self.sdk_client.call_async(request)
+        deadline = time.monotonic() + timeout
+        while rclpy.ok() and time.monotonic() < deadline and not future.done():
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if not future.done():
+            raise RuntimeError(f"/SDK_MODE command {command} timed out")
+        response = future.result()
+        if response is None:
+            raise RuntimeError(f"/SDK_MODE command {command} returned no response")
+        return int(response.result)
+
+    def call_joint_power(self, command: int = 1, timeout: float = 5.0) -> int:
+        if not self.power_client.wait_for_service(timeout_sec=timeout):
+            raise RuntimeError("/JOINTS/POWER service is unavailable")
+        request = StdSrvInt32.Request()
+        request.command = command
+        future = self.power_client.call_async(request)
+        deadline = time.monotonic() + timeout
+        while rclpy.ok() and time.monotonic() < deadline and not future.done():
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if not future.done():
+            raise RuntimeError(f"/JOINTS/POWER command {command} timed out")
+        response = future.result()
+        if response is None:
+            raise RuntimeError(f"/JOINTS/POWER command {command} returned no response")
+        return int(response.result)
+
+    def movement_report(self) -> list[tuple[int, float]]:
+        return [
+            (index, self.measured_max[index] - self.measured_min[index])
+            for index in self.selected_indices
+            if math.isfinite(self.measured_min[index]) and math.isfinite(self.measured_max[index])
+        ]
+
+    def motion_metrics(self) -> list[tuple[int, float, float, float]]:
+        return [
+            (
+                index,
+                self.motion_torque_abs_max[index],
+                self.motion_velocity_abs_max[index],
+                self.motion_tracking_error_max[index],
+            )
+            for index in self.selected_indices
+        ]
+
+    def unselected_movement_report(self) -> list[tuple[int, float]]:
+        selected = set(self.selected_indices)
+        return [
+            (index, self.motion_position_max[index] - self.motion_position_min[index])
+            for index in range(JOINT_COUNT)
+            if index not in selected
+            and math.isfinite(self.motion_position_min[index])
+            and math.isfinite(self.motion_position_max[index])
+        ]
+
+
+def print_config(config: MotionConfig) -> None:
+    print(
+        f"CONFIG legs={config.legs} joints={config.joints} amplitude={config.amplitude:.4f} "
+        f"wheel_amplitude={config.wheel_amplitude:.4f} frequency={config.frequency:.3f} "
+        f"duration={config.duration:.1f} torque_limit={config.torque_limit:.3f} "
+        f"wheel_torque_limit={config.wheel_torque_limit:.3f}",
+        flush=True,
+    )
+
+
+def print_feedback(node: CD1JointMotion, base: list[float]) -> None:
+    print(
+        "FEEDBACK " + " ".join(f"j{index + 1}={value:.6f}" for index, value in enumerate(base)),
+        flush=True,
+    )
+    for line in node.feedback_report():
+        print(line, flush=True)
+
+
+def print_results(node: CD1JointMotion, config: MotionConfig) -> int:
+    report = node.movement_report()
+    for index, peak_to_peak in report:
+        leg = index // JOINTS_PER_LEG + 1
+        joint = index % JOINTS_PER_LEG + 1
+        print(f"MOVEMENT leg={leg} joint={joint} peak_to_peak={peak_to_peak:.6f}rad", flush=True)
+    for index, torque_max, velocity_max, tracking_error_max in node.motion_metrics():
+        leg = index // JOINTS_PER_LEG + 1
+        joint = index % JOINTS_PER_LEG + 1
+        print(
+            f"MOTION_METRICS leg={leg} joint={joint} "
+            f"torque_abs_max={torque_max:.6f}Nm velocity_abs_max={velocity_max:.6f}rad/s "
+            f"tracking_error_max={tracking_error_max:.6f}rad",
+            flush=True,
+        )
+    unselected = node.unselected_movement_report()
+    unselected_limit = max(config.amplitude, config.wheel_amplitude) * 2.0
+    unselected_excess = []
+    if unselected:
+        max_index, max_drift = max(unselected, key=lambda row: row[1])
+        unselected_excess = [
+            (index, drift) for index, drift in unselected if drift > unselected_limit
+        ]
+        print(
+            f"UNSELECTED_MOVEMENT_MAX leg={max_index // JOINTS_PER_LEG + 1} "
+            f"joint={max_index % JOINTS_PER_LEG + 1} peak_to_peak={max_drift:.6f}rad "
+            f"measured={len(unselected)}",
+            flush=True,
+        )
+    if unselected_excess:
+        print(
+            f"MOTION_NOT_ISOLATED count={len(unselected_excess)} "
+            f"threshold={unselected_limit:.6f}rad",
+            flush=True,
+        )
+        return 4
+    minimum_expected = min(config.amplitude, config.wheel_amplitude) * 0.25
+    moved = [peak_to_peak >= minimum_expected for _index, peak_to_peak in report]
+    if len(report) != len(node.selected_indices) or not all(moved):
+        print(
+            f"MOTION_NOT_CONFIRMED measured={len(report)}/{len(node.selected_indices)} "
+            f"threshold={minimum_expected:.6f}rad",
+            flush=True,
+        )
+        return 3
+    print("MOTION_CONFIRMED_BY_FEEDBACK", flush=True)
+    return 0
+
+
+def enter_sdk_safely(node: CD1JointMotion, config: MotionConfig) -> None:
+    if node.sdk_owned:
+        print("SDK_REUSE owned_by_this_controller=1", flush=True)
+        return
+
+    node.wait_for_feedback(2.0)
+    node.begin_sdk_entry_guard()
+    node.run_for(SDK_ENTRY_PRELOAD_SECONDS)
+
+    power_result = node.call_joint_power(1)
+    print(f"JOINT_POWER result={power_result}", flush=True)
+    if power_result < 0:
+        raise RuntimeError(f"joint power rejected with result {power_result}")
+
+    expected = min(config.sdk_rate, 200)
+    result = node.call_sdk(config.sdk_rate)
+    print(f"SDK_ENTER result={result} expected={expected}", flush=True)
+    if result != expected:
+        raise RuntimeError(
+            f"SDK entry rejected with result {result}; stale or external SDK mode"
+        )
+    node.sdk_owned = True
+    node.run_for(SDK_ENTRY_SETTLE_SECONDS)
+
+    report = node.sdk_entry_report()
+    max_index, max_deviation = max(report, key=lambda row: row[1])
+    print(
+        f"SDK_ENTRY_MOVEMENT_MAX leg={max_index // JOINTS_PER_LEG + 1} "
+        f"joint={max_index % JOINTS_PER_LEG + 1} deviation={max_deviation:.6f}rad "
+        f"threshold={SDK_ENTRY_MOVEMENT_LIMIT:.6f}rad",
+        flush=True,
+    )
+    if max_deviation > SDK_ENTRY_MOVEMENT_LIMIT:
+        node.set_phase("release")
+        node.run_for(0.15)
+        try:
+            exit_result = node.call_sdk(0)
+            print(f"SDK_EXIT result={exit_result}", flush=True)
+        finally:
+            node.sdk_owned = False
+        raise RuntimeError(
+            f"SDK entry moved uncommanded joints by {max_deviation:.6f}rad"
+        )
+    print("SDK_ENTRY_ISOLATED", flush=True)
+
+
+def run_server_motion(
+    node: CD1JointMotion,
+    config: MotionConfig,
+    stop_event: threading.Event,
+) -> int:
+    node.configure(config)
+    print_config(config)
+    try:
+        enter_sdk_safely(node, config)
+        base = node.capture_base()
+        print_feedback(node, base)
+        node.run_for(0.15, stop_event)
+        if stop_event.is_set():
+            raise KeyboardInterrupt
+        node.require_safe()
+
+        node.set_phase("motion")
+        node.run_for(config.duration, stop_event)
+        if stop_event.is_set():
+            raise KeyboardInterrupt
+        node.require_safe()
+        node.begin_return()
+        node.run_for(RETURN_DURATION, stop_event)
+        if stop_event.is_set():
+            raise KeyboardInterrupt
+        node.require_safe()
+        node.set_phase("hold")
+        node.run_for(0.15)
+        node.require_safe()
+        print("SDK_RETAINED_HOLD waiting for next command", flush=True)
+        return print_results(node, config)
+    except KeyboardInterrupt:
+        print("INTERRUPTED", flush=True)
+        if node.base_positions is not None:
+            stop_event.clear()
+            node.begin_return()
+            node.run_for(RETURN_DURATION)
+            node.set_phase("hold")
+        return 130
+    except Exception as exc:
+        print(f"ERROR {type(exc).__name__}: {exc}", flush=True)
+        if node.base_positions is not None:
+            node.set_phase("release")
+            node.run_for(0.15)
+        if node.sdk_owned:
+            try:
+                exit_result = node.call_sdk(0)
+                print(f"SDK_EXIT result={exit_result}", flush=True)
+            except Exception as exit_exc:
+                print(f"SDK_EXIT_ERROR {exit_exc}", flush=True)
+            node.sdk_owned = False
+        return 1
+
+
+def server_main(parser: argparse.ArgumentParser) -> int:
+    default_args = parser.parse_args([])
+    default_config = validate_args(default_args)
+    commands: queue.Queue[dict[str, object]] = queue.Queue()
+    stop_event = threading.Event()
+    shutdown_event = threading.Event()
+
+    def read_commands() -> None:
+        for raw in sys.stdin:
+            try:
+                command = json.loads(raw)
+                if not isinstance(command, dict):
+                    raise ValueError("command must be an object")
+                action = command.get("action")
+                if action == "stop":
+                    stop_event.set()
+                    print("STOP_ACCEPTED", flush=True)
+                elif action == "shutdown":
+                    stop_event.set()
+                    shutdown_event.set()
+                    print("SHUTDOWN_ACCEPTED", flush=True)
+                elif action == "run":
+                    commands.put(command)
+                else:
+                    raise ValueError(f"unknown action {action}")
+            except Exception as exc:
+                print(f"COMMAND_ERROR {exc}", flush=True)
+        shutdown_event.set()
+        stop_event.set()
+
+    rclpy.init()
+    node = CD1JointMotion(default_config)
+    threading.Thread(target=read_commands, daemon=True).start()
+
+    def request_shutdown(_signum: int, _frame: object) -> None:
+        stop_event.set()
+        shutdown_event.set()
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
+    print("SERVER_READY", flush=True)
+    try:
+        while rclpy.ok() and not shutdown_event.is_set():
+            rclpy.spin_once(node, timeout_sec=0.02)
+            try:
+                command = commands.get_nowait()
+            except queue.Empty:
+                continue
+            seq = command.get("seq", 0)
+            argv = command.get("argv", [])
+            if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+                print(f"RUN_FINISHED seq={seq} code=2 error=invalid_argv", flush=True)
+                continue
+            try:
+                args = parser.parse_args(argv)
+                config = validate_args(args)
+            except (SystemExit, ValueError, argparse.ArgumentTypeError) as exc:
+                print(f"RUN_FINISHED seq={seq} code=2 error={exc}", flush=True)
+                continue
+            stop_event.clear()
+            print(f"RUN_STARTED seq={seq}", flush=True)
+            code = run_server_motion(node, config, stop_event)
+            print(f"RUN_FINISHED seq={seq} code={code}", flush=True)
+    finally:
+        if node.phase in ("motion", "return") and node.base_positions is not None:
+            node.begin_return()
+            node.run_for(RETURN_DURATION)
+            node.set_phase("hold")
+        if node.base_positions is not None:
+            node.set_phase("release")
+            node.run_for(0.15)
+            print("SERVER_RELEASED_ZERO_GAIN", flush=True)
+        if node.sdk_owned:
+            try:
+                exit_result = node.call_sdk(0)
+                print(f"SDK_EXIT result={exit_result}", flush=True)
+            except Exception as exc:
+                print(f"SDK_EXIT_ERROR {exc}", flush=True)
+            node.sdk_owned = False
+        node.destroy_node()
+        rclpy.shutdown()
+    return 0
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.server:
+        return server_main(parser)
+    try:
+        config = validate_args(args)
+    except (ValueError, argparse.ArgumentTypeError) as exc:
+        print(f"CONFIG_ERROR {exc}", flush=True)
+        return 2
+
+    rclpy.init()
+    node = CD1JointMotion(config)
+    sdk_entered = False
+    stop_requested = False
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        print(
+            f"CONFIG legs={config.legs} joints={config.joints} amplitude={config.amplitude:.4f} "
+            f"wheel_amplitude={config.wheel_amplitude:.4f} frequency={config.frequency:.3f} "
+            f"duration={config.duration:.1f} torque_limit={config.torque_limit:.3f} "
+            f"wheel_torque_limit={config.wheel_torque_limit:.3f} "
+            f"velocity_limit={config.velocity_limit:.3f} temperature_limit={config.temperature_limit:.1f}",
+            flush=True,
+        )
+        node.wait_for_feedback(2.0)
+        if args.dry_run:
+            node.run_for(config.duration)
+        base = node.capture_base()
+        print(
+            "FEEDBACK " + " ".join(f"j{index + 1}={value:.6f}" for index, value in enumerate(base)),
+            flush=True,
+        )
+        if node.invalid_indices:
+            for index in sorted(node.invalid_indices):
+                print(
+                    f"FAULT_BLOCK leg={index // JOINTS_PER_LEG + 1} "
+                    f"joint={index % JOINTS_PER_LEG + 1} index={index} position={base[index]:.6f} "
+                    "command=passive_zero_gain",
+                    flush=True,
+                )
+        else:
+            print(
+                f"FAULT_CLEARED previous_leg=3 previous_joint=1 "
+                f"position={base[PREVIOUSLY_FAULTY_JOINT_INDEX]:.6f}",
+                flush=True,
+            )
+        for line in node.feedback_report():
+            print(line, flush=True)
+        if args.dry_run:
+            print("DRY_RUN_OK no SDK request and no motion command", flush=True)
+            return 0
+
+        enter_sdk_safely(node, config)
+        sdk_entered = True
+        node.feedback_timeout_active = True
+        node.latest_feedback_time = time.monotonic()
+
+        node.set_phase("motion")
+        node.run_for(config.duration)
+        node.require_safe()
+        if stop_requested:
+            raise KeyboardInterrupt
+        node.begin_return()
+        node.run_for(RETURN_DURATION)
+        node.require_safe()
+        node.set_phase("hold")
+        node.run_for(0.25)
+        node.require_safe()
+        node.feedback_timeout_active = False
+        print("SDK_HOLD_COMPLETE releasing gains on exit", flush=True)
+        return print_results(node, config)
+    except KeyboardInterrupt:
+        print("INTERRUPTED", flush=True)
+        return 130
+    except Exception as exc:
+        print(f"ERROR {type(exc).__name__}: {exc}", flush=True)
+        return 1
+    finally:
+        node.set_phase("release")
+        if sdk_entered:
+            try:
+                node.run_for(0.25)
+                print("SDK_CLEANUP_ZERO_GAIN no automatic system posture transition", flush=True)
+            except Exception as exc:
+                print(f"SDK_CLEANUP_ZERO_GAIN_ERROR {exc}", flush=True)
+        if node.sdk_owned:
+            try:
+                exit_result = node.call_sdk(0)
+                print(f"SDK_EXIT result={exit_result}", flush=True)
+            except Exception as exc:
+                print(f"SDK_EXIT_ERROR {exc}", flush=True)
+            node.sdk_owned = False
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

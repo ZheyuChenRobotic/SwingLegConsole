@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import math
+import sys
+import time
+
+import rclpy
+from drdds.msg import JointsData, JointsDataCmd
+from drdds.srv import StdSrvInt32
+from rclpy.node import Node
+
+
+JOINT_COUNT = 16
+SELECTED_INDEX = 3
+AMPLITUDE = 0.150
+FREQUENCY = 0.20
+DURATION = 5.0
+
+
+class OneJoint(Node):
+    def __init__(self) -> None:
+        super().__init__("cd1_one_joint_minimal")
+        self.publisher = self.create_publisher(JointsDataCmd, "/JOINTS_CMD", 10)
+        self.create_subscription(JointsData, "/JOINTS_DATA_10HZ", self.feedback, 10)
+        self.sdk = self.create_client(StdSrvInt32, "/SDK_MODE")
+        self.create_timer(0.005, self.publish)
+        self.latest: list[float] | None = None
+        self.base: list[float] | None = None
+        self.phase = "idle"
+        self.started = time.monotonic()
+
+    def feedback(self, msg: JointsData) -> None:
+        if len(msg.data.joints_data) == JOINT_COUNT:
+            values = [float(joint.position) for joint in msg.data.joints_data]
+            if all(math.isfinite(value) for value in values):
+                self.latest = values
+
+    def publish(self) -> None:
+        if self.base is None or self.phase == "idle":
+            return
+        msg = JointsDataCmd()
+        for index, joint in enumerate(msg.data.joints_data):
+            joint.data_id = index
+            joint.control_word = 1
+            joint.position = self.base[index]
+            joint.velocity = 0.0
+            joint.torque = 0.0
+            is_wheel = index % 4 == 3
+            if self.phase == "release" or (is_wheel and index != SELECTED_INDEX):
+                joint.kp = 0.0
+                joint.kd = 0.0
+            elif is_wheel:
+                joint.kp = 8.0
+                joint.kd = 0.8
+            else:
+                joint.kp = 60.0
+                joint.kd = 4.0
+            if self.phase == "move" and index == SELECTED_INDEX:
+                elapsed = time.monotonic() - self.started
+                angle = 2.0 * math.pi * FREQUENCY * elapsed
+                joint.position += AMPLITUDE * math.sin(angle)
+                joint.velocity = AMPLITUDE * 2.0 * math.pi * FREQUENCY * math.cos(angle)
+        self.publisher.publish(msg)
+
+    def spin_for(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.02)
+
+    def call_sdk(self, command: int) -> int:
+        if not self.sdk.wait_for_service(timeout_sec=3.0):
+            raise RuntimeError("/SDK_MODE unavailable")
+        request = StdSrvInt32.Request()
+        request.command = command
+        future = self.sdk.call_async(request)
+        while rclpy.ok() and not future.done():
+            rclpy.spin_once(self, timeout_sec=0.02)
+        return int(future.result().result)
+
+
+def main() -> int:
+    rclpy.init()
+    node = OneJoint()
+    try:
+        node.spin_for(1.0)
+        if node.latest is None:
+            raise RuntimeError("no 16-joint feedback")
+        node.base = list(node.latest)
+        node.phase = "hold"
+        node.spin_for(0.30)
+        result = node.call_sdk(200)
+        print(f"SDK_ENTER result={result}", flush=True)
+        if result != 200:
+            raise RuntimeError(f"SDK entry rejected: {result}")
+        node.spin_for(0.30)
+        node.base = list(node.latest or node.base)
+        node.phase = "move"
+        node.started = time.monotonic()
+        print("ONE_WHEEL_START leg=1 joint=4", flush=True)
+        node.spin_for(DURATION)
+        node.phase = "hold"
+        node.spin_for(0.20)
+        print("ONE_WHEEL_FINISH", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"ERROR {exc}", flush=True)
+        return 1
+    finally:
+        node.phase = "release"
+        node.spin_for(0.20)
+        try:
+            print(f"SDK_EXIT result={node.call_sdk(0)}", flush=True)
+        except Exception as exc:
+            print(f"SDK_EXIT_ERROR {exc}", flush=True)
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import re
+import shlex
+import sys
+import time
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+
+LOG_FILE = "/var/opt/robot/log/2026_0722/motion_master.2026_0722.log"
+MAX_RUNTIME_SECONDS = 120.0
+SUCCESS_PATTERNS = (
+    re.compile(r"State EXIT: \[(?:auto_?set_?home|autosethome)(?:_state)?\]", re.IGNORECASE),
+    re.compile(r"State TRANSITION: \[(?:auto_?set_?home|autosethome)(?:_state)?\] --> \[idle", re.IGNORECASE),
+    re.compile(r"AutoSetHome.*(?:SUCCESS|completed|complete)", re.IGNORECASE),
+)
+FAILURE_PATTERNS = (
+    re.compile(r"State TRANSITION: \[(?:auto_?set_?home|autosethome)(?:_state)?\] --> \[joint_damping", re.IGNORECASE),
+    re.compile(r"(?:ERROR.*AutoSetHome|AutoSetHome.*(?:ERROR|FAILED|FAILURE|失败))", re.IGNORECASE),
+)
+
+
+def ros_command(command: str) -> str:
+    return "bash -lc " + shlex.quote(
+        "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; " + command
+    )
+
+
+def emergency_disable(client: object, reason: str) -> None:
+    print(f"EMERGENCY_DISABLE reason={reason}", flush=True)
+    code, output = run_command(
+        client,
+        ros_command(
+            "timeout 8 ros2 service call /JOINTS/POWER drdds/srv/StdSrvInt32 "
+            "'{command: 0}'"
+        ),
+        timeout=12,
+    )
+    print(output, flush=True)
+    print(f"EMERGENCY_DISABLE_EXIT={code}", flush=True)
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    client, _profile = connect()
+    try:
+        code, output = run_command(
+            client,
+            "test \"$(systemctl is-active motion_master.service)\" = active && "
+            "test \"$(systemctl is-active robot_server.service)\" = active && "
+            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" && echo PRECHECK_OK",
+            timeout=15,
+        )
+        print(output, flush=True)
+        if code != 0:
+            print("PRECHECK_FAILED", flush=True)
+            return 2
+
+        code, output = run_command(client, f"wc -l < {shlex.quote(LOG_FILE)}", timeout=10)
+        if code != 0:
+            print(output, flush=True)
+            return 2
+        start_line = int(output.strip()) + 1
+        print(f"LOG_START_LINE={start_line}", flush=True)
+
+        code, output = run_command(
+            client,
+            ros_command(
+                "timeout 10 ros2 service call /AUTOSETHOME_SERVICE drdds/srv/StdSrvInt32 "
+                "'{command: 1}'"
+            ),
+            timeout=15,
+        )
+        print(output, flush=True)
+        if code != 0 or "result=1" not in output.replace(" ", ""):
+            print(f"AUTOSETHOME_START_REJECTED exit={code}", flush=True)
+            return 2
+        print("AUTOSETHOME_START_ACCEPTED", flush=True)
+
+        deadline = time.monotonic() + MAX_RUNTIME_SECONDS
+        seen_count = 0
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            command = f"sed -n '{start_line},$p' {shlex.quote(LOG_FILE)} | tail -2000"
+            code, output = run_command(client, command, timeout=12)
+            if code != 0:
+                continue
+            lines = output.splitlines()
+            new_lines = lines[seen_count:]
+            seen_count = len(lines)
+            for line in new_lines:
+                lowered = line.lower()
+                if any(
+                    token in lowered
+                    for token in (
+                        "autosethome",
+                        "state transition",
+                        "state enter",
+                        "state exit",
+                        "target_mode",
+                        "safe_control_mode",
+                        "jointpower",
+                    )
+                ):
+                    print(line, flush=True)
+            if any(pattern.search(line) for line in lines for pattern in FAILURE_PATTERNS):
+                emergency_disable(client, "autosethome failure state")
+                return 3
+            if any(pattern.search(line) for line in lines for pattern in SUCCESS_PATTERNS):
+                print("AUTOSETHOME_COMPLETED", flush=True)
+                return 0
+
+        emergency_disable(client, "autosethome timeout")
+        return 3
+    except Exception as exc:
+        try:
+            emergency_disable(client, f"exception {type(exc).__name__}")
+        except Exception as disable_exc:
+            print(f"EMERGENCY_DISABLE_ERROR={disable_exc}", flush=True)
+        print(f"ERROR {type(exc).__name__}: {exc}", flush=True)
+        return 1
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,7 @@
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=crlf
+*.bat text eol=crlf
+*.sh text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf

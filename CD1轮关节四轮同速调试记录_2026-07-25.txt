@@ -1,0 +1,242 @@
+﻿CD1 轮关节四轮同速调试记录
+日期：2026-07-25
+位置：C:\Users\01-05-0322\Desktop\关节\SwingLegConsole
+
+一、本轮目标
+
+只测试关节4，也就是轮关节。
+腿1、腿2、腿3、腿4都参与时，希望四个轮子的实际转速尽量一致。
+本轮明确不测试 J1/J2/J3，不改腿部摆动动作。
+
+二、当前程序里的轮子控制方式
+
+1. 仍使用原厂 swing_leg_run 做初始化和 ECAN 所有权。
+2. LD_PRELOAD 隔离库只放行选中的关节槽位。
+3. J4 固定走速度模式：
+   control=60
+   kp=0
+   kd=100
+   torque=0
+   velocity=+wheel_speed / -wheel_speed
+4. 当前默认 wheel_speed=1.0 或 2.0 时，四个轮子收到的是同一个目标速度。
+5. 也就是说：程序目前是“命令同速”，不是“反馈闭环同速”。
+
+三、已经确认的读数能力
+
+可以读取 J4 的实时反馈速度 velocity。
+嗅探器原来只输出 velocity_abs_max，容易被编码器跳变或瞬时峰值误导。
+本轮已经给 cd1_direct_controller.cpp 的 --sniff 模式增加了这些统计：
+
+1. velocity_signed_avg
+2. velocity_abs_avg
+3. velocity_abs_avg_under10
+4. velocity_outliers_gt10
+5. velocity_samples
+
+说明：
+velocity_abs_max 只能看峰值，不适合直接做同速补偿。
+velocity_abs_avg_under10 会排除大于 10 rad/s 的异常峰值，更适合看低速真实响应。
+
+四、四轮 J4 正反转测试一
+
+测试条件：
+腿：1、2、3、4
+关节：只选 J4
+legs_mask=0xF
+joints_mask=0x8
+wheel_speed=1.0
+持续：12秒
+轮子按默认方式正反转，每约5秒换向。
+J1/J2/J3未选中，理论上不主动运动。
+
+命令形式：
+python tools\live_factory_isolated_joint_v090.py --leg 1 --legs-mask 0xF --joint 4 --joints-mask 0x8 --seconds 12 --wheel-speed 1.0
+
+结果摘要：
+程序成功进入：
+ISOLATED_MOTION_BEGIN legs_mask=15 joints_mask=8 seconds=12.0 wheel_speed=1.000
+ISOLATED_MOTION_END
+
+J4反馈读数：
+腿1-J4：
+range约378.46 rad
+velocity_abs_max约47.89 rad/s
+
+腿2-J4：
+range约129.65 rad
+velocity_abs_max约1.17 rad/s
+
+腿3-J4：
+range约2.73 rad
+velocity_abs_max约1.25 rad/s
+
+腿4-J4：
+range约336.33 rad
+velocity_abs_max约47.37 rad/s
+
+初步判断：
+四个轮子并没有达到同速。
+腿1和腿4出现很大的反馈跨度与速度峰值。
+腿2中等。
+腿3明显慢很多。
+这说明“同一个目标速度”并不等于“四轮实际同速”。
+
+五、四轮 J4 正反转测试二：增加平均速度统计
+
+测试条件：
+同样只跑四个 J4。
+wheel_speed=1.0
+持续：12秒
+正反转。
+
+新增统计后得到的 J4 读数：
+
+腿1-J4：
+range约185.40 rad
+velocity_signed_avg约-37.69 rad/s
+velocity_abs_avg约37.69 rad/s
+velocity_abs_avg_under10约0.011
+velocity_outliers_gt10=108/140
+
+腿2-J4：
+range约218.07 rad
+velocity_signed_avg约+36.22 rad/s
+velocity_abs_avg约36.22 rad/s
+velocity_abs_avg_under10约0.012
+velocity_outliers_gt10=108/140
+
+腿3-J4：
+range约1.98 rad
+velocity_signed_avg约-0.76 rad/s
+velocity_abs_avg约0.76 rad/s
+velocity_abs_avg_under10约0.76
+velocity_outliers_gt10=0/140
+
+腿4-J4：
+range约266.14 rad
+velocity_signed_avg约+36.22 rad/s
+velocity_abs_avg约36.22 rad/s
+velocity_abs_avg_under10约0.014
+velocity_outliers_gt10=108/140
+
+本轮结论：
+腿1、腿2、腿4在反馈上属于同一高速档，平均速度量级约36~38 rad/s。
+腿3明显不同，平均速度只有约0.76 rad/s。
+腿3不是简单“小一点”，而是低了几十倍。
+四轮不同速的主要矛盾当前集中在腿3-J4。
+
+注意：
+腿1/2/4 的速度读数存在大量 >10 rad/s 的峰值，这可能是真实高速，也可能混有编码器跳变。
+但三者至少都在同一量级。
+腿3没有这些高速峰值，反馈表现明显落后。
+
+六、固定方向测试
+
+目的：
+排除正反换向带来的平均速度混淆。
+只让 J4 单方向运行，不换向。
+
+为了临时测试，给 tools\live_factory_isolated_joint_v090.py 增加了：
+--no-wheel-alternate
+
+测试条件：
+腿：1、2、3、4
+关节：只选 J4
+wheel_speed=1.0
+持续：8秒
+不换向。
+
+命令形式：
+python tools\live_factory_isolated_joint_v090.py --leg 1 --legs-mask 0xF --joint 4 --joints-mask 0x8 --seconds 8 --wheel-speed 1.0 --no-wheel-alternate
+
+结果：
+四个 J4 的 range 都接近 0：
+腿1-J4 range约0.000397 rad，velocity_abs_avg约0.019
+腿2-J4 range约0.000293 rad，velocity_abs_avg约0.016
+腿3-J4 range约0.000137 rad，velocity_abs_avg约0.009
+腿4-J4 range约0.000183 rad，velocity_abs_avg约0.013
+
+结论：
+当前 control=60 轮模式在“持续单方向速度命令”下不稳定，几乎没有形成有效转动。
+之前能明显转动，很可能依赖正反切换过程。
+暂时不能用固定方向测试来计算四轮倍率。
+
+七、腿3单轮加速测试
+
+目的：
+因为四轮同时正反转时腿3明显慢，单独测试腿3-J4，并把 wheel_speed 提到 3.0，观察是否能追上。
+
+测试条件：
+腿：只选腿3
+关节：只选 J4
+legs_mask=0x4
+joints_mask=0x8
+wheel_speed=3.0
+持续：12秒
+正反转。
+
+命令形式：
+python tools\live_factory_isolated_joint_v090.py --leg 3 --legs-mask 0x4 --joint 4 --joints-mask 0x8 --seconds 12 --wheel-speed 3.0
+
+结果：
+程序成功进入：
+ISOLATED_MOTION_BEGIN legs_mask=4 joints_mask=8 seconds=12.0 wheel_speed=3.000
+ISOLATED_MOTION_END
+
+但嗅探器输出：
+ERROR no_feedback_frames
+
+结论：
+本轮不能判断腿3在 3.0 下是否追上。
+只能说明命令路径启动了，但没有拿到可用反馈。
+不能把这轮记为成功，也不能据此算倍率。
+
+八、当前判断
+
+1. 现在程序对四个轮子发送的是相同 wheel_speed。
+2. 四轮不同速不是因为 UI 没选对，也不是因为 J1/J2/J3参与了；本轮只选了 J4。
+3. 反馈显示腿1、腿2、腿4比较接近，腿3-J4明显异常偏慢。
+4. 固定单方向速度命令几乎没转，说明当前 J4 control=60 用法更像“正反切换时有效”，不是可靠巡航轮速控制。
+5. 仅靠给四个轮子同一个 velocity 字段，暂时不能保证四轮同速。
+
+九、下一步建议
+
+第一步：
+继续只跑 J4，不碰其他关节。
+
+第二步：
+先做单轮标定：
+腿1-J4，wheel_speed=1.0，12秒，正反转。
+腿2-J4，wheel_speed=1.0，12秒，正反转。
+腿3-J4，wheel_speed=1.0/2.0/3.0，分别测。
+腿4-J4，wheel_speed=1.0，12秒，正反转。
+
+第三步：
+如果每个单轮都有稳定速度反馈，再给程序加 per-leg wheel scale：
+腿1 scale
+腿2 scale
+腿3 scale
+腿4 scale
+
+第四步：
+如果腿3单轮怎么加速度都明显慢，要优先怀疑：
+腿3-J4驱动状态异常
+腿3-J4轮子机械阻力更大
+腿3-J4控制字/方向映射特殊
+腿3-J4反馈读取异常
+
+第五步：
+主程序里不要立刻承诺“四轮同速闭环”。
+更现实的第一版是：
+四轮只跑 J4。
+默认正反转。
+带一组实机标定过的每腿速度倍率。
+日志输出每轮反馈速度。
+
+十、目前不应该做的事
+
+1. 不要同时动 J1/J2/J3 来测试四轮速度。
+2. 不要用位置 range 或 velocity_abs_max 单独判断真实速度。
+3. 不要根据固定方向测试算倍率，因为固定方向下几乎没转。
+4. 不要盲目把四个轮子的 wheel_speed 都加大，这可能让腿1/2/4过快，而腿3仍然不跟。
+5. 不要把程序 BEGIN/END 当成轮速达标。

@@ -1,0 +1,37 @@
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+
+client, _profile = connect()
+try:
+    commands = (
+        "tail -1600 /var/opt/robot/log/2026_0722/motion_master.2026_0722.log",
+        "journalctl -u motion_master.service --since '15 minutes ago' --no-pager -o cat",
+    )
+    for command in commands:
+        code, output = run_command(client, command, timeout=30)
+        print(f"===== exit={code} command={command} =====")
+        for line in output.splitlines():
+            lowered = line.lower()
+            if any(
+                token in lowered
+                for token in (
+                    "sdk",
+                    "safe",
+                    "fault",
+                    "error",
+                    "target_mode",
+                    "0x102",
+                    "joint",
+                )
+            ):
+                print(line)
+finally:
+    client.close()

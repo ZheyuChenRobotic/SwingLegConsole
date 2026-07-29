@@ -1,0 +1,41 @@
+from __future__ import annotations
+
+import shlex
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command
+
+
+def main() -> int:
+    client, _profile = connect()
+    try:
+        script = (
+            "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+            "pids=$(pgrep -f '[c]d1_joint_motion_test|[c]d1_one_joint_minimal|[c]d1_rewrite_one_wheel' "
+            "2>/dev/null || true); "
+            "for pid in $pids; do kill -INT $pid 2>/dev/null || true; done; "
+            "sleep 0.3; "
+            "pids=$(pgrep -f '[c]d1_joint_motion_test|[c]d1_one_joint_minimal|[c]d1_rewrite_one_wheel' "
+            "2>/dev/null || true); "
+            "for pid in $pids; do kill -TERM $pid 2>/dev/null || true; done; "
+            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+            "sudo -n kill -INT $pid 2>/dev/null || true; done; "
+            "timeout 8 ros2 service call /SDK_MODE drdds/srv/StdSrvInt32 '{command: 0}' "
+            ">/dev/null 2>&1 || true; sleep 1; echo STOPPED; "
+            "pgrep -af '[c]d1_joint_motion_test|[c]d1_one_joint_minimal|[c]d1_rewrite_one_wheel|[s]wing_leg_run' || true"
+        )
+        code, output = run_command(client, "bash -lc " + shlex.quote(script), timeout=15)
+        print(output)
+        print(f"EXIT={code}")
+        return code
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

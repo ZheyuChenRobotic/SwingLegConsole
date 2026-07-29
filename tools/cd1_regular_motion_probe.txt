@@ -1,0 +1,175 @@
+import shlex
+import sys
+import time
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.remote_cd1_motion_probe import connect, run_command, sudo_script
+
+
+REMOTE_DIR = "/home/user/swing-leg-test-direct"
+REMOTE_BINARY = REMOTE_DIR + "/swing_leg_run"
+PID_FILE = REMOTE_DIR + "/.regular_motion.pid"
+MOTION_SECONDS = 6.0
+
+
+def stop_binary(client, profile) -> None:
+    script = (
+        "pids=$(pgrep -x swing_leg_run 2>/dev/null || true); "
+        "for pid in $pids; do sudo -n kill -INT $pid 2>/dev/null || true; done; "
+        "i=0; while test -n \"$(pgrep -x swing_leg_run 2>/dev/null)\" && test $i -lt 30; do "
+        "sleep 0.1; i=$((i+1)); done; "
+        "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+        "sudo -n kill -TERM $pid 2>/dev/null || true; done; "
+        "sleep 0.5; sudo -n rm -f " + shlex.quote(PID_FILE) + "; "
+        "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\""
+    )
+    sudo_script(client, profile, script, timeout=15)
+
+
+def restore_motion_master(client, profile) -> None:
+    code, output = sudo_script(
+        client,
+        profile,
+        "sudo -n systemctl start motion_master.service; "
+        "systemctl is-active motion_master.service; "
+        "systemctl is-active robot_server.service",
+        timeout=20,
+    )
+    print("RESTORE_REQUEST", output, flush=True)
+    if code != 0:
+        raise RuntimeError("failed to request motion_master restore")
+    deadline = time.monotonic() + 18
+    while time.monotonic() < deadline:
+        code, output = run_command(
+            client,
+            "test -n \"$(pgrep -x motion_master 2>/dev/null)\" && echo MOTION_MASTER_READY",
+            timeout=5,
+        )
+        if code == 0:
+            print(output, flush=True)
+            return
+        time.sleep(1)
+    raise RuntimeError("motion_master child process did not return")
+
+
+client, profile = connect()
+if "--cleanup-only" in sys.argv:
+    try:
+        stop_binary(client, profile)
+        if run_command(client, "systemctl is-active motion_master.service", timeout=5)[1] != "active":
+            restore_motion_master(client, profile)
+        code, output = run_command(
+            client,
+            "echo PROCESSES; pgrep -a -x swing_leg_run || true; "
+            "echo SERVICES; systemctl is-active motion_master.service robot_server.service",
+            timeout=10,
+        )
+        print(output, flush=True)
+        if code != 0:
+            raise RuntimeError("cleanup verification failed")
+    finally:
+        client.close()
+    raise SystemExit(0)
+
+channel = None
+motion_master_stopped = False
+try:
+    code, output = run_command(
+        client,
+        "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" && "
+        "test \"$(systemctl is-active motion_master.service)\" = active && "
+        "test \"$(systemctl is-active robot_server.service)\" = active && "
+        f"test -x {shlex.quote(REMOTE_BINARY)} && echo PRECHECK_OK",
+        timeout=15,
+    )
+    print(output, flush=True)
+    if code != 0:
+        raise RuntimeError("precheck failed")
+
+    root_script = (
+        f"cd {shlex.quote(REMOTE_DIR)}; "
+        f"printf '%s\\n' \"$$\" > {shlex.quote(PID_FILE)}; "
+        "exec stdbuf -oL -eL ./swing_leg_run"
+    )
+    start_command = "exec sudo -S -p '' sh -c " + shlex.quote(root_script)
+    package_started_at = time.monotonic()
+    channel = client.get_transport().open_session(timeout=15)
+    channel.exec_command("sh -lc " + shlex.quote(start_command))
+    channel.sendall((profile["sudo_password"] + "\n").encode("utf-8"))
+    channel.shutdown_write()
+    print("PACKAGE_STARTED_WAITING_FOR_COUNTDOWN", flush=True)
+
+    output_bytes = bytearray()
+    start_deadline = time.monotonic() + 10
+    saw_motion_start = False
+    while time.monotonic() < start_deadline:
+        if channel.recv_ready():
+            chunk = channel.recv(65536)
+            output_bytes.extend(chunk)
+            text = chunk.decode("utf-8", errors="replace")
+            print(text, end="", flush=True)
+        if channel.recv_stderr_ready():
+            chunk = channel.recv_stderr(65536)
+            output_bytes.extend(chunk)
+            text = chunk.decode("utf-8", errors="replace")
+            print(text, end="", flush=True)
+        decoded = output_bytes.decode("utf-8", errors="replace")
+        if "测试开始" in decoded:
+            saw_motion_start = True
+            break
+        if channel.exit_status_ready():
+            break
+        time.sleep(0.03)
+    if not saw_motion_start:
+        raise RuntimeError("package did not reach motion start marker")
+    print(f"PACKAGE_START_MARKER_LATENCY={time.monotonic() - package_started_at:.3f}s", flush=True)
+
+    code, output = sudo_script(
+        client,
+        profile,
+        "sudo -n systemctl stop motion_master.service; "
+        "test \"$(systemctl is-active motion_master.service)\" = inactive; "
+        "echo SINGLE_CONTROLLER_STARTED",
+        timeout=25,
+    )
+    print(output, flush=True)
+    if code != 0:
+        raise RuntimeError("failed to stop motion_master after package initialization")
+    motion_master_stopped = True
+    print(f"DIRECT_CONTROL_READY_LATENCY={time.monotonic() - package_started_at:.3f}s", flush=True)
+
+    deadline = time.monotonic() + MOTION_SECONDS
+    while time.monotonic() < deadline and not channel.exit_status_ready():
+        if channel.recv_ready():
+            print(channel.recv(65536).decode("utf-8", errors="replace"), end="", flush=True)
+        if channel.recv_stderr_ready():
+            print(channel.recv_stderr(65536).decode("utf-8", errors="replace"), end="", flush=True)
+        time.sleep(0.03)
+    print("SINGLE_CONTROLLER_TEST_COMPLETE", flush=True)
+finally:
+    try:
+        stop_binary(client, profile)
+        print("PACKAGE_STOPPED", flush=True)
+    except Exception as exc:
+        print(f"PACKAGE_STOP_ERROR={exc}", flush=True)
+    if channel is not None:
+        channel.close()
+    try:
+        if motion_master_stopped or run_command(
+            client, "systemctl is-active motion_master.service", timeout=5
+        )[1] != "active":
+            restore_motion_master(client, profile)
+    finally:
+        code, output = run_command(
+            client,
+            "echo PROCESSES; pgrep -a -x swing_leg_run || true; "
+            "echo SERVICES; systemctl is-active motion_master.service robot_server.service",
+            timeout=10,
+        )
+        print(output, flush=True)
+        client.close()
