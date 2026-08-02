@@ -745,22 +745,17 @@ class RemotePathTests(unittest.TestCase):
         )
         self.assertIn(immediate_backoff, source)
 
-    def test_prepare_controller_cleans_stale_server_before_deploy(self) -> None:
+    def test_prepare_controller_is_locked_before_it_can_clean_or_deploy(self) -> None:
         robot = RobotConnection(Path("unused-known-hosts"))
         robot._run = Mock(return_value=(0, "ready"))  # type: ignore[method-assign]
         robot.deploy_sdk_program = Mock()  # type: ignore[method-assign]
         robot.ensure_sdk_controller = Mock()  # type: ignore[method-assign]
         payload = Path("cd1_joint_motion_test.txt")
-        robot.prepare_sdk_controller(payload, "/home/user/swing-leg-test")
-        cleanup_script = robot._run.call_args.args[0]  # type: ignore[union-attr]
-        self.assertIn("pgrep -f", cleanup_script)
-        self.assertIn("cd1_joint_motion_test.txt --server", cleanup_script)
-        robot.deploy_sdk_program.assert_called_once_with(  # type: ignore[union-attr]
-            payload, "/home/user/swing-leg-test"
-        )
-        robot.ensure_sdk_controller.assert_called_once_with(  # type: ignore[union-attr]
-            "/home/user/swing-leg-test"
-        )
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.prepare_sdk_controller(payload, "/home/user/swing-leg-test")
+        robot._run.assert_not_called()  # type: ignore[union-attr]
+        robot.deploy_sdk_program.assert_not_called()  # type: ignore[union-attr]
+        robot.ensure_sdk_controller.assert_not_called()  # type: ignore[union-attr]
 
     def test_preflight_waits_for_one_complete_10hz_feedback_frame(self) -> None:
         robot = RobotConnection(Path("unused-known-hosts"))

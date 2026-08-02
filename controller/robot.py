@@ -1426,6 +1426,10 @@ class RobotConnection:
             raise RobotError("常驻控制器启动超时")
 
     def prepare_sdk_controller(self, local_program: Path, remote_dir: str) -> None:
+        # This legacy routine first killed a remote service before reaching the
+        # deployment guard.  Keep the hard lock first so even a direct caller
+        # cannot alter a robot process while persistent-file writes are banned.
+        self._reject_remote_persistent_write("prepare_sdk_controller")
         remote_dir = _remote_dir(remote_dir)
         remote_program = f"{remote_dir}/cd1_joint_motion_test.txt"
         pattern = f"^python3 -u {remote_program} --server$"
