@@ -8,6 +8,7 @@ from controller.robot import (
     CD1_REQUIRED_SERVICES,
     CD1_RESTORE_SERVICES,
     CD1_STOP_SERVICES,
+    REMOTE_PERSISTENT_WRITES_ENABLED,
     RobotError,
     RobotConnection,
     _is_motion_start_marker,
@@ -47,6 +48,14 @@ class RemotePathTests(unittest.TestCase):
             CD1_REQUIRED_SERVICES,
             ("motion_master.service", "robot_server.service"),
         )
+
+    def test_legacy_robot_file_staging_is_hard_disabled(self) -> None:
+        self.assertFalse(REMOTE_PERSISTENT_WRITES_ENABLED)
+        robot = RobotConnection(Path("unused-known-hosts"))
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.deploy(Path("missing.zip"), "/home/user/swing-leg-test", {})
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.deploy_sdk_program(Path("missing.txt"), "/home/user/swing-leg-test")
 
     def test_countdown_is_not_the_motion_start_marker(self) -> None:
         self.assertFalse(_is_motion_start_marker("5s 后测试开始... 请远离机器人！！！"))

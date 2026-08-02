@@ -36,6 +36,11 @@ from .reference_runtime import FatiguePlan, create_fatigue_plan
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
 CD1_STOP_SERVICES = ("motion_master.service",)
 CD1_RESTORE_SERVICES = ("motion_master.service", "robot_server.service")
+# This project now treats the robot image as read-only.  Legacy staging helpers
+# remain present only so historic investigations stay reviewable, but every
+# public write path is hard-disabled on the PC before it opens SFTP or executes
+# a remote mkdir/compiler command.
+REMOTE_PERSISTENT_WRITES_ENABLED = False
 
 _COUNTDOWN_START_LINE = re.compile(r"^\s*\d+\s*s\s*后测试开始", re.IGNORECASE)
 
@@ -579,6 +584,14 @@ class RobotConnection:
             rows = [line for seq, line in self._logs if seq > sequence]
             return self._log_sequence, rows
 
+    @staticmethod
+    def _reject_remote_persistent_write(operation: str) -> None:
+        if not REMOTE_PERSISTENT_WRITES_ENABLED:
+            raise RobotError(
+                f"{operation} is disabled: robot persistent files are read-only; "
+                "use the existing-file CompatibilityProfile path instead"
+            )
+
     def build_reference_fatigue_plan(
         self,
         archive_path: Path,
@@ -1095,6 +1108,7 @@ class RobotConnection:
 
     def deploy_sdk_program(self, local_program: Path, remote_dir: str) -> dict[str, str]:
         """Upload the feedback-guarded ROS 2 controller used by the one-click UI."""
+        self._reject_remote_persistent_write("deploy_sdk_program")
         if self.running:
             raise RobotError("测试运行中，不能覆盖控制程序")
         if not local_program.is_file():
@@ -1151,6 +1165,7 @@ class RobotConnection:
         remote_dir: str,
     ) -> dict[str, str]:
         """Upload and compile the direct ECAN cycle controller on the CD1."""
+        self._reject_remote_persistent_write("prepare_direct_cycle_controller")
         if self.running:
             raise RobotError("测试运行中，不能覆盖控制程序")
         for source in (local_base_source, local_cycle_source):
@@ -1235,6 +1250,7 @@ class RobotConnection:
         factory_config_path: Path | None = None,
     ) -> dict[str, str]:
         """Deploy the vendor binary plus the tested joint-selection filter."""
+        self._reject_remote_persistent_write("prepare_factory_isolator_controller")
         if self.running:
             raise RobotError("测试运行中，不能覆盖控制程序")
         sources = [archive_path, isolator_source, sniffer_source]
@@ -2265,6 +2281,7 @@ class RobotConnection:
             self._stop_requested.set()
 
     def deploy(self, archive_path: Path, remote_dir: str, parameters: dict[str, Any]) -> dict[str, str]:
+        self._reject_remote_persistent_write("deploy")
         if self.running:
             raise RobotError("测试运行中，不能覆盖程序")
         remote_dir = _remote_dir(remote_dir)
