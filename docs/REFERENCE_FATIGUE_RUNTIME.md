@@ -1,0 +1,55 @@
+# Reference Package, Auto-Zero, and Fatigue Runtime
+
+## Scope
+
+`resources/swing-leg-test-260603.zip` is an immutable copy of the vendor
+`swing_leg_run` package.  The PC verifies its AArch64 identity and SHA-256
+before it is used as a planning anchor.  Its `enable_legs_mask` and
+`hipx_pos_list` describe a whole-leg hip-x program.  They are not evidence of
+a single-joint protocol and must never be converted into a joint bitmask.
+
+No code in `controller.reference_runtime` opens SSH, uploads a file, writes to
+the robot, or launches the vendor executable.  The module is intentionally a
+PC-side planner and audit trail.
+
+## Fatigue schedule
+
+The UI creates a local fatigue plan before any start request.  It supports the
+existing single-joint, multi-joint, and multi-leg selections but only records
+those selections; the actual sender remains the independently selected and
+freshly verified CompatibilityProfile route.
+
+For multi-hour tests, the plan divides requested cycles into bounded segments.
+The executor contract is fail-closed between every segment:
+
+1. fresh feedback must cover 16/16 joints;
+2. the selected CompatibilityProfile route must still allow motion;
+3. no sender may remain after the preceding segment;
+4. the maximum temperature must stay below the existing UI temperature limit;
+5. an incomplete segment, missing feedback, or any cleanup anomaly ends the
+   session without automatic resume.
+
+The plan itself is not an authorization to move a robot.  `route=none`, a
+failed profile, an unknown package hash, or an unverified isolated joint route
+remains blocked.
+
+## AutoSetHome2
+
+AutoSetHome2 is recorded as a whole-robot calibration policy only.  The
+ordinary joint/limit/fatigue path never starts it.  A mechanical limit contact
+is not an automatic zeroing event.  Existing AutoSetHome2 output can be parsed
+as read-only evidence of states, transitions, terminal state and failure words
+for later diagnosis; parsing it does not create a control path.
+
+An explicit future whole-robot calibration workflow must require separate
+operator approval, an unloaded robot, no active sender, and pre/post feedback
+capture.  It is intentionally outside this runtime.
+
+## Debug data
+
+Each requested run creates a redacted local JSONL record below the app data
+directory in `debug/fatigue/`.  It captures the plan ID, package identity,
+selection, compatibility status, segmentation, checkpoint outcome, cleanup
+state and stop reason.  Keys matching password, passphrase, token, secret or
+private-key are redacted.  The trace is PC-local and is never copied to the
+robot.
