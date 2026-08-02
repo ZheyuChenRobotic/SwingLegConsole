@@ -1568,6 +1568,22 @@ class MainWindow(QMainWindow):
             f"local fatigue plan={trace_path.name}; segments={fatigue_plan.segment_count}; "
             f"estimated_minutes={fatigue_plan.estimated_seconds / 60:.1f}; planner_sent=0",
         )
+        # A generally supported route is not permission to use its fatigue or
+        # limit adapter.  Those route-specific approvals are intentionally
+        # absent until an isolated live validation has been recorded.
+        blocked = [
+            reason
+            for reason in (fatigue_plan.blocked_reason, limit_plan.blocked_reason)
+            if reason
+        ]
+        if blocked:
+            trace.record("plan.blocked", reasons=blocked, planner_sent=0)
+            QMessageBox.warning(
+                self,
+                "动作路线尚未验证",
+                "\n".join(blocked) + "\n未发送任何远端命令。",
+            )
+            return
         self._append_local_log(
             "操作", "正在启动J1及J2/J3成对组合保护控制…"
         )

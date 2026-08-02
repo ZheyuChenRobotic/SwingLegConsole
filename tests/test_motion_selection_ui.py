@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -176,6 +176,24 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertTrue(self.window.preflight_card.isHidden())
         self.assertTrue(self.window.restore_button.isHidden())
         self.assertTrue(self.window.parameter_button.isHidden())
+
+    def test_unverified_fatigue_and_limit_adapter_cannot_reach_remote_start(self) -> None:
+        transport = Mock()
+        transport.is_active.return_value = True
+        client = Mock()
+        client.get_transport.return_value = transport
+        self.window.robot._client = client
+        self.window.robot._compatibility_profile = SimpleNamespace(
+            motion_allowed=True,
+            selected_motion_route="factory_ecan_isolator",
+            block_reason="",
+        )
+        self.window.deployed = True
+        self.window._run_task = Mock()  # type: ignore[method-assign]
+        with patch("ui.main_window.QMessageBox.warning") as warning:
+            self.window._start_test()
+        self.window._run_task.assert_not_called()  # type: ignore[union-attr]
+        warning.assert_called_once()
 
     def test_sdk_trajectory_is_applied_only_to_selected_joints(self) -> None:
         source = SDK_PAYLOAD.read_text(encoding="utf-8")
