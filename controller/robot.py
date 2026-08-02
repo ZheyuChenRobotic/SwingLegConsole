@@ -235,7 +235,10 @@ def build_factory_motion_settings(
         count = 10
     count = max(1, min(1000, count))
     frequency = finite_value("swing_freq", 0.05, 0.01, 0.50)
-    requested_wheel_speed = finite_value("wheel_speed", 0.10, 0.05, 3.0)
+    # Keep the pending transport settings consistent with the visible PC-side
+    # J4 low-speed plan.  This does not unlock the sender: start_factory_motion
+    # still requires an explicitly live-verified route.
+    requested_wheel_speed = finite_value("wheel_speed", 0.10, 0.01, 3.0)
     wheel_sync_enabled = 4 in selected_joints and len(selected_legs) > 1
     wheel_position_servo_enabled = bool(
         parameters.get("wheel_position_servo_enabled", 4 in selected_joints)
@@ -243,7 +246,7 @@ def build_factory_motion_settings(
     # The user-selected target is shared by every selected J4.  The integrated
     # default advances a feedback-clamped position target at that speed instead
     # of relying on the unstable control=60 velocity loop.  Do not silently cap
-    # a deliberate 0.05..3.0 rad/s request.
+    # a deliberate 0.01..3.0 rad/s request.
     wheel_speed = requested_wheel_speed
 
     # J2/J3 are mechanically coupled.  A user-selected J2/J3 pair keeps the

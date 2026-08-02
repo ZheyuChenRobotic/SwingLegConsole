@@ -183,6 +183,7 @@ class RemotePathTests(unittest.TestCase):
         )
         self.assertEqual(settings["wheel_position_kd"], 2)
         self.assertEqual(settings["wheel_position_max_error"], 0.010)
+
         self.assertEqual(settings["wheel_position_overspeed"], 0.75)
         self.assertEqual(settings["j1_one_sided"], 1)
         self.assertEqual(settings["limit_bounce"], 0)
@@ -198,6 +199,10 @@ class RemotePathTests(unittest.TestCase):
         self.assertEqual(settings["hold_selected_leg_companions"], 0)
         self.assertEqual(settings["torque_guard"], 1)
         self.assertEqual(settings["torque_guard_soft_samples"], 2)
+
+    def test_factory_settings_preserve_visible_minimum_j4_plan_speed(self) -> None:
+        settings = build_factory_motion_settings([1], [4], {"wheel_speed": 0.01})
+        self.assertEqual(settings["wheel_speed"], 0.01)
 
     def test_factory_motion_adds_a_held_j2_beneath_a_j3_only_request(self) -> None:
         settings = build_factory_motion_settings([1], [3], {"cycle_count": 1})

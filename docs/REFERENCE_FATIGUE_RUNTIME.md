@@ -84,6 +84,11 @@ verification.  It stays locked until a dedicated feedback-clamped J4 route has
 its own live verification record.  The existing connection, temperature,
 torque, and angle displays are intentionally not changed.
 
+J4 is deliberately excluded from the J1/J2/J3 mechanical end-stop search:
+the historical test record identifies it as a wheel joint, not a two-sided
+mechanical-travel calibration axis.  Its future route must instead require
+fresh feedback, speed/position-lead bounds, and an explicit release check.
+
 ## AutoSetHome2
 
 AutoSetHome2 is recorded as a whole-robot calibration policy only.  The
