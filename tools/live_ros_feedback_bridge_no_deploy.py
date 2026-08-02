@@ -38,22 +38,29 @@ SHM_PATH = "/dev/shm/cd1_joint_feedback_v1"
 MUTEX_NAME = "Global\\Codex_CD1_Official_SDK_Motion"
 WAIT_OBJECT_0 = 0
 
-KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
-KERNEL32.CreateMutexW.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_int,
-    ctypes.c_wchar_p,
-]
-KERNEL32.CreateMutexW.restype = ctypes.c_void_p
-KERNEL32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-KERNEL32.WaitForSingleObject.restype = ctypes.c_uint32
-KERNEL32.ReleaseMutex.argtypes = [ctypes.c_void_p]
-KERNEL32.ReleaseMutex.restype = ctypes.c_int
-KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
-KERNEL32.CloseHandle.restype = ctypes.c_int
+KERNEL32 = (
+    ctypes.WinDLL("kernel32", use_last_error=True)
+    if sys.platform == "win32"
+    else None
+)
+if KERNEL32 is not None:
+    KERNEL32.CreateMutexW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_wchar_p,
+    ]
+    KERNEL32.CreateMutexW.restype = ctypes.c_void_p
+    KERNEL32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    KERNEL32.WaitForSingleObject.restype = ctypes.c_uint32
+    KERNEL32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    KERNEL32.ReleaseMutex.restype = ctypes.c_int
+    KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    KERNEL32.CloseHandle.restype = ctypes.c_int
 
 
 def acquire_motion_mutex() -> int:
+    if KERNEL32 is None:
+        raise RuntimeError("the shared PC motion mutex requires Windows")
     handle = KERNEL32.CreateMutexW(None, False, MUTEX_NAME)
     if not handle:
         raise OSError("failed to create the PC motion mutex")
@@ -65,6 +72,8 @@ def acquire_motion_mutex() -> int:
 
 
 def release_motion_mutex(handle: int) -> None:
+    if KERNEL32 is None:
+        raise RuntimeError("the shared PC motion mutex requires Windows")
     KERNEL32.ReleaseMutex(handle)
     KERNEL32.CloseHandle(handle)
 
