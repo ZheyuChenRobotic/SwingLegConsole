@@ -1,121 +1,330 @@
 # Reference Package, Auto-Zero, and Fatigue Runtime
 
-## Scope
+## Safety status
 
-`resources/swing-leg-test-260603.zip` is an immutable copy of the vendor
-`swing_leg_run` package.  The PC verifies its AArch64 identity and SHA-256
-before it is used as a planning anchor.  Its `enable_legs_mask` and
-`hipx_pos_list` describe a whole-leg hip-x program.  They are not evidence of
-a single-joint protocol and must never be converted into a joint bitmask.
+This repository contains a complete PC-side candidate implementation, not a
+claim of live hardware acceptance. The advanced limit, wheel, and multi-hour
+operations remain fail-closed until a fresh `CompatibilityProfile` contains a
+separate live-verification record for each requested operation. Source-code
+presence, marker strings, a matching vendor executable, or a healthy feedback
+stream cannot authorize motion by themselves.
 
-No code in `controller.reference_runtime` opens SSH, uploads a file, writes to
-the robot, or launches the vendor executable.  The module is intentionally a
-PC-side planner and audit trail.
+The implementation in this document performs no automatic deployment. The
+robot's persistent files are read-only: no upload, remote compilation, rename,
+configuration edit, chmod, or deletion is available from the application.
 
-## Fatigue schedule
+## Immutable package anchor
 
-The UI creates a local fatigue plan before any start request.  It supports the
-existing single-joint, multi-joint, and multi-leg selections but only records
-those selections; the actual sender remains the independently selected and
-freshly verified CompatibilityProfile route.
+`resources/swing-leg-test-260603.zip` is the immutable vendor reference. The PC
+checks the archive, AArch64 `swing_leg_run`, and recorded SHA-256 identity. The
+vendor INI exposes a whole-leg `enable_legs_mask` and `hipx_pos_list`; neither
+is evidence of a per-joint wire protocol. The application therefore uses the
+package only as an identity and behavior anchor.
 
-For multi-hour tests, the plan divides requested cycles into bounded segments.
-The executor contract is fail-closed between every segment:
+The future executable route deliberately retains the vendor process's ECAN
+initialization and ownership sequence. `ExistingFactoryReferenceAdapter`
+translates a PC-authored operation contract into the already installed
+`swing_leg_run + LD_PRELOAD` path. It has no stage/deploy method and cannot
+select itself: the fresh Profile must choose `factory_ecan_isolator`, list the
+exact operation as verified, and expose every required isolator capability.
 
-1. fresh feedback must cover 16/16 joints;
-2. the selected CompatibilityProfile route must still allow motion;
-3. no sender may remain after the preceding segment;
-4. the maximum temperature must stay below the existing UI temperature limit;
-5. an incomplete segment, missing feedback, or any cleanup anomaly ends the
-   session without automatic resume.
+## AutoSetHome2 boundary
 
-The plan itself is not an authorization to move a robot.  `route=none`, a
-failed profile, an unknown package hash, or an unverified isolated joint route
-remains blocked.
+AutoSetHome2 is a whole-robot calibration program. It is not a per-joint
+mechanical-limit detector and is never started by normal motion, a contact,
+reconnect, fault recovery, or a fatigue checkpoint. The application only
+parses already captured AutoSetHome2 text into states, transitions, terminal
+state, and failure evidence. The parser distinguishes `ENTER`, `EXIT`, and
+`source --> target` records, retains the transition target when a real log
+prints the source `EXIT` later, and still requires an observed routine/terminal
+exit before reporting a clean completion. Parsing creates no command path and
+never writes a zero.
 
-Even a generally supported CompatibilityProfile route is insufficient by
-itself: a fatigue or limit adapter must carry its own explicit live-verification
-flag. This prevents a short single-axis proof from silently becoming approval
-for hours-long cycling or a mechanical-limit search.
+A future AutoSetHome2 workflow must remain separate and require explicit
+operator authority, an unloaded robot, no sender, pre/post feedback capture,
+and its own cleanup proof.
 
-`run_fatigue_session()` is the reusable executor contract. A hardware route
-adapter supplies only three callbacks: start a segment, return its complete
-feedback/cleanup result, and emergency stop. The runner records every state
-transition and calls emergency stop for adapter exceptions, incomplete cycles,
-bad checkpoints, or unconfirmed cleanup. It does not infer a route from the
-archive and does not open a connection itself.
+## Runtime layers
 
-## Limit probes
+The safety ownership is intentionally split:
 
-`create_limit_probe_plan()` provides the same PC-side contract for one or more
-selected joints: approach, multi-signal contact confirmation, explicit
-backoff, and return. Contact requires fresh feedback plus rising torque, low
-velocity, and tracking error together; any isolated signal is insufficient.
-The plan also bounds an approach acceleration and a settle interval before the
-search starts, so a future adapter must ramp into a low speed rather than step
-directly into a mechanical contact.
-The plan emits `limit_contact_confirmed_backoff_required`, never a zeroing
-result. As with fatigue, an adapter must hold a verified isolated route before
-it can execute the plan.
+1. `reference_runtime.py` validates selections, fixture conditions, numerical
+   bounds, operation ordering, fatigue segmentation, and immutable contracts.
+   It opens no SSH connection.
+2. `compatibility.py` builds the cross-node, read-only Profile and assigns
+   authority per operation. Capability markers are evidence only.
+3. `ExistingFactoryReferenceAdapter` refreshes the Profile and physical-health
+   evidence before and after every sequential operation.
+4. `RobotConnection` owns the asynchronous supervisor, exact environment
+   mapping, shared remote lock, service handoff, output evidence, and cleanup.
+5. `cd1_factory_joint_isolator.cpp` owns the same-cycle feedback guards and the
+   body-limit and J4 state machines on the candidate route.
 
-`LimitExplorationSession` makes the contact rule stateful for J1/J2/J3 and for
-multiple selected legs.  Every axis keeps its own approach direction and
-confirmation count.  A physical limit and an earlier obstacle are deliberately
-handled in the same conservative sequence:
+No UI parameter can bypass these layers. Public factory calls reject private
+`_reference_*` values, and reference dispatch validates the immutable contract
+before creating a launcher environment.
 
-1. require several consecutive samples with a meaningful torque rise above
-   the fresh per-axis baseline, low velocity, and tracking error;
-2. reverse by the bounded backoff distance;
-3. require the adapter to confirm that resistance cleared;
-4. continue in the new direction, rather than treating ordinary contact as an
-   end-of-test condition.
+## Selection and operation ordering
 
-Torque is therefore the principal resistance signal, but never the sole
-signal or a raw absolute-value trigger.  Stale/non-finite feedback, an
-emergency-torque threshold, a missing
-backoff confirmation, a failed backoff, or too many reverse cycles is a hard
-hold condition.  This keeps obstacle response reversible while preserving a
-small, auditable emergency-stop set.  The session never writes a zero, changes
-calibration, or commands a route by itself.
+The operator explicitly selects legs and joints. Selecting more than one leg
+does not add J4 or any other joint. A segment expands into sequential units:
 
-## J4 low-speed plan
+- one `body_limit_cycle` for every selected leg and every selected J1/J2/J3;
+- one coordinated `wheel_low_speed_cycle` for all selected J4s, if J4 was
+  explicitly selected.
 
-The main window exposes a `J4 low speed` setting from 0.01 to 0.25 rad/s.  It
-is mirrored to the existing PC-side parameter model and creates a
-`WheelLowSpeedPlan` with bounded acceleration, position lead, and feedback
-timeout.  This is a human-selected planning speed, not a bypass around route
-verification.  It stays locked until a dedicated feedback-clamped J4 route has
-its own live verification record.  The existing connection, temperature,
-torque, and angle displays are intentionally not changed.
+J2 and J3 are exposed as distinct acceptance targets, while the command
+contract explicitly records their mechanical coupling. A J2 or J3 target may
+hold the paired companion; the held axis is never silently counted as the
+accepted target. Only one body target is explored at a time.
 
-J4 is deliberately excluded from the J1/J2/J3 mechanical end-stop search:
-the historical test record identifies it as a wheel joint, not a two-sided
-mechanical-travel calibration axis.  Its future route must instead require
-fresh feedback, speed/position-lead bounds, and an explicit release check.
+The visible `Safety parameters...` dialog edits only bounded fields that feed
+the immutable PC plan: J1-J3 half travel, approach speed and acceleration,
+body/wheel resistance thresholds, confirmation samples, stall speed, backoff,
+feedback timeout, temperature limit, requested cycle duration, J4 speed,
+segment size, segment pause, and the overall duration ceiling. Fixture and
+these fields are frozen while a run is active. Except for the existing J4
+speed and cycle-count preferences, safety values and fixture acknowledgement
+are session-scoped so a different robot or stand cannot inherit them silently.
 
-## AutoSetHome2
+## Fixture and stand policy
 
-AutoSetHome2 is recorded as a whole-robot calibration policy only.  The
-ordinary joint/limit/fatigue path never starts it.  A mechanical limit contact
-is not an automatic zeroing event.  Existing AutoSetHome2 output can be parsed
-as read-only evidence of states, transitions, terminal state and failure words
-for later diagnosis; parsing it does not create a control path.
+Long-running reference tests default to `unconfirmed` and cannot arm. SSH and
+joint feedback cannot prove the physical stand, so the operator must select an
+explicit setup:
 
-An explicit future whole-robot calibration workflow must require separate
-operator approval, an unloaded robot, no active sender, and pre/post feedback
-capture.  It is intentionally outside this runtime.
+- `body_joint_fixture` (`mode=1`): body independently supported, only J1-J3,
+  and the complete selected sweep/backoff volume clear;
+- `wheel_fixture` (`mode=2`): body supported, only J4, every selected wheel
+  suspended and clear of guards, cables, and stand members;
+- `full_clearance_fixture` (`mode=3`): body supported, with complete clearance
+  for every selected body joint and wheel.
 
-## Debug data
+The PC rejects incompatible selections. Every reference contract carries
+`CD1_REFERENCE_RUNTIME=1`, `CD1_FIXTURE_MODE`, and
+`CD1_FIXTURE_ACKNOWLEDGED=1`. The candidate isolator validates the combination
+before the first active joint frame. It emits `TEST_ENVIRONMENT_ACCEPTED` on
+success or `TEST_ENVIRONMENT_REFUSED` and interrupts before the active frame on
+failure.
 
-Each requested run creates a redacted local JSONL record below the app data
-directory in `debug/fatigue/`.  It captures the plan ID, package identity,
-selection, compatibility status, segmentation, checkpoint outcome, cleanup
-state and stop reason.  Keys matching password, passphrase, token, secret or
-private-key are redacted.  The trace is PC-local and is never copied to the
-robot.
+Fixture selection does not alter gains, speed, torque thresholds, or route
+authority. Start torque remains a per-axis baseline, and any unexpected fixture
+contact is handled as physical resistance. Thresholds still require later
+hardware validation for each fixture/model combination.
 
-The limit state machine additionally writes `limit.action` records whenever a
-candidate, reverse/backoff, resume, or hard hold is selected.  A future route
-adapter must add its raw feedback samples, command acknowledgement, and
-backoff-clear evidence to the same PC-local trace before it may be treated as
-an executable route.
+Fixture acknowledgement is not persisted in `QSettings`. Every application
+start returns to `unconfirmed`; reconnecting a different CD1 or changing the
+stand requires a fresh physical-clearance acknowledgement.
+
+## J1-J3 limit and obstacle state machine
+
+A confirmed contact requires several consecutive fresh samples satisfying all
+of the following:
+
+- absolute torque exceeds the configured confirmation threshold;
+- torque has risen meaningfully above the fresh per-axis baseline;
+- measured velocity is near the stall threshold;
+- command-to-feedback tracking error is meaningful.
+
+This makes torque the primary resistance signal without treating one noisy
+sample or a constant gravity load as a mechanical limit. Resistance alone still
+cannot distinguish an unexpected obstacle from an intended end stop. A contact
+is eligible to consume a mechanical-limit hit only when the commanded travel is
+inside the bounded edge region of the current search. Earlier resistance is an
+obstacle: it must unload and reverse, but it does not consume a limit hit or make
+the cycle appear complete. Both cases follow the same bounded reversible
+sequence:
+
+1. ramp toward the current side at the configured speed and acceleration;
+2. hold the contact candidate while collecting consecutive evidence;
+3. reverse in the same protection cycle and back off a bounded distance;
+4. require feedback proof that the joint moved away and resistance cleared;
+5. emit distinct obstacle or limit evidence and continue toward the opposite
+   side;
+6. only after both edge contacts are proven, return to the feedback-derived midpoint and
+   require a final confirmation before release.
+
+The software travel cap and an early obstacle are not accepted as physical
+limits. Obstacle reversals have their own counter and cannot exhaust or satisfy
+the planned limit-hit budget. Stale or
+non-finite feedback, emergency torque, overspeed, missing backoff proof,
+midpoint-return failure, or an exhausted reversal budget blocks the entire
+operation. No zero or calibration value is written.
+
+## J4 low-speed wheel state machine
+
+The visible requested speed is bounded to `0.01..0.25 rad/s`. A
+`WheelLowSpeedPlan` also bounds acceleration, feedback age, position lead,
+overspeed, normal resistance torque, emergency torque, stall speed, stop speed,
+stop-confirmation duration, and consecutive contact samples.
+
+Every selected wheel must provide fresh 16/16-status feedback before the group
+can leave zero. Normal resistance requires torque plus low-speed evidence over
+multiple samples. When any selected wheel confirms resistance, the complete
+group is commanded to zero. Direction changes only after every selected wheel
+has remained below the stop threshold for the required duration. Emergency
+torque, overspeed, excessive position lead, stale feedback, or a missing wheel
+is a hard block rather than an automatic retry.
+
+J4 never enters the J1-J3 mechanical-limit scanner. Historical global SDK,
+`MOTION_SDK_MODE`, `SDK_MODE`, `JOINTS_CMD`, NAV, and cargo/state16 paths are
+not fallback routes for this operation.
+
+The legacy global-SDK daemon, direct-cycle sender, and unsupervised vendor
+`start()` methods reject before opening remote I/O. They remain in source only
+as reviewable history; no caller can use them as a bypass around the reference
+runtime contract.
+
+## Multi-hour segmentation and checkpoints
+
+The plan computes the complete number of sequential operations and raises a
+too-short requested body cycle to cover center-to-side-A-to-side-B-to-midpoint,
+including acceleration and settle allowances. It rejects any plan whose
+estimated motion plus bounded operation/checkpoint overhead exceeds the
+operator's maximum duration.
+
+Runs are divided into bounded segments. The adapter performs these six
+cross-node checks from one fresh Profile at every segment boundary:
+
+1. identity node reachable and authenticated;
+2. exact existing artifacts and required capabilities present;
+3. identity services active and ECAN link `LOWER_UP`;
+4. healthy 16/16 feedback from the identity or companion node;
+5. at least 25% CPU idle and 2048 MB available on every involved node;
+6. no conflict process or residual sender; remote `flock` remains the atomic
+   ownership decision.
+
+Temperature must also be fresh and below the existing UI threshold. Every
+individual operation is followed by another complete Profile refresh and
+temperature check before the next leg/joint can start. A revoked route, changed
+hash/capability, feedback loss, resource failure, residual sender, stale
+temperature, incomplete markers, or cleanup anomaly stops the session.
+
+Each operation has its own deadline (`contract maximum + bounded margin`) as
+well as the overall fatigue deadline. Adapter exception messages are normalized
+and bounded in the PC trace so the exact failure reason is retained without
+creating unbounded log lines.
+
+## Launcher ownership and cleanup
+
+The candidate launcher validates the existing `/run/lock/cd1-motion.lock` as a
+regular, non-symlink file owned by `user`; it creates it as `user:user/0664`
+only when absent, opens it read-only, and acquires non-blocking `flock`. This
+avoids root `O_CREAT` failures on systems with `fs.protected_regular`.
+
+The launcher checks services, ECAN, CPU, memory, recent critical errors, and
+sender processes before starting. While holding the shared lock, it verifies
+all four existing artifacts as regular non-symlink files with exact SHA-256,
+and repeats the same proof immediately before process execution; a file change
+at either point aborts before motion. The feedback listener is established
+before the exclusive service handoff. After the isolator has announced its
+ready gate, but immediately before `motion_master` is stopped, the read-only
+command snapshot helper requires at least five stationary command frames
+spanning at least 0.20 seconds, all 16 command velocities at or below
+`0.001 rad/s`, no more than `0.002 rad` position drift, no more than `0.25 N·m`
+torque drift, absolute feed-forward torque no greater than `30 N·m`, and an
+unchanged gain/control signature across the proof window. It writes one
+root-owned, mode-0600, single-link tmpfs snapshot with exclusive creation. The
+isolator rejects a snapshot older than five seconds and revalidates ownership,
+mode, link count, exact size, checksum, finite values, gains, and control mode,
+then forces velocity and torque fields to zero before using the positions as
+strict unselected-slot holds.
+
+Operation acceptance is independent of the isolator's own markers. The
+external sniffer must provide exactly 16 strict, unique slot records; embedded
+diagnostic text and duplicate slots are rejected. A body target must demonstrate
+the planned minimum independent position range (up to the bounded 0.30-rad
+acceptance cap), while all unselected slots remain inside their hold envelopes.
+
+Every reference safety failure rewrites the current command to all-passive,
+attempts that passive frame with burst count fixed to one, latches all later
+frames passive, and only then raises `SIGINT`. Normal completion uses a distinct
+passive-before-signal marker, so a caught signal or failed passive send cannot
+masquerade as success.
+
+Cleanup disables recursive traps, interrupts the exact owned runner, stops the
+temporary sniffer, removes only known volatile feedback/snapshot/gate objects,
+and only then restores and rechecks `motion_master`. It confirms both services
+and the absence of `swing_leg_run`, and emits either
+`NO_DEPLOY_RUNTIME_CLEAN` or `NO_DEPLOY_RUNTIME_DIRTY`. This ordering prevents
+a temporary dual feedback receiver during restoration. A cleanup failure
+overrides an otherwise zero command exit. A contradictory “restored then dirty”
+log is still rejected.
+
+Every segment also owns a random 128-bit run identity, cancellation-token path,
+and root-owned runner record. The identity is present in the exact `timeout`
+command line. Escalation validates the secure runner inode, numeric PID,
+`timeout` executable, `swing_leg_run` argument, and matching run identity before
+raising `SIGINT`; this prevents a stale/reused PID from targeting another
+page's similar process. A preflight failure or lock refusal cannot trigger
+process-name cleanup. Postflight fallback is allowed only after a matching
+`REFERENCE_RUNNER_READY` identity was observed and services/runtime objects are
+already proven clean. Emergency cleanup remains limited to this exact runner,
+the known volatile feedback/snapshot objects, and the mutually exclusive
+channel.
+
+## Debug evidence
+
+Two PC-local JSONL layers are used:
+
+- `debug/runtime/runtime_debug.jsonl` captures application lifecycle,
+  unhandled process/thread exceptions, worker failures, fixture changes, and a
+  bounded previous-file rotation. Worker traceback capture does not depend on
+  being able to attach a custom attribute to the original exception.
+  `fatal_debug.log` receives `faulthandler` output.
+- `debug/fatigue/<run_id>.jsonl` uses a UTC timestamp plus a complete random
+  128-bit UUID and captures the immutable plan, package hash,
+  fixture policy, exact operation contracts, pre/postflight samples, dispatch,
+  per-operation markers plus target position range and peak torque,
+  checkpoints, cancellation, cleanup, and final reason. Every pre/postflight
+  checkpoint also retains model evidence, exact observed file hashes,
+  capabilities, services, ECAN state, route status and
+  `verified_operations`. The active file
+  rotates at 32 MiB and keeps at most eight historical parts.
+  `<run_id>.plan.json` is exclusively created and retains the first redacted
+  authorization plan; a pre-existing anchor refuses identity reuse rather
+  than appending a second run beneath it.
+  `<run_id>.status.json` retains the newest terminal event, so bounded
+  retention cannot erase the run anchor or outcome.
+
+Every complete reference-runtime stdout/stderr line is also retained as a
+`factory.output` event. A line longer than 64 KiB is a fail-closed protocol
+error rather than a reason to truncate evidence silently.
+
+High-rate observations are throttled while every state/action transition is
+retained. Credential-like keys and inline values are redacted. Logs are never
+copied to the robot. If the fatigue log becomes unwritable during an abort,
+physical cleanup still runs first; the log failure is appended to, rather than
+replacing, the original feedback/temperature/route stop reason.
+
+The packaged executable accepts only the explicit `--offline-smoke-test`
+diagnostic flag for automated startup validation. It initializes the same UI
+and debug stack, performs no connection, and exits through the Qt event loop
+after approximately 1.5 seconds; `--help` or ordinary startup never imply this
+behavior.
+
+Release packaging includes the reference resources, protected isolator source,
+and command-snapshot helper. Historical global-SDK, direct-cycle, and
+unprotected vendor sender payloads remain reviewable in the source tree but are
+deliberately excluded from the EXE distribution.
+
+## Known limitations and required live work
+
+- No compatible robot is currently available, so the new source has not been
+  compiled on the target or exercised against live ECAN feedback.
+- The known robot-side isolator hash is not the advanced source in this tree;
+  advanced capability discovery and offline tests therefore must not unlock it.
+- Linux C++ is checked by the repository's Ubuntu CI workflow; Windows MinGW
+  cannot compile this preload library because it lacks Linux `dlfcn` and socket
+  interfaces.
+- Fixture selection records an operator assertion; it cannot sense mechanical
+  clearance. Per-model and per-fixture thresholds still need protected live
+  characterization.
+- AutoSetHome2 remains outside the normal runtime.
+
+Future acceptance must proceed one operation and one model at a time: read-only
+Profile, exact artifact/hash review, zero-command fixture preflight, one
+low-speed target, physical/feedback/torque evidence, same-cycle unloading,
+postflight 16/16 feedback, empty sender list, released PC/remote locks, and an
+explicit “restored, may continue” handoff. Only that evidence may add the exact
+operation to `verified_operations`; it must never unlock the global SDK.

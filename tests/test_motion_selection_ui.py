@@ -10,15 +10,45 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QSettings
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
-from ui.main_window import MainWindow
+from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
+from controller.robot import RobotError
+from ui.main_window import MainWindow, Worker
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "resources" / "swing-leg-test-260603.zip"
 SDK_PAYLOAD = ROOT / "payload" / "cd1_joint_motion_test.txt"
 DIRECT_CYCLE_PAYLOAD = ROOT / "payload" / "cd1_cycle_controller.cpp"
+
+
+class WorkerDiagnosticsTests(unittest.TestCase):
+    def test_restricted_exception_still_reaches_error_signal_and_debug_log(self) -> None:
+        class RestrictedError(Exception):
+            def __setattr__(self, name: str, value: object) -> None:
+                if name == "__traceback_text__":
+                    raise AttributeError("exception attributes are locked")
+                super().__setattr__(name, value)
+
+        failure = RestrictedError("original worker failure")
+
+        def fail() -> None:
+            raise failure
+
+        worker = Worker(fail)
+        errors: list[Exception] = []
+        finished: list[bool] = []
+        worker.signals.error.connect(errors.append)
+        worker.signals.finished.connect(lambda: finished.append(True))
+        with patch("ui.main_window.log_runtime_event") as record:
+            worker.run()
+
+        self.assertEqual(errors, [failure])
+        self.assertEqual(finished, [True])
+        self.assertEqual(record.call_args.args, ("worker.exception",))
+        self.assertEqual(record.call_args.kwargs["message"], "original worker failure")
+        self.assertIn("RestrictedError", record.call_args.kwargs["traceback"])
 
 
 class MotionSelectionUiTests(unittest.TestCase):
@@ -35,6 +65,21 @@ class MotionSelectionUiTests(unittest.TestCase):
             settings=QSettings(str(self.settings_path), QSettings.IniFormat),
         )
         self.app.processEvents()
+        self.default_test_environment = (
+            self.window.test_environment_combo.currentData()
+        )
+        self._acknowledge_fixture("full_clearance_fixture")
+
+    def _acknowledge_fixture(self, mode: str) -> None:
+        fixture_index = self.window.test_environment_combo.findData(mode)
+        self.assertGreaterEqual(fixture_index, 0)
+        self.window.test_environment_combo.setCurrentIndex(fixture_index)
+        with patch(
+            "ui.main_window.QMessageBox.question",
+            return_value=QMessageBox.Yes,
+        ):
+            self.window._acknowledge_test_environment()
+        self.app.processEvents()
 
     def tearDown(self) -> None:
         self.window.close()
@@ -48,6 +93,7 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window.joint_buttons[2].click()
         self.window.joint_buttons[3].click()
         self.app.processEvents()
+        self._acknowledge_fixture("full_clearance_fixture")
 
         self.assertTrue(all(button.isEnabled() for button in self.window.joint_buttons))
         self.assertEqual(self.window.motion_mode_combo.currentData(), "multi_joint")
@@ -57,16 +103,97 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertIn("关节3", self.window.motion_summary.text())
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
-    def test_second_leg_keeps_both_legs_and_forces_all_joints(self) -> None:
+    def test_fixture_defaults_locked_and_explicit_mode_is_visible(self) -> None:
+        self.assertEqual(self.default_test_environment, "unconfirmed")
+        self.assertFalse(self.window.test_environment_combo.isHidden())
+        self.assertEqual(
+            self.window.test_environment_combo.currentData(),
+            "full_clearance_fixture",
+        )
+        self.assertTrue(self.window._test_environment_acknowledged())
+        self.assertFalse(self.window.test_environment_ack_button.isHidden())
+
+    def test_fixture_selection_alone_never_counts_as_acknowledgement(self) -> None:
+        self.window._reset_test_environment_acknowledgement("test")
+        fixture_index = self.window.test_environment_combo.findData(
+            "body_joint_fixture"
+        )
+        self.window.test_environment_combo.setCurrentIndex(fixture_index)
+        self.assertFalse(self.window._test_environment_acknowledged())
+        self.assertIn(
+            "fixture requirements have not been acknowledged",
+            self.window._motion_block_reason(),
+        )
+
+    def test_fixture_mode_must_match_the_selected_joint_family(self) -> None:
+        wheel_fixture = self.window.test_environment_combo.findData(
+            "wheel_fixture"
+        )
+        self.window.test_environment_combo.setCurrentIndex(wheel_fixture)
+        self.assertIn(
+            "cannot include J1/J2/J3", self.window._motion_block_reason()
+        )
+        self.window.joint_buttons[3].click()
+        self.window.joint_buttons[0].click()
+        self.app.processEvents()
+        self._acknowledge_fixture("wheel_fixture")
+        self.assertEqual(self.window._selected_joints(), [4])
+        self.assertFalse(self.window._has_unsupported_joint_selection())
+
+    def test_fixture_acknowledgement_resets_for_a_new_connection(self) -> None:
+        self.assertEqual(
+            self.window.test_environment_combo.currentData(),
+            "full_clearance_fixture",
+        )
+        self.window._reset_test_environment_acknowledgement("test")
+        self.assertEqual(
+            self.window.test_environment_combo.currentData(), "unconfirmed"
+        )
+        self.assertIn("unconfirmed", self.window._motion_block_reason())
+
+    def test_fixture_acknowledgement_is_scoped_to_the_exact_axis_selection(self) -> None:
+        self.assertEqual(
+            self.window.test_environment_combo.currentData(),
+            "full_clearance_fixture",
+        )
+
+        self.window.leg_buttons[1].click()
+        self.app.processEvents()
+
+        self.assertEqual(self.window._selected_legs(), [1, 2])
+        self.assertEqual(
+            self.window.test_environment_combo.currentData(), "unconfirmed"
+        )
+        self.assertIn("unconfirmed", self.window._motion_block_reason())
+
+    def test_close_is_blocked_while_a_background_task_can_touch_the_window(self) -> None:
+        event = Mock()
+        self.window.busy_count = 1
+        try:
+            with patch("ui.main_window.QMessageBox.warning") as warning:
+                self.window.closeEvent(event)
+            event.ignore.assert_called_once_with()
+            event.accept.assert_not_called()
+            warning.assert_called_once()
+        finally:
+            self.window.busy_count = 0
+
+    def test_second_leg_keeps_explicit_joint_selection_and_never_adds_j4(self) -> None:
         self.window.leg_buttons[1].click()
         self.app.processEvents()
 
         self.assertFalse(self.window.joint_choice_panel.isHidden())
         self.assertIn("多腿活动", self.window.motion_summary.text())
         self.assertEqual(self.window._selected_legs(), [1, 2])
-        self.assertEqual(self.window._selected_joints(), [1, 2, 3, 4])
+        self.assertEqual(self.window._selected_joints(), [1])
         self.assertEqual(self.window.motion_mode_combo.currentData(), "multi_leg")
-        self.assertTrue(all(not button.isEnabled() for button in self.window.joint_buttons))
+        self.assertTrue(all(button.isEnabled() for button in self.window.joint_buttons))
+        self.window.joint_buttons[1].click()
+        self.window.joint_buttons[2].click()
+        self.app.processEvents()
+        self._acknowledge_fixture("full_clearance_fixture")
+        self.assertEqual(self.window._selected_joints(), [1, 2, 3])
+        self.assertNotIn(4, self.window._selected_joints())
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
     def test_returning_to_one_leg_restores_free_joint_selection(self) -> None:
@@ -76,9 +203,8 @@ class MotionSelectionUiTests(unittest.TestCase):
 
         self.assertEqual(self.window._selected_legs(), [2])
         self.assertTrue(all(button.isEnabled() for button in self.window.joint_buttons))
+        self.window.joint_buttons[3].click()
         self.window.joint_buttons[0].click()
-        self.window.joint_buttons[1].click()
-        self.window.joint_buttons[2].click()
         self.app.processEvents()
         self.assertEqual(self.window._selected_joints(), [4])
         self.assertEqual(self.window.motion_mode_combo.currentData(), "single_joint")
@@ -111,14 +237,17 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window.leg_buttons[2].click()
         self.window.leg_buttons[0].click()
         self.app.processEvents()
+        self._acknowledge_fixture("full_clearance_fixture")
         self.assertEqual(self.window._selected_legs(), [3])
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
     def test_leg_three_combination_requires_pc_calibration_profile(self) -> None:
         self.window.leg_buttons[2].click()
         self.window.leg_buttons[0].click()
-        self.window.joint_buttons[3].click()
+        self.window.joint_buttons[1].click()
+        self.window.joint_buttons[2].click()
         self.app.processEvents()
+        self._acknowledge_fixture("full_clearance_fixture")
         self.assertEqual(self.window._selected_legs(), [3])
         self.assertEqual(self.window._selected_joints(), [1, 2, 3])
         self.assertIn("逐轴完成双侧校准", self.window._motion_block_reason())
@@ -137,6 +266,11 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.assertIn("腿3 关节2", self.window.limit_status_label.text())
         self.assertIn("第1侧", self.window.limit_status_label.text())
+        previous = self.window.limit_status_label.text()
+        self.window._update_limit_status_from_log(
+            "diagnostic expected LIMIT_CONTACT leg=1 joint=1 hit=9"
+        )
+        self.assertEqual(self.window.limit_status_label.text(), previous)
 
     def test_connected_wifi_entry_uses_profile_companion_for_temperature(self) -> None:
         class RecordingPool:
@@ -171,11 +305,11 @@ class MotionSelectionUiTests(unittest.TestCase):
     def test_subtitle_does_not_add_aos_page_copy(self) -> None:
         self.assertNotIn(" AOS", self.window.payload_label.text())
 
-    def test_manual_deploy_and_diagnostic_buttons_are_hidden(self) -> None:
+    def test_manual_deploy_diagnostics_are_hidden_but_safe_parameters_are_visible(self) -> None:
         self.assertTrue(self.window.deploy_button.isHidden())
         self.assertTrue(self.window.preflight_card.isHidden())
         self.assertTrue(self.window.restore_button.isHidden())
-        self.assertTrue(self.window.parameter_button.isHidden())
+        self.assertFalse(self.window.parameter_button.isHidden())
 
     def test_unverified_fatigue_and_limit_adapter_cannot_reach_remote_start(self) -> None:
         transport = Mock()
@@ -187,6 +321,10 @@ class MotionSelectionUiTests(unittest.TestCase):
             motion_allowed=True,
             selected_motion_route="factory_ecan_isolator",
             block_reason="",
+            route=lambda _name: SimpleNamespace(
+                status="supported",
+                verified_operations=("factory_single_run",),
+            ),
         )
         self.window.compatibility_profile = self.window.robot._compatibility_profile
         self.window.deployed = True
@@ -195,6 +333,38 @@ class MotionSelectionUiTests(unittest.TestCase):
             self.window._start_test()
         self.window._run_task.assert_not_called()  # type: ignore[union-attr]
         warning.assert_called_once()
+        self.assertIn("分段疲劳运行", warning.call_args.args[2])
+        self.assertIn("力矩/限位反转", warning.call_args.args[2])
+
+    def test_pc_plan_error_is_shown_without_starting_a_background_or_remote_task(self) -> None:
+        transport = Mock()
+        transport.is_active.return_value = True
+        client = Mock()
+        client.get_transport.return_value = transport
+        self.window.robot._client = client
+        profile = SimpleNamespace(
+            motion_allowed=True,
+            selected_motion_route="factory_ecan_isolator",
+            block_reason="",
+            route=lambda _name: SimpleNamespace(
+                status="supported",
+                verified_operations=("fatigue_runtime", "limit_exploration"),
+            ),
+        )
+        self.window.robot._compatibility_profile = profile
+        self.window.compatibility_profile = profile
+        self.window.deployed = True
+        self.window.robot.build_reference_fatigue_plan = Mock(
+            side_effect=RobotError("offline plan rejected")
+        )  # type: ignore[method-assign]
+        self.window._run_task = Mock()  # type: ignore[method-assign]
+
+        with patch("ui.main_window.QMessageBox.warning") as warning:
+            self.window._start_test()
+
+        self.window._run_task.assert_not_called()  # type: ignore[union-attr]
+        warning.assert_called_once()
+        self.assertIn("offline plan rejected", warning.call_args.args[2])
 
     def test_j4_selection_creates_wheel_plan_not_mechanical_limit_plan(self) -> None:
         transport = Mock()
@@ -206,11 +376,16 @@ class MotionSelectionUiTests(unittest.TestCase):
             motion_allowed=True,
             selected_motion_route="factory_ecan_isolator",
             block_reason="",
+            route=lambda _name: SimpleNamespace(
+                status="supported",
+                verified_operations=("fatigue_runtime", "wheel_low_speed"),
+            ),
         )
         self.window.compatibility_profile = self.window.robot._compatibility_profile
         self.window.deployed = True
         self.window.joint_buttons[3].click()
         self.window.joint_buttons[0].click()
+        self._acknowledge_fixture("wheel_fixture")
         wheel_builder = Mock(wraps=self.window.robot.build_reference_wheel_low_speed_plan)
         limit_builder = Mock(wraps=self.window.robot.build_reference_limit_probe_plan)
         self.window.robot.build_reference_wheel_low_speed_plan = wheel_builder  # type: ignore[method-assign]
@@ -218,9 +393,11 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window._run_task = Mock()  # type: ignore[method-assign]
         with patch("ui.main_window.QMessageBox.warning"):
             self.window._start_test()
-        wheel_builder.assert_called_once()
+        # The wheel plan is built once to derive the safe full-cycle duration
+        # and once as the immutable operation plan dispatched by the UI.
+        self.assertEqual(wheel_builder.call_count, 2)
         limit_builder.assert_not_called()
-        self.window._run_task.assert_not_called()  # type: ignore[union-attr]
+        self.window._run_task.assert_called_once()  # type: ignore[union-attr]
 
     def test_sdk_trajectory_is_applied_only_to_selected_joints(self) -> None:
         source = SDK_PAYLOAD.read_text(encoding="utf-8")
@@ -294,12 +471,31 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertTrue(values["wheel_position_servo_enabled"])
         self.assertEqual(values["torque_limit"], 3.0)
 
-    def test_leg_speed_is_user_adjustable_down_to_one_hundredth_hz(self) -> None:
-        speed = self.window.parameter_dialog.freq_spin
+    def test_limit_speed_is_user_adjustable_down_to_one_hundredth_rad_s(self) -> None:
+        speed = self.window.parameter_dialog.limit_speed_spin
         self.assertEqual(speed.minimum(), 0.01)
-        self.assertEqual(speed.maximum(), 0.50)
+        self.assertEqual(speed.maximum(), 0.25)
         speed.setValue(0.03)
-        self.assertEqual(self.window.parameter_dialog.values()["swing_freq"], 0.03)
+        self.assertEqual(self.window.parameter_dialog.values()["limit_speed"], 0.03)
+
+    def test_fatigue_segmentation_controls_are_bounded_and_reach_parameters(self) -> None:
+        dialog = self.window.parameter_dialog
+        self.assertEqual(dialog.cycle_count_spin.maximum(), 200_000)
+        self.assertEqual(self.window.run_count_spin.maximum(), 200_000)
+        dialog.segment_cycles_spin.setValue(50)
+        dialog.segment_pause_spin.setValue(7.0)
+        dialog.maximum_hours_spin.setValue(12.0)
+        values = self.window._parameters()
+        self.assertEqual(values["fatigue_segment_cycles"], 50)
+        self.assertEqual(values["fatigue_pause_seconds"], 7.0)
+        self.assertEqual(values["fatigue_maximum_hours"], 12.0)
+
+    def test_visible_feedback_safety_bounds_match_the_bottom_layer(self) -> None:
+        dialog = self.window.parameter_dialog
+        self.assertEqual(dialog.velocity_limit_spin.minimum(), 0.01)
+        self.assertEqual(dialog.velocity_limit_spin.maximum(), 0.10)
+        self.assertEqual(dialog.feedback_timeout_spin.minimum(), 0.3)
+        self.assertEqual(dialog.feedback_timeout_spin.maximum(), 2.0)
 
     def test_visible_j4_low_speed_control_is_bounded_and_mirrored_to_planner(self) -> None:
         speed = self.window.wheel_speed_control_spin
@@ -311,11 +507,30 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(self.window.parameter_dialog.wheel_speed_spin.value(), 0.12)
         self.assertEqual(self.window._parameters()["wheel_speed"], 0.12)
 
+    def test_reference_adapter_is_installed_but_wheel_speed_freezes_during_a_run(self) -> None:
+        self.assertIsInstance(
+            self.window.robot._reference_runtime_adapter,
+            ExistingFactoryReferenceAdapter,
+        )
+        with self.window.robot._lock:
+            self.window.robot._reference_runtime_running = True
+        try:
+            self.window._update_controls()
+            self.assertFalse(self.window.wheel_speed_control_spin.isEnabled())
+            self.assertFalse(self.window.parameter_button.isEnabled())
+        finally:
+            with self.window.robot._lock:
+                self.window.robot._reference_runtime_running = False
+            self.window._update_controls()
+
     def test_parameters_and_selection_persist(self) -> None:
         self.window.run_count_spin.setValue(12)
         self.window.wheel_speed_control_spin.setValue(0.12)
         self.window.leg_buttons[1].click()
         self.window.leg_buttons[2].click()
+        self.window.joint_buttons[1].click()
+        self.window.joint_buttons[2].click()
+        self.window.joint_buttons[3].click()
         self.window._save_settings()
         self.window.settings.sync()
 
@@ -331,13 +546,20 @@ class MotionSelectionUiTests(unittest.TestCase):
             self.assertEqual(restored.parameter_dialog.kd_spin.value(), 20.0)
             self.assertEqual(restored.parameter_dialog.wheel_speed_spin.value(), 0.12)
             self.assertEqual(restored.wheel_speed_control_spin.value(), 0.12)
+            self.assertEqual(
+                restored.test_environment_combo.currentData(),
+                "unconfirmed",
+            )
+            self.assertIsNone(
+                restored.settings.value("motion/test_environment", None)
+            )
             self.assertEqual(restored.parameter_dialog.cycle_count_spin.value(), 12)
             self.assertEqual(restored.run_count_spin.value(), 12)
             self.assertEqual(restored.motion_mode_combo.currentData(), "multi_leg")
             self.assertEqual(restored._selected_legs(), [1, 2, 3])
             self.assertEqual(restored._selected_joints(), [1, 2, 3, 4])
             self.assertIn("腿1、腿2、腿3", restored.motion_summary.text())
-            self.assertIn("每腿关节1～4", restored.motion_summary.text())
+            self.assertIn("每腿 关节1、关节2、关节3、关节4（轮）", restored.motion_summary.text())
         finally:
             restored.close()
 

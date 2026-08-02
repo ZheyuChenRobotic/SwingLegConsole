@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,11 +14,17 @@ from controller.compatibility import (
     BLOCKED,
     CD1_EXISTING_FACTORY_HASHES,
     FACTORY_ECAN_ROUTE,
+    FACTORY_SINGLE_RUN_OPERATION,
+    FATIGUE_RUNTIME_OPERATION,
+    LIMIT_EXPLORATION_OPERATION,
+    WHEEL_LOW_SPEED_OPERATION,
     FACTORY_SNIFFER_HANDOFF_ROUTE,
+    FAILED_FEEDBACK_LOST_AFTER_MOTION,
     FAILED_FEEDBACK_LOST_BEFORE_MOTION,
     FAILED_NO_EFFECTIVE_MOTION,
     GLOBAL_SDK_ROUTE,
     NO_MOTION_ROUTE,
+    REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES,
     REQUIRED_ISOLATOR_CAPABILITIES,
     PHYSICAL_LINK_CONFIRMED_BELOW_ACCEPTANCE,
     SUPPORTED,
@@ -37,6 +46,7 @@ from controller.compatibility import (
     write_profile_bundle,
 )
 from controller.robot import RobotConnection, RobotError
+from controller.reference_runtime import DebugTraceRecorder, create_fatigue_plan
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,6 +145,9 @@ class ReadOnlyProbeTests(unittest.TestCase):
             "/run/lock/cd1-motion.lock",
         ):
             self.assertNotIn(forbidden, script)
+
+        for capability in REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES:
+            self.assertIn(capability, script)
 
     def test_companion_probe_subscribes_but_never_publishes_or_calls_sdk(self) -> None:
         script = companion_probe_script()
@@ -241,12 +254,422 @@ class CompatibilityMatrixTests(unittest.TestCase):
         self.assertEqual(profile.selected_motion_route, FACTORY_ECAN_ROUTE)
         self.assertTrue(profile.motion_allowed)
         self.assertEqual(profile.route(FACTORY_ECAN_ROUTE).status, SUPPORTED)
+        self.assertEqual(
+            profile.route(FACTORY_ECAN_ROUTE).verified_operations,
+            (FACTORY_SINGLE_RUN_OPERATION,),
+        )
         sdk = profile.route(GLOBAL_SDK_ROUTE)
         self.assertEqual(sdk.status, UNSUPPORTED_ISOLATED)
         self.assertIn("16槽", sdk.reason)
         self.assertIn("command=0返回-1", sdk.reason)
         self.assertIn("zero-hold", sdk.reason)
         self.assertIn("/MOTION_SDK_MODE", sdk.reason)
+
+    def test_advanced_marker_presence_alone_never_authorizes_fatigue_motion(self) -> None:
+        identity = replace(
+            self._identity(),
+            capabilities=(
+                REQUIRED_ISOLATOR_CAPABILITIES
+                + REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES
+            ),
+        )
+        profile = build_compatibility_profile(
+            self._pc(), identity, self._companion()
+        )
+        route = profile.route(FACTORY_ECAN_ROUTE)
+        self.assertTrue(profile.motion_allowed)
+        self.assertEqual(route.verified_operations, (FACTORY_SINGLE_RUN_OPERATION,))
+        self.assertNotIn(FATIGUE_RUNTIME_OPERATION, route.verified_operations)
+        self.assertNotIn(LIMIT_EXPLORATION_OPERATION, route.verified_operations)
+        self.assertNotIn(WHEEL_LOW_SPEED_OPERATION, route.verified_operations)
+        conclusion = next(
+            item
+            for item in profile.conclusions
+            if item.subject == "reference_fatigue_runtime_capabilities"
+        )
+        self.assertEqual(conclusion.status, "success")
+        self.assertIn("capability_presence_alone_never_unlocks_motion", conclusion.detail)
+
+    def test_operator_parameters_cannot_self_authorize_new_runtime_operations(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1], [1],
+            {"cycle_count": 1, "motion_seconds": 8, "fatigue_route_verified": True},
+        )
+        limit = robot.build_reference_limit_probe_plan(
+            [1], [1], {"limit_route_verified": True}
+        )
+        wheel = robot.build_reference_wheel_low_speed_plan(
+            [1], {"wheel_route_verified": True}
+        )
+        self.assertFalse(fatigue.execution_allowed)
+        self.assertFalse(limit.execution_allowed)
+        self.assertFalse(wheel.execution_allowed)
+
+    def test_wheel_fatigue_cycle_includes_two_ramps_and_proven_stops(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (
+            FACTORY_SINGLE_RUN_OPERATION,
+            FATIGUE_RUNTIME_OPERATION,
+            WHEEL_LOW_SPEED_OPERATION,
+        )
+        profile = replace(
+            profile,
+            routes=tuple(
+                replace(item, verified_operations=operations)
+                if item.route == FACTORY_ECAN_ROUTE
+                else item
+                for item in profile.routes
+            ),
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        plan = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1],
+            [4],
+            {
+                "cycle_count": 1,
+                "motion_seconds": 2.0,
+                "wheel_speed": 0.05,
+                "wheel_acceleration": 0.03,
+                "wheel_stop_confirmation_seconds": 0.60,
+                "test_environment_mode": "wheel_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        expected = 4.0 * 0.05 / 0.03 + 2.0 * 0.60
+        self.assertAlmostEqual(plan.cycle_seconds, expected)
+        self.assertIn("two_wheel_ramps", plan.cycle_seconds_adjustment_reason)
+
+    def test_code_installed_adapter_receives_all_profile_authorized_plans(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (
+            FACTORY_SINGLE_RUN_OPERATION,
+            FATIGUE_RUNTIME_OPERATION,
+            LIMIT_EXPLORATION_OPERATION,
+            WHEEL_LOW_SPEED_OPERATION,
+        )
+        routes = tuple(
+            replace(item, verified_operations=operations)
+            if item.route == FACTORY_ECAN_ROUTE
+            else item
+            for item in profile.routes
+        )
+        profile = replace(profile, routes=routes)
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1], [1, 4], {
+                "cycle_count": 1,
+                "motion_seconds": 8,
+                "test_environment_mode": "full_clearance_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        limit = robot.build_reference_limit_probe_plan([1], [1], {"cycle_count": 1})
+        wheel = robot.build_reference_wheel_low_speed_plan([1], {"wheel_speed": 0.05})
+        adapter = Mock()
+        adapter.route_name = FACTORY_ECAN_ROUTE
+        adapter.verified_operations = frozenset(operations)
+        robot.install_reference_runtime_adapter(adapter)
+        with tempfile.TemporaryDirectory() as folder:
+            trace = DebugTraceRecorder(Path(folder), fatigue.run_id)
+            robot.start_reference_runtime(
+                remote_dir="/home/user/swing-leg-test",
+                fatigue_plan=fatigue,
+                limit_plan=limit,
+                wheel_plan=wheel,
+                parameters={},
+                sudo_password="",
+                trace=trace,
+            )
+            self.assertTrue(robot.wait_reference_runtime(2.0))
+        adapter.start.assert_called_once()
+        self.assertEqual(adapter.start.call_args.kwargs["parameters"], {})
+        self.assertFalse(robot.running)
+        self.assertEqual(robot.reference_runtime_error, "")
+
+    def test_supervisor_trace_open_failure_rolls_back_before_thread_start(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (
+            FACTORY_SINGLE_RUN_OPERATION,
+            FATIGUE_RUNTIME_OPERATION,
+            LIMIT_EXPLORATION_OPERATION,
+        )
+        profile = replace(
+            profile,
+            routes=tuple(
+                replace(item, verified_operations=operations)
+                if item.route == FACTORY_ECAN_ROUTE
+                else item
+                for item in profile.routes
+            ),
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1],
+            [1],
+            {
+                "cycle_count": 1,
+                "motion_seconds": 8,
+                "test_environment_mode": "body_joint_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        limit = robot.build_reference_limit_probe_plan(
+            [1], [1], {"cycle_count": 1}
+        )
+        adapter = Mock(route_name=FACTORY_ECAN_ROUTE)
+        adapter.verified_operations = frozenset(operations)
+        robot.install_reference_runtime_adapter(adapter)
+        trace = Mock()
+        trace.run_id = fatigue.run_id
+        trace.record.side_effect = OSError("debug disk full")
+
+        with self.assertRaisesRegex(OSError, "debug disk full"):
+            robot.start_reference_runtime(
+                remote_dir="/home/user/swing-leg-test",
+                fatigue_plan=fatigue,
+                limit_plan=limit,
+                wheel_plan=None,
+                parameters={},
+                sudo_password="",
+                trace=trace,
+            )
+
+        adapter.start.assert_not_called()
+        self.assertFalse(robot.running)
+        self.assertTrue(robot._reference_runtime_done.is_set())
+        self.assertIsNone(robot._reference_runtime_thread)
+
+    def test_reference_runtime_rejects_caller_owned_private_parameters(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        with self.assertRaisesRegex(RobotError, "adapter-owned"):
+            robot.start_reference_runtime(
+                remote_dir="/home/user/swing-leg-test",
+                fatigue_plan=Mock(),
+                limit_plan=None,
+                wheel_plan=None,
+                parameters={"_reference_runtime": True},
+                sudo_password="",
+                trace=Mock(),
+            )
+        self.assertFalse(robot.running)
+
+    def test_reference_runtime_supervisor_remains_stoppable_for_long_runs(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (
+            FACTORY_SINGLE_RUN_OPERATION,
+            FATIGUE_RUNTIME_OPERATION,
+            LIMIT_EXPLORATION_OPERATION,
+        )
+        profile = replace(
+            profile,
+            routes=tuple(
+                replace(item, verified_operations=operations)
+                if item.route == FACTORY_ECAN_ROUTE
+                else item
+                for item in profile.routes
+            ),
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1], [1], {
+                "cycle_count": 1,
+                "motion_seconds": 8,
+                "test_environment_mode": "body_joint_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        limit = robot.build_reference_limit_probe_plan(
+            [1], [1], {"cycle_count": 1}
+        )
+
+        class BlockingAdapter:
+            route_name = FACTORY_ECAN_ROUTE
+            verified_operations = frozenset(operations)
+
+            def __init__(self) -> None:
+                self.started = threading.Event()
+                self.cancel_seen = threading.Event()
+
+            def start(self, _connection: RobotConnection, **kwargs: object) -> None:
+                cancel_requested = kwargs["cancel_requested"]
+                self.started.set()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if callable(cancel_requested) and cancel_requested():
+                        self.cancel_seen.set()
+                        return
+                    time.sleep(0.005)
+                raise AssertionError("supervisor cancellation was not delivered")
+
+        adapter = BlockingAdapter()
+        robot.install_reference_runtime_adapter(adapter)
+        with tempfile.TemporaryDirectory() as folder:
+            robot.start_reference_runtime(
+                remote_dir="/home/user/swing-leg-test",
+                fatigue_plan=fatigue,
+                limit_plan=limit,
+                wheel_plan=None,
+                parameters={},
+                sudo_password="",
+                trace=DebugTraceRecorder(Path(folder), fatigue.run_id),
+            )
+            self.assertTrue(adapter.started.wait(1.0))
+            self.assertTrue(robot.running)
+            self.assertTrue(robot.request_reference_runtime_cancel())
+            self.assertTrue(robot.wait_reference_runtime(2.0))
+        self.assertTrue(adapter.cancel_seen.is_set())
+        self.assertFalse(robot.running)
+        self.assertFalse(robot.request_reference_runtime_cancel())
+
+    def test_start_rechecks_operations_from_the_latest_profile(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        all_operations = (
+            FACTORY_SINGLE_RUN_OPERATION,
+            FATIGUE_RUNTIME_OPERATION,
+            LIMIT_EXPLORATION_OPERATION,
+        )
+        authorized_routes = tuple(
+            replace(item, verified_operations=all_operations)
+            if item.route == FACTORY_ECAN_ROUTE
+            else item
+            for item in profile.routes
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = replace(profile, routes=authorized_routes)
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1], [1], {
+                "cycle_count": 1,
+                "motion_seconds": 8,
+                "test_environment_mode": "body_joint_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        limit = robot.build_reference_limit_probe_plan([1], [1], {"cycle_count": 1})
+        adapter = Mock(route_name=FACTORY_ECAN_ROUTE)
+        adapter.verified_operations = frozenset(all_operations)
+        robot.install_reference_runtime_adapter(adapter)
+        # Simulate a fresh read-only probe revoking the operation after plans
+        # were created but before the sender was entered.
+        robot._compatibility_profile = profile
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RobotError, "lacks verified operations"):
+                robot.start_reference_runtime(
+                    remote_dir="/home/user/swing-leg-test",
+                    fatigue_plan=fatigue,
+                    limit_plan=limit,
+                    wheel_plan=None,
+                    parameters={},
+                    sudo_password="",
+                    trace=DebugTraceRecorder(Path(folder), fatigue.run_id),
+                )
+        adapter.start.assert_not_called()
+
+    def test_start_rejects_a_stale_compatibility_profile(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (FACTORY_SINGLE_RUN_OPERATION, FATIGUE_RUNTIME_OPERATION)
+        profile = replace(
+            profile,
+            generated_at="2020-01-01T00:00:00+00:00",
+            routes=tuple(
+                replace(item, verified_operations=operations)
+                if item.route == FACTORY_ECAN_ROUTE
+                else item
+                for item in profile.routes
+            ),
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        # Build directly because the stale profile is still allowed to create
+        # a local plan; only an execution start must require freshness.
+        fatigue = create_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            legs=[1], joints=[1], cycle_count=1, cycle_seconds=8,
+            route_motion_allowed=True, route_name=FACTORY_ECAN_ROUTE,
+            fatigue_route_verified=True,
+            test_environment_mode="body_joint_fixture",
+            test_environment_acknowledged=True,
+        )
+        adapter = Mock(route_name=FACTORY_ECAN_ROUTE)
+        adapter.verified_operations = frozenset(operations)
+        robot.install_reference_runtime_adapter(adapter)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RobotError, "stale"):
+                robot.start_reference_runtime(
+                    remote_dir="/home/user/swing-leg-test",
+                    fatigue_plan=fatigue,
+                    limit_plan=None,
+                    wheel_plan=None,
+                    parameters={},
+                    sudo_password="",
+                    trace=DebugTraceRecorder(Path(folder), fatigue.run_id),
+                )
+
+    def test_start_rejects_a_debug_trace_from_another_plan(self) -> None:
+        profile = build_compatibility_profile(
+            self._pc(), self._identity(), self._companion()
+        )
+        operations = (FACTORY_SINGLE_RUN_OPERATION, FATIGUE_RUNTIME_OPERATION)
+        profile = replace(
+            profile,
+            routes=tuple(
+                replace(item, verified_operations=operations)
+                if item.route == FACTORY_ECAN_ROUTE
+                else item
+                for item in profile.routes
+            ),
+        )
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._compatibility_profile = profile
+        fatigue = robot.build_reference_fatigue_plan(
+            ROOT / "resources" / "swing-leg-test-260603.zip",
+            [1], [4], {
+                "cycle_count": 1,
+                "motion_seconds": 8,
+                "test_environment_mode": "wheel_fixture",
+                "test_environment_acknowledged": True,
+            },
+        )
+        wheel = robot.build_reference_wheel_low_speed_plan(
+            [1], {"wheel_speed": 0.05}
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RobotError, "run_id"):
+                robot.start_reference_runtime(
+                    remote_dir="/home/user/swing-leg-test",
+                    fatigue_plan=fatigue,
+                    limit_plan=None,
+                    wheel_plan=wheel,
+                    parameters={},
+                    sudo_password="",
+                    trace=DebugTraceRecorder(Path(folder), "different-plan"),
+                )
 
     def test_s10_pro_029_sdk_only_shape_is_fail_closed(self) -> None:
         profile = build_compatibility_profile(
@@ -264,6 +687,10 @@ class CompatibilityMatrixTests(unittest.TestCase):
             profile.route(GLOBAL_SDK_ROUTE).status,
             UNSUPPORTED_ISOLATED,
         )
+        cart = profile.route("vendor_cart_motion_state16")
+        self.assertIsNotNone(cart)
+        self.assertEqual(cart.status, "failed_unsafe_nonisolated_motion")
+        self.assertIn("51.897812", cart.reason)
         navcmd = profile.route(VENDOR_NAVCMD_ROUTE)
         self.assertEqual(navcmd.status, FAILED_NO_EFFECTIVE_MOTION)
         self.assertIn("各实际发布58次", navcmd.reason)
@@ -278,24 +705,23 @@ class CompatibilityMatrixTests(unittest.TestCase):
         self.assertIn("停止确认通过", steer.reason)
         self.assertIn("motion_state/gait全程为0", steer.reason)
         cart = profile.route(VENDOR_CART_STATE16_ROUTE)
-        self.assertEqual(cart.status, "unverified")
+        self.assertEqual(cart.status, "failed_unsafe_nonisolated_motion")
         self.assertIn("data.state:int32", cart.reason)
         self.assertIn("0x10=小车移动", cart.reason)
         self.assertIn("UpdateTargetMode", cart.reason)
         self.assertIn("0x1001名为“基础-平地”", cart.reason)
         self.assertIn("CD1CargoPolicy", cart.reason)
-        self.assertIn("/MOTION_STATE 0x10 -> /STEER", cart.reason)
-        self.assertIn("GAIT发布必须为0", cart.reason)
-        self.assertIn("entry 1.5秒", cart.reason)
-        self.assertIn("停止>=0.6秒", cart.reason)
+        self.assertIn("failed_unsafe_nonisolated_motion", cart.reason)
+        self.assertIn("release_ok=0", cart.reason)
+        self.assertIn("双锁释放", cart.reason)
         schedule = next(
             item
             for item in profile.conclusions
             if item.subject == "vendor_cart_motion_state16_schedule"
         )
-        self.assertEqual(schedule.status, "not_scheduled_yet")
-        self.assertIn("LIVE_CART_PROBE=False", schedule.detail)
-        self.assertIn("不是route failure", schedule.detail)
+        self.assertEqual(schedule.status, "failed")
+        self.assertIn("全身非隔离运动", schedule.detail)
+        self.assertIn("恢复健康不撤销危险结论", schedule.detail)
         zero_hold = next(
             item
             for item in profile.conclusions
@@ -328,10 +754,11 @@ class CompatibilityMatrixTests(unittest.TestCase):
         self.assertIn("超过0.75s门限", shared_listener.reason)
         self.assertIn("未进入BEGIN", shared_listener.reason)
         bypass = profile.route(STREAMED_WRITER_BYPASS_GAIN_ROUTE)
-        self.assertEqual(bypass.status, "unverified")
-        self.assertIn("CD1_BYPASS_VENDOR_GAIN_GATE", bypass.reason)
-        self.assertIn("direct-writer + smoke + J1-only", bypass.reason)
-        self.assertIn("电脑端24项测试", bypass.reason)
+        self.assertEqual(bypass.status, FAILED_FEEDBACK_LOST_AFTER_MOTION)
+        self.assertIn("5.107", bypass.reason)
+        self.assertIn("0.880", bypass.reason)
+        self.assertIn("burst3", bypass.reason)
+        self.assertIn("failed_feedback_lost_after_motion", bypass.reason)
         memfd_policy = next(
             item
             for item in profile.conclusions
@@ -488,7 +915,7 @@ class CompatibilityMatrixTests(unittest.TestCase):
         self.assertIn("if not profile.motion_allowed:", start)
         self.assertLess(
             start.index("detect_compatibility("),
-            start.index("start_factory_motion("),
+            start.index("start_reference_runtime("),
         )
 
     def test_connected_bottom_layer_cannot_bypass_blocked_profile(self) -> None:

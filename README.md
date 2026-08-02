@@ -1,67 +1,66 @@
 # Swing Leg Console CD1 OneClick v0.9.0
 
-Windows Qt 控制台，用于 CD1 单关节、多关节和多腿循环测试。
+Windows Qt 控制台，用于规划和监督 CD1 的单关节、多关节、多腿限位往返及 J4 低速轮动疲劳测试。
 
-## 页面
+> 当前交付是“电脑端完整、默认闭锁”的离线候选版。高级限位、轮组和数小时疲劳路线尚未在当前机器狗版本上完成实机验收，因此 `CompatibilityProfile` 不会仅凭代码存在或能力字符串自动解锁运动。
 
-用户只需要选择：
+## 设计依据
 
-1. 一条或多条腿。
-2. 单腿时直接选择一个或多个关节；多腿时自动运行每条腿的全部关节。
-3. 循环次数。
+- `resources/swing-leg-test-260603.zip` 中的厂家 AArch64 `swing_leg_run` 是不可变参考锚点；程序核对包和二进制 SHA-256，不把它的整腿 `enable_legs_mask` 误解释成逐关节协议。
+- 底层候选沿用厂家 `swing_leg_run + LD_PRELOAD` 的 ECAN 初始化和所有权链，逐槽隔离、反馈保护和状态机由 `payload/cd1_factory_joint_isolator.cpp` 提供。
+- AutoSetHome2 仅用于理解厂家自动标零的状态机与解析既有日志。普通触限、遇障、重连和疲劳段永远不会自动运行 AutoSetHome2，也不会自动写零位。
+- 机器狗持久文件保持只读；主程序没有上传、远端编译、替换或删除控制文件的入口。
+- 全局 SDK daemon、旧 direct-cycle 和旧厂家 `start()` 公共入口均在任何远端 I/O 前永久拒绝；唯一候选发送入口是 `CompatibilityProfile`、逐 operation、支架合同和共享运动锁共同授权的参考运行时。
+- 成品 EXE 不再携带旧全局 SDK、direct-cycle 或无保护厂家发送 payload，只携带受保护隔离器源码、只读指令快照助手和厂家参考资源；旧文件仅留在源码仓库供审计。
 
-关节4固定按轮子处理。默认共同目标为 `0.10 rad/s`，使用反馈限位的位置斜坡：
-只有新鲜反馈存在时才推进目标，目标位置只允许小幅领先实际位置，反馈丢失或轮速超限会立即释放四轮。
+## 已实现的电脑端能力
 
-## 控制逻辑
+- 显式选择一条或多条腿，以及 J1～J4 中任意关节组合。多腿不会再偷偷补选 J4；J1～J3 按腿、按目标轴顺序执行，J2/J3 的底层耦合保持会被明确记录。
+- J1～J3 以低速、低加速度搜索两侧阻力点。只有连续出现“力矩相对基线上升 + 低速度 + 跟踪误差”才确认接触；搜索早期的接触按障碍处理，只退让、确认脱离并反向，不消耗限位次数。只有接近本次搜索边缘的接触才可能登记为机械限位，最后仍需反馈确认回到中点。
+- J4 低速设置为 `0.01～0.25 rad/s`。多轮共享一个方向状态；某轮确认受阻后，先把所有选中轮降为零并确认停止，再统一反向，禁止一边继续驱动、一边等待反转。
+- 主页面的“安全参数…”可在启动前设置 J1～J3 半行程、接近速度/加速度、身体与轮子接触力矩、确认帧数、停滞速度、退让距离、反馈超时、温度上限、单循环时间、分段循环数、段间暂停和总时长硬上限。除已有 J4 速度与循环次数外，这些值只在当前会话有效；运行期间选择、支架和全部参数一起冻结。
+- 疲劳计划可覆盖数小时并分段运行。每个动作单元和每个分段前后都重新检查 Profile、16/16 反馈、CPU/内存、温度、发送端、共享锁和清理结果；任何撤权或异常都会阻止下一单元。
+- 运行适配器在后台线程执行，界面不会因长时间测试而阻塞；停止请求采用协作取消，底层清理仍是最后一道保护。
+- 共享锁内及进程执行前会两次复核现有四文件哈希；每轮取消同时核对随机128位运行身份、root runner记录、PID、`timeout`和`swing_leg_run`命令行，禁止按进程名清理或因PID复用误伤其他页面。
+- 交接前的16槽静止命令快照要求连续5帧/至少0.20秒、速度不超过0.001rad/s、位置漂移不超过0.002rad、力矩及增益/控制模式稳定；失败时不停止服务、不进入有效发送。
+- 底层安全失败先把本帧和后续帧锁成全被动并尝试发送，再发出中断；正常完成使用独立marker，失败信号不能冒充成功。清理固定先停本轮sniffer和删除tmpfs对象，再恢复服务。
+- 主程序已有的连接、温度、力矩和角度显示未改动，只把现有温度快照镜像给疲劳保护。
 
-- 连接时先在电脑端生成 `CompatibilityProfile`：自动识别当前 Wi-Fi 入口、
-  103 identity/ECAN 节点、106 ROS/SDK 伴随节点、16 路反馈/休眠状态，
-  并只读核验机器狗现有厂家程序、隔离器哈希和能力。
-- 只有“现有 `swing_leg_run` + `LD_PRELOAD` 逐槽 ECAN 隔离链”全部通过时才选择发送路线；
-  哈希变化、反馈静默、未解除 Critical/Timeout、冲突进程或关键能力未验证都会在发送前闭锁。
-- 官方全局 SDK 固定标记为 `unsupported_for_isolated_joint`：它会接管 16 槽，
-  已出现四个 J4 同时动作且退出 `command=0` 返回 `-1`，不得自动回退到该路线。
-- 程序不向机器狗上传、编译或修复控制文件；隐藏的旧部署入口也只执行只读复核。
-- UI 和 `RobotConnection` 底层启动入口执行同一份闭锁；任何页面都不能绕过
-  `CompatibilityProfile` 直接启动厂家链或官方全局 SDK。
-- 只给被选中的轴下发控制增益；未选轴保持零增益、被动状态。
-- 关节1～3在 `±0.10 rad` 的保守探索范围内慢速往返。
-- 持续检测到“扭矩升高、速度接近零、跟踪误差存在”时，记录限位、回退并换向，不退出程序。
-- 关节4默认使用反馈钳制的位置斜坡慢速控制；旧 `control=60` 速度路径只保留作诊断。
-- 反馈丢失时释放增益并等待；反馈恢复后继续剩余次数。
-- 异常关节保持被动并写入日志，不阻止其他已选关节开始。
+## 支架/台架工况
 
-## 运行
+疲劳运行默认显示“未确认”并保持闭锁。操作者必须明确选择一种物理工况：
+
+1. 关节支架：机身固定，仅允许 J1～J3，所选轴全行程及退让空间无干涉；
+2. 轮子支架：机身固定，仅允许 J4，所有选中轮完全悬空；
+3. 全净空支架：机身固定，所选体关节和轮子均有完整净空。
+
+工况与选择不匹配会在电脑端拒绝。工况编号还会进入不可变动作合同；参考运行时的底层隔离器会在第一帧有效指令前二次核验并输出 `TEST_ENVIRONMENT_ACCEPTED`，否则输出 `TEST_ENVIRONMENT_REFUSED` 并中断。程序不会因为选择了支架而自动提高速度、力矩或放宽保护；支架接触仍按障碍处理。支架确认不写入长期设置；程序每次启动均回到 `unconfirmed`，换狗或换支架后必须重新核对。
+
+## CompatibilityProfile 闭锁
+
+连接时先只读识别 PC Wi-Fi 入口、103 identity/ECAN 节点、106 ROS/SDK 伴随节点、休眠/反馈状态、厂家文件哈希、能力、服务、CPU/内存、冲突发送端和共享锁。授权细分到具体操作：短时厂家单轴、限位探索、J4 低速轮动和疲劳运行互不继承。
+
+官方全局 SDK 固定为 `unsupported_for_isolated_joint`，不得作为失败回退；已知它会接管 16 槽，并出现四个 J4 一起动作及退出失败。029 的 NAV、state0+STEER 和 cargo/state16 整车路线也不能替代逐关节安全路线。
+
+当前高级 C++ 源码与机器狗上已知隔离器版本/哈希不是同一个已验收产物。即使源码、单测和构建全部通过，Profile 仍必须等待以后逐机型、逐操作的受保护实机证据才可增加 `verified_operations`。
+
+## 调试与日志
+
+- 进程级调试：`<AppLocalData>/debug/runtime/runtime_debug.jsonl`，保留一份轮转文件和 `fatal_debug.log`；记录主线程、工作线程、异常栈和生命周期。
+- 每次疲劳计划：`<AppLocalData>/debug/fatigue/<run_id>.jsonl`；`run_id` 使用 UTC 时间加完整 128 位随机 UUID。日志记录参考包身份、选择、支架、动作合同、逐段检查、目标位移/峰值力矩、温度、撤权、清理和停止原因。参考运行时的每一条完整底层 stdout/stderr 也以 `factory.output` 原样归档；单行超过 64 KiB 会闭锁失败。活动日志按 32 MiB 分卷、最多保留 8 个历史卷；`<run_id>.plan.json` 以排他创建永久锚定首次计划，已存在时拒绝复用该运行身份，`<run_id>.status.json` 保存最新终态，因此数小时运行不会无限占盘，也不会因轮转或重名覆盖而丢失授权计划或结论。
+- Profile：`<AppLocalData>/compatibility/CompatibilityProfile.json` 与统一 TXT。
+- 日志会遮蔽 password、passphrase、token、secret 和 private-key 字段，不写入机器狗。
+
+## 运行、测试与构建
 
 - 源码运行：双击 `启动摆腿关节测试控制台.bat`。
-- 构建：运行 `build_exe.bat`。
-- 成品：`dist_v0.9.0\SwingLegConsole_CD1_OneClick\SwingLegConsole_CD1_OneClick.exe`。
+- 完整离线回归：`python -m unittest discover -s tests -p "test_*.py"`。
+- Windows 成品构建：运行 `build_exe.bat`。
+- 构建清单会主动排除历史全局 SDK/direct-cycle/无保护厂家发送 payload，防止成品目录被误当成可绕过入口。
+- 成品路径：`dist_v0.9.0\SwingLegConsole_CD1_OneClick\SwingLegConsole_CD1_OneClick.exe`。
+- 成品纯离线冒烟：在 EXE 后加 `--offline-smoke-test`，界面初始化后约 1.5 秒自然退出，不连接设备。
+- GitHub Actions 会在 Ubuntu 上执行完整 Python 回归，并用 `g++ -fsyntax-only -Wformat=2` 校验 Linux 隔离器源码。
 
-MobaXterm 直接运行方法见 `payload\JOINT_TEST_MOBAXTERM.md`。
+默认连接参数只读来自桌面的 `host_test_backend_2\runtime_settings.json`。可用 `HOST_TEST_SETTINGS_PATH` 指定共享设置文件，或用 `SWING_LEG_CONNECTION_SETTINGS` 仅覆盖本程序读取路径；密码不会复制进仓库。
 
-连接参数默认从当前用户桌面的
-`host_test_backend_2\runtime_settings.json` 读取；如果文件位于其他位置，
-请设置环境变量 `HOST_TEST_SETTINGS_PATH`。实际配置和密码不会写入本项目。
-
-## 当前验证
-
-- 兼容层单元测试覆盖 S10-26、S10 PRO-029 和未知 CD1 三类能力矩阵及失败闭锁。
-- 只读 Profile 同时记录 103/106 CPU 与可用内存、反馈关节数/status、
-  反馈频率/间隔、近期 Critical/Timeout、残留发送端和共享锁声明。
-- 029高层候选按实际DDS入口拆分：
-  `vendor_motion_layer_navcmd`记录已失败实证，
-  `vendor_motion_layer_steer_state0`也已实测为无有效运动；
-  `vendor_cart_motion_state16`精确使用`/MOTION_STATE 0x10→/STEER`，
-  禁止GAIT/SDK/JOINTS/NAV，保持未验证且不可选。
-- 029轮子历史`zero-hold`可能进入危险的`/MOTION_SDK_MODE`，
-  因而非只读轮子阶段固定拒绝，不能作为state16候选的准备路径。
-- 当前轮子高层控制器和启动器已彻底移除SDK服务调用与回退，
-  使用`MOTION_LAYER_HIGH_LEVEL_ONLY`标记审计；历史zero-hold只在电脑本地拒绝。
-- 029厂家单槽的raw sniffer handoff已在命令前因反馈断流失败；
-  `streamed_writer_direct_shared_listener`也在BEGIN前因Kp门等待导致反馈过期失败；
-  新增的受限gain-gate bypass版本仅登记为未验证。
-- Python、Shell 和直连控制器 C++ 逻辑均已完成本地语法检查。
-- `CompatibilityProfile.json/.txt` 与逐条共享结论只写入电脑端应用数据目录。
-- 项目已保留 CD1 实机调试记录。2026-07-24 的关节4测试在末段因断电中断，轮子可见响应仍未确认，必须上电复测后才能判定结果。
-- 后续实机仍应架空机器人并先做“腿1、关节1、2次”，确认方向、反馈和停止后再改为10次及多轴测试。
+完整的状态机、安全合同、已知不足和以后实机验收顺序见 [参考包与疲劳运行设计](docs/REFERENCE_FATIGUE_RUNTIME.md) 及 `电脑端限位与疲劳运行方案_2026-08-02.txt`。

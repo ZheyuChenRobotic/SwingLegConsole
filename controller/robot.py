@@ -5,14 +5,17 @@ import hashlib
 import json
 import math
 import re
+import secrets
 import shlex
 import socket
 import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable, Protocol
 
 import paramiko
 
@@ -20,6 +23,10 @@ from .archive import extract_payload, render_ini
 from .compatibility import (
     CD1_EXISTING_FACTORY_HASHES,
     FACTORY_ECAN_ROUTE,
+    FACTORY_SINGLE_RUN_OPERATION,
+    FATIGUE_RUNTIME_OPERATION,
+    LIMIT_EXPLORATION_OPERATION,
+    WHEEL_LOW_SPEED_OPERATION,
     CompatibilityProfile,
     NodeEvidence,
     PcNetworkProfile,
@@ -31,13 +38,18 @@ from .compatibility import (
     unavailable_node,
 )
 from .reference_runtime import (
+    DebugTraceRecorder,
     FatiguePlan,
     LimitProbePlan,
+    ReferenceOperationTarget,
+    ReferenceSegmentContract,
     WheelLowSpeedPlan,
     create_fatigue_plan,
     create_limit_probe_plan,
+    create_reference_operation_schedule,
     create_wheel_low_speed_plan,
 )
+from .power_guard import PcAwakeGuard
 
 
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
@@ -48,6 +60,13 @@ CD1_RESTORE_SERVICES = ("motion_master.service", "robot_server.service")
 # public write path is hard-disabled on the PC before it opens SFTP or executes
 # a remote mkdir/compiler command.
 REMOTE_PERSISTENT_WRITES_ENABLED = False
+COMPATIBILITY_PROFILE_MAX_AGE_SECONDS = 120.0
+COMMAND_SNAPSHOT_SOURCE_SHA256 = (
+    "0647efa7ab7dcb0ed7479470ca0bed67cd74c49ce5e6439cb54f204eae9f89fe"
+)
+COMMAND_SNAPSHOT_HEREDOC = "CD1_COMMAND_SNAPSHOT_PY_9B2D71"
+FACTORY_OUTPUT_MAX_LINE_BYTES = 64 * 1024
+SHARED_FEEDBACK_FRAME_BYTES = 2072
 
 _COUNTDOWN_START_LINE = re.compile(r"^\s*\d+\s*s\s*后测试开始", re.IGNORECASE)
 
@@ -239,6 +258,39 @@ def build_factory_motion_settings(
     # J4 low-speed plan.  This does not unlock the sender: start_factory_motion
     # still requires an explicitly live-verified route.
     requested_wheel_speed = finite_value("wheel_speed", 0.10, 0.01, 3.0)
+    wheel_resistance_torque = finite_value(
+        "wheel_torque_limit", 2.0, 0.05, 30.0
+    )
+    wheel_emergency_torque = max(
+        wheel_resistance_torque + 0.05,
+        finite_value("wheel_emergency_torque_limit", 4.0, 0.10, 40.0),
+    )
+    wheel_emergency_torque = min(40.0, wheel_emergency_torque)
+    try:
+        contact_confirmation_samples = int(
+            float(parameters.get("contact_confirmation_samples", 3))
+        )
+    except (TypeError, ValueError):
+        contact_confirmation_samples = 3
+    contact_confirmation_samples = max(
+        2, min(10, contact_confirmation_samples)
+    )
+    limit_speed_value = finite_value("limit_speed", 0.05, 0.01, 0.25)
+    limit_acceleration_value = finite_value(
+        "limit_acceleration", 0.02, 0.001, 0.20
+    )
+    motion_amplitude_fallback = finite_value(
+        "motion_amplitude", 0.25, 0.005, 2.50
+    )
+    limit_max_travel = finite_value(
+        "limit_max_travel",
+        motion_amplitude_fallback,
+        0.005,
+        1.50,
+    )
+    limit_backoff_distance = finite_value(
+        "position_margin", 0.015, 0.002, 0.20
+    )
     wheel_sync_enabled = 4 in selected_joints and len(selected_legs) > 1
     wheel_position_servo_enabled = bool(
         parameters.get("wheel_position_servo_enabled", 4 in selected_joints)
@@ -255,6 +307,88 @@ def build_factory_motion_settings(
     # thigh joint; J2 remains absent from the user's acceptance-result set.
     j23_coupled = 2 in selected_joints and 3 in selected_joints
     j23_companion_hold = 3 in selected_joints and 2 not in selected_joints
+    reference_primary_joint = parameters.get("_reference_primary_joint")
+    reference_hold_companion = bool(
+        parameters.get("_reference_hold_coupled_companion", False)
+    )
+    reference_limit_bounce = bool(
+        parameters.get("_reference_limit_bounce", False)
+    )
+    reference_runtime = parameters.get("_reference_runtime", False) is True
+    try:
+        fixture_mode = int(parameters.get("_reference_fixture_mode", 0))
+    except (TypeError, ValueError) as exc:
+        raise RobotError("reference fixture mode must be an integer") from exc
+    fixture_acknowledged = (
+        parameters.get("_reference_fixture_acknowledged", False) is True
+    )
+    if reference_runtime and (
+        fixture_mode not in (1, 2, 3) or not fixture_acknowledged
+    ):
+        raise RobotError(
+            "reference runtime requires an acknowledged compatible fixture mode"
+        )
+    limit_torque_confirm_value = finite_value(
+        "torque_limit", 3.0, 0.05, 30.0
+    )
+    reference_emergency_torque = max(
+        limit_torque_confirm_value + 0.05,
+        finite_value(
+            "emergency_torque_limit",
+            min(
+                40.0,
+                max(
+                    limit_torque_confirm_value + 0.05,
+                    limit_torque_confirm_value * 1.5,
+                ),
+            ),
+            0.10,
+            40.0,
+        ),
+    )
+    reference_emergency_torque = min(40.0, reference_emergency_torque)
+    reference_guard_release_torque = max(
+        0.10,
+        min(
+            reference_emergency_torque,
+            limit_torque_confirm_value * 0.80,
+            reference_emergency_torque * 0.50,
+        ),
+    )
+    reference_guard_backoff_speed = max(0.01, limit_speed_value)
+    reference_guard_backoff_timeout = min(
+        3.0,
+        max(
+            0.30,
+            limit_backoff_distance / reference_guard_backoff_speed + 0.30,
+        ),
+    )
+    unselected_hold_max_excursion = finite_value(
+        "unselected_hold_max_excursion", 0.010, 0.005, 0.100
+    )
+    unselected_hold_body_soft_nm = finite_value(
+        "unselected_hold_body_soft_nm", 18.0, 1.0, 100.0
+    )
+    unselected_hold_body_hard_nm = finite_value(
+        "unselected_hold_body_hard_nm", 25.0, 1.0, 100.0
+    )
+    unselected_hold_wheel_soft_nm = finite_value(
+        "unselected_hold_wheel_soft_nm", 5.0, 0.1, 30.0
+    )
+    unselected_hold_wheel_hard_nm = finite_value(
+        "unselected_hold_wheel_hard_nm", 8.0, 0.1, 30.0
+    )
+    unselected_hold_wheel_overspeed = finite_value(
+        "unselected_hold_wheel_overspeed", 0.15, 0.05, 1.0
+    )
+    if unselected_hold_body_hard_nm <= unselected_hold_body_soft_nm:
+        raise RobotError(
+            "unselected body hard torque must exceed its soft torque"
+        )
+    if unselected_hold_wheel_hard_nm <= unselected_hold_wheel_soft_nm:
+        raise RobotError(
+            "unselected wheel hard torque must exceed its soft torque"
+        )
     leg1_j3_verified_profile = (
         selected_legs == (1,) and selected_joints == (3,)
     )
@@ -317,20 +451,33 @@ def build_factory_motion_settings(
     effective_joints = tuple(
         sorted(set(selected_joints) | ({2} if j23_companion_hold else set()))
     )
-    target_joint = (
-        3 if 3 in selected_joints
-        else 2 if 2 in selected_joints
-        else 1 if 1 in selected_joints
-        else 4
-    )
+    if reference_primary_joint is not None:
+        try:
+            target_joint = int(reference_primary_joint)
+        except (TypeError, ValueError) as exc:
+            raise RobotError("reference primary joint must be an integer") from exc
+        if target_joint not in selected_joints:
+            raise RobotError("reference primary joint is absent from the command mask")
+    else:
+        target_joint = (
+            3 if 3 in selected_joints
+            else 2 if 2 in selected_joints
+            else 1 if 1 in selected_joints
+            else 4
+        )
 
     legs_mask = sum(1 << (leg - 1) for leg in selected_legs)
     joints_mask = sum(1 << (joint - 1) for joint in effective_joints)
-    base_seconds = (
-        finite_value("motion_seconds", 20.0, 20.0, 3600.0)
-        if leg1_j3_verified_profile
-        else finite_value("motion_seconds", 12.0, 2.0, 15.0)
-    )
+    if "_reference_segment_seconds" in parameters:
+        base_seconds = finite_value(
+            "_reference_segment_seconds", 2.0, 2.0, 21600.0
+        )
+    else:
+        base_seconds = (
+            finite_value("motion_seconds", 20.0, 20.0, 3600.0)
+            if leg1_j3_verified_profile
+            else finite_value("motion_seconds", 12.0, 2.0, 15.0)
+        )
     combo_amplitude = (
         min(
             0.10,
@@ -346,6 +493,11 @@ def build_factory_motion_settings(
     return {
         "legs_mask": legs_mask,
         "joints_mask": joints_mask,
+        "reference_runtime": int(reference_runtime),
+        "fixture_mode": fixture_mode if reference_runtime else 0,
+        "fixture_acknowledged": int(
+            reference_runtime and fixture_acknowledged
+        ),
         "j23_coupled": int(j23_coupled),
         "count": count,
         # The 029 leg-1/J3 baseline completed a full 20-second physical run
@@ -435,19 +587,89 @@ def build_factory_motion_settings(
             "wheel_position_max_error", 0.010, 0.002, 0.100
         ),
         "wheel_position_overspeed": finite_value(
-            "wheel_position_overspeed", 0.75, 0.10, 10.0
+            "wheel_position_overspeed", 0.15, 0.02, 0.50
         ),
         "wheel_position_feedback_timeout": finite_value(
             "wheel_position_feedback_timeout", 0.25, 0.05, 2.0
         ),
+        "wheel_acceleration": finite_value(
+            "wheel_acceleration", 0.03, 0.005, 0.20
+        ),
+        "wheel_resistance_torque": wheel_resistance_torque,
+        "wheel_emergency_torque": wheel_emergency_torque,
+        "wheel_stall_speed": finite_value(
+            "stall_velocity", 0.02, 0.001, 0.10
+        ),
+        "wheel_stop_speed": finite_value(
+            "wheel_stop_speed", 0.005, 0.001, 0.10
+        ),
+        "wheel_stop_confirm_seconds": finite_value(
+            "wheel_stop_confirmation_seconds", 0.60, 0.20, 5.0
+        ),
+        "wheel_contact_frames": contact_confirmation_samples,
         "wheel_alternate": int(bool(parameters.get("wheel_alternate", True))),
-        "limit_bounce": 0,
-        "limit_speed": 0.55,
-        "joint1_limit_speed": 0.50,
-        "joint1_limit_max_travel": 1.50,
-        "joint23_limit_max_travel": 2.50,
+        "limit_bounce": int(reference_limit_bounce),
+        "limit_speed": limit_speed_value,
+        "limit_acceleration": limit_acceleration_value,
+        "joint1_limit_speed": limit_speed_value,
+        "joint1_limit_max_travel": limit_max_travel,
+        "joint23_limit_max_travel": limit_max_travel,
+        "limit_stall_velocity": finite_value(
+            "stall_velocity", 0.02, 0.001, 0.10
+        ),
+        "limit_backoff_seconds": max(
+            0.20,
+            finite_value(
+                "_reference_limit_backoff_seconds",
+                min(
+                    600.0,
+                    limit_speed_value / limit_acceleration_value
+                    + limit_backoff_distance / limit_speed_value
+                    + finite_value("limit_settle_seconds", 0.30, 0.10, 10.0),
+                ),
+                0.20,
+                600.0,
+            ),
+        ),
+        "limit_backoff_distance": limit_backoff_distance,
+        "limit_contact_frames": contact_confirmation_samples,
+        "limit_max_hits": max(2, min(200000, count * 2)),
+        "limit_torque_confirm_nm": limit_torque_confirm_value,
+        "limit_torque_rise_nm": finite_value(
+            "torque_rise_nm", 0.20, 0.02, 10.0
+        ),
+        "limit_tracking_error": finite_value(
+            "tracking_error", 0.01, 0.001, 0.30
+        ),
         "limit_arm_delay": 0.0,
-        "limit_approach_seconds": 30.0,
+        "limit_approach_seconds": max(
+            2.0,
+            finite_value(
+                "_reference_limit_approach_seconds",
+                min(
+                    21600.0,
+                    limit_max_travel / limit_speed_value
+                    + limit_speed_value / limit_acceleration_value
+                    + finite_value("limit_settle_seconds", 0.30, 0.10, 10.0),
+                ),
+                2.0,
+                21600.0,
+            ),
+        ),
+        "limit_return_seconds": max(
+            2.0,
+            finite_value(
+                "_reference_limit_return_seconds",
+                min(
+                    21600.0,
+                    limit_max_travel / limit_speed_value
+                    + limit_speed_value / limit_acceleration_value
+                    + finite_value("limit_settle_seconds", 0.30, 0.10, 10.0),
+                ),
+                2.0,
+                21600.0,
+            ),
+        ),
         "start_reverse": int(leg1_j3_verified_profile),
         "j1_one_sided": int(1 in effective_joints),
         "position_center_shift": 0.0,
@@ -457,8 +679,24 @@ def build_factory_motion_settings(
             2 in effective_joints or 3 in effective_joints
         ),
         "target_joint": target_joint,
-        "hold_selected_leg_companions": int(j23_companion_hold),
+        "hold_selected_leg_companions": int(
+            j23_companion_hold or reference_hold_companion
+        ),
+        "hold_unselected_joints": int(reference_runtime),
         "preserve_unselected_control_codes": 0,
+        # Known experimental switches are always pinned off by the desktop
+        # launcher.  In particular, burst=2 worsened feedback competition on
+        # S10 PRO-029 and the gain-gate bypass never became a verified route.
+        # Do not let an inherited service/shell environment silently revive
+        # either experiment beneath an otherwise immutable plan.
+        "observe_only": 0,
+        "treat_control60_as_active": 0,
+        "bypass_vendor_gain_gate": 0,
+        "use_vendor_home_sequence": 0,
+        "vendor_home_reverse": 0,
+        "hold_companion_joint": 0,
+        "factory_j23_reverse": 0,
+        "dry_run": 0,
         "active_command_burst": 1,
         "trajectory_blend_seconds": (
             0.0
@@ -470,23 +708,55 @@ def build_factory_motion_settings(
         ),
         "j23_return_on_stall": 1,
         "torque_guard": int(any(joint <= 3 for joint in effective_joints)),
-        "torque_guard_arm_seconds": 0.0 if leg3_protected_combo else 0.10,
+        "torque_guard_arm_seconds": (
+            0.0 if (reference_limit_bounce or leg3_protected_combo) else 0.10
+        ),
         "torque_guard_soft_nm": (
-            14.0
-            if leg1_j3_verified_profile
-            else (8.0 if (j23_companion_hold or leg3_protected_combo) else 10.0)
+            reference_emergency_torque
+            if reference_limit_bounce
+            else (
+                14.0
+                if leg1_j3_verified_profile
+                else (8.0 if (j23_companion_hold or leg3_protected_combo) else 10.0)
+            )
         ),
         "torque_guard_hard_nm": (
-            20.0
-            if leg1_j3_verified_profile
-            else (14.0 if (j23_companion_hold or leg3_protected_combo) else 18.0)
+            reference_emergency_torque
+            if reference_limit_bounce
+            else (
+                20.0
+                if leg1_j3_verified_profile
+                else (14.0 if (j23_companion_hold or leg3_protected_combo) else 18.0)
+            )
         ),
         "torque_guard_soft_samples": 2,
-        "torque_guard_release_nm": 5.0,
-        "torque_guard_backoff_speed": 0.06 if leg3_protected_combo else 0.12,
-        "torque_guard_backoff_distance": 0.04 if leg3_protected_combo else 0.10,
-        "torque_guard_backoff_timeout": 1.50,
-        "torque_guard_feedback_timeout": 0.75,
+        "torque_guard_release_nm": (
+            reference_guard_release_torque if reference_limit_bounce else 5.0
+        ),
+        "torque_guard_backoff_speed": (
+            reference_guard_backoff_speed
+            if reference_limit_bounce
+            else (0.06 if leg3_protected_combo else 0.12)
+        ),
+        "torque_guard_backoff_distance": (
+            limit_backoff_distance
+            if reference_limit_bounce
+            else (0.04 if leg3_protected_combo else 0.10)
+        ),
+        "torque_guard_backoff_timeout": (
+            reference_guard_backoff_timeout if reference_limit_bounce else 1.50
+        ),
+        "torque_guard_feedback_timeout": finite_value(
+            "feedback_timeout", 0.75, 0.20, 3.0
+        ),
+        "unselected_hold_max_excursion": unselected_hold_max_excursion,
+        "unselected_hold_body_soft_nm": unselected_hold_body_soft_nm,
+        "unselected_hold_body_hard_nm": unselected_hold_body_hard_nm,
+        "unselected_hold_wheel_soft_nm": unselected_hold_wheel_soft_nm,
+        "unselected_hold_wheel_hard_nm": unselected_hold_wheel_hard_nm,
+        "unselected_hold_wheel_overspeed": (
+            unselected_hold_wheel_overspeed
+        ),
         "calibrated_safe_ranges": int(leg3_protected_combo),
         **{
             f"j{joint}_safe_{coordinate}_{bound}": (
@@ -523,6 +793,56 @@ class HostKeyMismatch(RobotError):
     pass
 
 
+class ReferenceRuntimeAdapter(Protocol):
+    """A code-installed adapter for one explicitly verified motion route."""
+
+    route_name: str
+    verified_operations: frozenset[str]
+
+    def start(
+        self,
+        connection: "RobotConnection",
+        *,
+        remote_dir: str,
+        fatigue_plan: FatiguePlan,
+        limit_plan: LimitProbePlan | None,
+        wheel_plan: WheelLowSpeedPlan | None,
+        operation_schedule: tuple[ReferenceOperationTarget, ...],
+        parameters: dict[str, Any],
+        sudo_password: str,
+        trace: DebugTraceRecorder,
+        cancel_requested: Callable[[], bool],
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class FactoryRunResult:
+    exit_code: int
+    markers: tuple[str, ...]
+    reached_motion: bool
+    reached_end: bool
+    exclusive_ok: bool
+    feedback_lost: bool
+    output_summary: str
+    target_position_range_rad: float | None = None
+    target_peak_torque_nm: float | None = None
+    target_min_position_range_rad: float | None = None
+    target_feedback_complete: bool = False
+    unselected_max_position_range_rad: float | None = None
+    unselected_max_position_joint: tuple[int, int] | None = None
+    # (leg, joint, position_range_rad, peak_absolute_torque_nm).  Keeping all
+    # 16 external-sniffer slots lets the PC prove both target effectiveness
+    # and non-target isolation instead of accepting controller markers alone.
+    joint_motion_stats: tuple[tuple[int, int, float, float], ...] = ()
+    limit_contact_count: int = 0
+    limit_backoff_confirmed_count: int = 0
+    limit_scan_complete_hits: int | None = None
+    wheel_scheduled_reverse_count: int = 0
+    wheel_completed_reverse_count: int = 0
+    sniffer_result_line_count: int = 0
+    sniffer_duplicate_slot_count: int = 0
+
+
 def _remote_dir(value: str) -> str:
     value = value.strip()
     if not re.fullmatch(r"/[A-Za-z0-9._/-]+", value):
@@ -540,7 +860,11 @@ def _sha256_fingerprint(key: paramiko.PKey) -> str:
 class RobotConnection:
     """One SSH connection and one controlled swing-leg process."""
 
-    def __init__(self, known_hosts_path: Path):
+    def __init__(
+        self,
+        known_hosts_path: Path,
+        command_snapshot_source_path: Path | None = None,
+    ):
         self.known_hosts_path = known_hosts_path
         self._client: paramiko.SSHClient | None = None
         self._host_label = ""
@@ -561,6 +885,52 @@ class RobotConnection:
         self._exclusive_control = False
         self._exclusive_ready = threading.Event()
         self._stop_requested = threading.Event()
+        # No live adapter is installed by default.  Route-specific code may be
+        # registered only after its operation names appear in the freshly
+        # generated CompatibilityProfile.
+        self._reference_runtime_adapter: ReferenceRuntimeAdapter | None = None
+        self._reference_runtime_running = False
+        self._reference_runtime_cancel = threading.Event()
+        self._reference_runtime_done = threading.Event()
+        self._reference_runtime_done.set()
+        self._reference_runtime_thread: threading.Thread | None = None
+        self._reference_runtime_error = ""
+        self._factory_run_done = threading.Event()
+        self._factory_run_done.set()
+        self._factory_run_result: FactoryRunResult | None = None
+        self._factory_motion_lock_acquired = threading.Event()
+        self._factory_runner_identity_observed = threading.Event()
+        self._factory_reference_cancel_path = ""
+        self._latest_temperature_max_celsius: float | None = None
+        self._latest_temperature_monotonic: float | None = None
+        self._command_snapshot_source_path = (
+            Path(command_snapshot_source_path)
+            if command_snapshot_source_path is not None
+            else Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_raw_command_snapshot.py"
+        )
+
+    def _reference_command_snapshot_source(self) -> tuple[str, str]:
+        """Load and freeze the PC-owned read-only command-frame collector."""
+        try:
+            raw = self._command_snapshot_source_path.read_bytes()
+        except OSError as exc:
+            raise RobotError(
+                "PC command snapshot helper is unavailable; reference motion remains locked"
+            ) from exc
+        try:
+            source = raw.decode("utf-8").replace("\r\n", "\n")
+        except UnicodeDecodeError as exc:
+            raise RobotError("PC command snapshot helper is not UTF-8") from exc
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        if digest != COMMAND_SNAPSHOT_SOURCE_SHA256:
+            raise RobotError(
+                "PC command snapshot helper hash changed; review before reference motion"
+            )
+        if COMMAND_SNAPSHOT_HEREDOC in source or len(raw) > 64 * 1024:
+            raise RobotError("PC command snapshot helper failed its stream boundary check")
+        return source.rstrip("\n") + "\n", digest
 
     @property
     def connected(self) -> bool:
@@ -571,7 +941,13 @@ class RobotConnection:
     @property
     def running(self) -> bool:
         with self._lock:
-            return self._running
+            return self._running or self._reference_runtime_running
+
+    @property
+    def factory_segment_active(self) -> bool:
+        """True only while this connection still owns a live factory channel."""
+        with self._lock:
+            return bool(self._running and self._run_channel is not None)
 
     @property
     def host_label(self) -> str:
@@ -580,6 +956,338 @@ class RobotConnection:
     @property
     def compatibility_profile(self) -> CompatibilityProfile | None:
         return self._compatibility_profile
+
+    def _route_operation_verified(self, operation: str) -> bool:
+        """Read operation authority only from the generated profile evidence."""
+        profile = self._compatibility_profile
+        if profile is None or not profile.motion_allowed:
+            return False
+        route_lookup = getattr(profile, "route", None)
+        if not callable(route_lookup):
+            return False
+        assessment = route_lookup(profile.selected_motion_route)
+        return bool(
+            assessment
+            and assessment.status == "supported"
+            and operation in assessment.verified_operations
+        )
+
+    def _require_fresh_compatibility_profile(self) -> CompatibilityProfile:
+        profile = self._compatibility_profile
+        if profile is None:
+            raise RobotError("fresh CompatibilityProfile is required")
+        try:
+            generated = datetime.fromisoformat(profile.generated_at)
+            if generated.tzinfo is None:
+                raise ValueError("timezone missing")
+            age = (datetime.now(timezone.utc) - generated.astimezone(timezone.utc)).total_seconds()
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise RobotError("CompatibilityProfile timestamp is invalid") from exc
+        if age < -5.0 or age > COMPATIBILITY_PROFILE_MAX_AGE_SECONDS:
+            raise RobotError(
+                f"CompatibilityProfile is stale (age={age:.1f}s); run a new read-only probe"
+            )
+        return profile
+
+    def install_reference_runtime_adapter(
+        self, adapter: ReferenceRuntimeAdapter
+    ) -> None:
+        """Install a code-owned adapter; profile evidence still gates every start."""
+        self._reference_runtime_adapter = adapter
+
+    def start_reference_runtime(
+        self,
+        *,
+        remote_dir: str,
+        fatigue_plan: FatiguePlan,
+        limit_plan: LimitProbePlan | None,
+        wheel_plan: WheelLowSpeedPlan | None,
+        parameters: dict[str, Any],
+        sudo_password: str,
+        trace: DebugTraceRecorder,
+    ) -> None:
+        private_parameters = sorted(
+            str(key) for key in parameters if str(key).startswith("_reference_")
+        )
+        if private_parameters:
+            raise RobotError(
+                "reference runtime private parameters are adapter-owned: "
+                + ",".join(private_parameters)
+            )
+        if self.running:
+            raise RobotError("测试已经在运行")
+        if trace.run_id != fatigue_plan.run_id:
+            raise RobotError(
+                "fatigue debug trace run_id does not match the immutable plan"
+            )
+        profile = self._require_fresh_compatibility_profile()
+        if not profile.motion_allowed:
+            raise RobotError("fresh CompatibilityProfile does not allow motion")
+        plans = tuple(
+            plan for plan in (fatigue_plan, limit_plan, wheel_plan) if plan is not None
+        )
+        blocked = [plan.blocked_reason for plan in plans if not plan.execution_allowed]
+        if blocked:
+            raise RobotError("reference runtime plan is blocked: " + "; ".join(blocked))
+        if any(plan.route_name != profile.selected_motion_route for plan in plans):
+            raise RobotError(
+                "runtime plan route is stale relative to the fresh CompatibilityProfile"
+            )
+        operation_schedule = create_reference_operation_schedule(
+            fatigue_plan, limit_plan, wheel_plan
+        )
+        adapter = self._reference_runtime_adapter
+        if adapter is None:
+            raise RobotError(
+                "no code-installed reference runtime adapter is verified for this route"
+            )
+        if adapter.route_name != profile.selected_motion_route:
+            raise RobotError("runtime adapter route does not match CompatibilityProfile")
+        required = {FATIGUE_RUNTIME_OPERATION}
+        if limit_plan is not None:
+            required.add(LIMIT_EXPLORATION_OPERATION)
+        if wheel_plan is not None:
+            required.add(WHEEL_LOW_SPEED_OPERATION)
+        profile_missing = sorted(
+            operation
+            for operation in required
+            if not self._route_operation_verified(operation)
+        )
+        if profile_missing:
+            raise RobotError(
+                "fresh CompatibilityProfile lacks verified operations: "
+                + ",".join(profile_missing)
+            )
+        missing = sorted(required - set(adapter.verified_operations))
+        if missing:
+            raise RobotError(
+                "runtime adapter lacks verified operations: " + ",".join(missing)
+            )
+        normalized_remote_dir = _remote_dir(remote_dir)
+        with self._lock:
+            if self._running or self._reference_runtime_running:
+                raise RobotError("测试已经在运行")
+            self._reference_runtime_running = True
+            self._reference_runtime_error = ""
+            self._reference_runtime_cancel.clear()
+            self._reference_runtime_done.clear()
+        thread: threading.Thread | None = None
+        try:
+            # The trace is part of the immutable audit anchor.  If its first
+            # write fails, no supervisor may remain advertised as running and
+            # no remote command has been opened yet.
+            trace.record(
+                "runtime.supervisor_started",
+                route=profile.selected_motion_route,
+                operation_schedule=[item.to_dict() for item in operation_schedule],
+                operator_parameter_keys_baked_into_plans=sorted(
+                    str(key) for key in parameters
+                ),
+                raw_operator_parameters_forwarded=0,
+            )
+            thread = threading.Thread(
+                target=self._run_reference_runtime_adapter,
+                kwargs={
+                    "adapter": adapter,
+                    "remote_dir": normalized_remote_dir,
+                    "fatigue_plan": fatigue_plan,
+                    "limit_plan": limit_plan,
+                    "wheel_plan": wheel_plan,
+                    "operation_schedule": operation_schedule,
+                    # Motion values have already been validated and frozen in
+                    # fatigue/limit/wheel plans.  Never forward the mutable raw
+                    # GUI dictionary to a transport adapter, where hidden gain
+                    # keys could otherwise alter the audited command contract.
+                    "parameters": {},
+                    "sudo_password": sudo_password,
+                    "trace": trace,
+                },
+                name=f"reference-runtime-{fatigue_plan.run_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._reference_runtime_thread = thread
+            thread.start()
+        except Exception as exc:
+            # ``Thread.start`` does not normally raise after making a thread
+            # live.  Keep the ownership flag if an exotic implementation does
+            # so that the GUI still exposes Stop instead of falsely reporting
+            # an idle controller.
+            thread_is_alive = False
+            if thread is not None:
+                try:
+                    thread_is_alive = thread.is_alive() is True
+                except Exception:
+                    thread_is_alive = False
+            if not thread_is_alive:
+                with self._lock:
+                    self._reference_runtime_running = False
+                    self._reference_runtime_thread = None
+                    self._reference_runtime_done.set()
+            try:
+                trace.record(
+                    "runtime.supervisor_start_failed",
+                    exception_type=exc.__class__.__name__,
+                    message=str(exc),
+                )
+            except Exception:
+                pass
+            raise
+
+    def _run_reference_runtime_adapter(
+        self,
+        *,
+        adapter: ReferenceRuntimeAdapter,
+        remote_dir: str,
+        fatigue_plan: FatiguePlan,
+        limit_plan: LimitProbePlan | None,
+        wheel_plan: WheelLowSpeedPlan | None,
+        operation_schedule: tuple[ReferenceOperationTarget, ...],
+        parameters: dict[str, Any],
+        sudo_password: str,
+        trace: DebugTraceRecorder,
+    ) -> None:
+        awake_guard = PcAwakeGuard()
+        try:
+            awake_mode = awake_guard.acquire()
+            trace.record(
+                "runtime.pc_awake_guard_acquired",
+                mode=awake_mode,
+                active=awake_guard.active,
+                scope="reference_supervisor_thread",
+            )
+            adapter.start(
+                self,
+                remote_dir=remote_dir,
+                fatigue_plan=fatigue_plan,
+                limit_plan=limit_plan,
+                wheel_plan=wheel_plan,
+                operation_schedule=operation_schedule,
+                parameters=parameters,
+                sudo_password=sudo_password,
+                trace=trace,
+                cancel_requested=self._reference_runtime_cancel.is_set,
+            )
+        except Exception as exc:
+            # An adapter bug or a diagnostic/logging failure must never strand
+            # an already-started factory segment.  Retry only the exact
+            # route-owned cancellation token; never fall back to process-name
+            # cleanup that could stop another page's sender.
+            cleanup_detail = ""
+            if self.factory_segment_active:
+                try:
+                    cleanup_output = self.stop_reference_factory_segment(
+                        remote_dir, sudo_password
+                    )
+                    cleanup_detail = f"; exact_cleanup={cleanup_output}"
+                except Exception as cleanup_exc:
+                    cleanup_detail = (
+                        "; exact_cleanup_failed="
+                        f"{cleanup_exc.__class__.__name__}: {cleanup_exc}"
+                    )
+            reason = f"{exc.__class__.__name__}: {exc}{cleanup_detail}"
+            with self._lock:
+                self._reference_runtime_error = reason
+            self._append_log(f"[疲劳运行] 适配器异常退出：{reason}")
+            try:
+                trace.record(
+                    "runtime.adapter_failed",
+                    exception_type=exc.__class__.__name__,
+                    message=str(exc),
+                )
+            except Exception:
+                pass
+        else:
+            self._append_log("[疲劳运行] 适配器已完成并返回")
+            try:
+                trace.record("runtime.adapter_finished")
+            except Exception:
+                pass
+        finally:
+            try:
+                release_state = awake_guard.release()
+            except Exception as exc:
+                self._append_log(
+                    "[疲劳安全] PC 防休眠请求释放异常；工作线程退出后 Windows "
+                    f"会自动清除线程状态：{exc.__class__.__name__}: {exc}"
+                )
+                try:
+                    trace.record(
+                        "runtime.pc_awake_guard_release_failed",
+                        exception_type=exc.__class__.__name__,
+                        message=str(exc),
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    trace.record(
+                        "runtime.pc_awake_guard_released",
+                        state=release_state,
+                    )
+                except Exception:
+                    pass
+            with self._lock:
+                self._reference_runtime_running = False
+                self._reference_runtime_thread = None
+                self._reference_runtime_done.set()
+
+    def wait_reference_runtime(self, timeout: float | None = None) -> bool:
+        """Wait only for tests/controlled shutdown; the GUI never blocks here."""
+        return self._reference_runtime_done.wait(timeout)
+
+    @property
+    def reference_runtime_error(self) -> str:
+        with self._lock:
+            return self._reference_runtime_error
+
+    def request_reference_runtime_cancel(self) -> bool:
+        """Request a cooperative stop without waiting for the long-run adapter."""
+        with self._lock:
+            active = self._reference_runtime_running
+        if not active:
+            return False
+        already_requested = self._reference_runtime_cancel.is_set()
+        self._reference_runtime_cancel.set()
+        if not already_requested:
+            self._append_log("[疲劳运行] 已请求安全取消，正在等待当前控制段清理")
+        return True
+
+    def update_reference_temperature(
+        self,
+        maximum_celsius: float,
+        *,
+        observed_monotonic: float | None = None,
+    ) -> None:
+        """Mirror existing read-only telemetry into the fatigue safety gate."""
+        value = float(maximum_celsius)
+        observed = (
+            time.monotonic()
+            if observed_monotonic is None
+            else float(observed_monotonic)
+        )
+        if not math.isfinite(value) or not math.isfinite(observed):
+            raise RobotError("temperature checkpoint must be finite")
+        with self._lock:
+            previous = self._latest_temperature_monotonic
+            if previous is not None and observed < previous:
+                raise RobotError("temperature checkpoint clock regressed")
+            self._latest_temperature_max_celsius = value
+            self._latest_temperature_monotonic = observed
+
+    def reference_temperature(self, *, maximum_age_seconds: float = 15.0) -> float | None:
+        age_limit = float(maximum_age_seconds)
+        if not math.isfinite(age_limit) or age_limit <= 0.0:
+            raise RobotError("temperature maximum age must be positive")
+        with self._lock:
+            value = self._latest_temperature_max_celsius
+            observed = self._latest_temperature_monotonic
+        if value is None or observed is None:
+            return None
+        age = time.monotonic() - observed
+        if age < 0.0 or age > age_limit:
+            return None
+        return value
 
     def _append_log(self, line: str) -> None:
         line = line.rstrip("\r\n")
@@ -617,19 +1325,72 @@ class RobotConnection:
         its own fresh compatibility and feedback checks.
         """
         profile = self._compatibility_profile
+        body_joints = tuple(int(joint) for joint in joints if int(joint) in (1, 2, 3))
+        minimum_cycle_seconds = 2.0
+        adjustment_reasons: list[str] = []
+        if body_joints:
+            preview = self.build_reference_limit_probe_plan(
+                legs, body_joints, parameters
+            )
+            # One complete contact cycle is centre -> side A -> side B ->
+            # midpoint.  Add bounded acceleration and settling allowance so
+            # the vendor process cannot time out midway through a safe return.
+            minimum_cycle_seconds = (
+                4.0 * preview.maximum_travel / preview.approach_speed
+                + 4.0 * preview.approach_speed / preview.approach_acceleration
+                + 2.0 * preview.settle_seconds
+            )
+            adjustment_reasons.append(
+                "raised_to_cover_center_to_both_limits_midpoint_return_"
+                "plus_acceleration_and_settle"
+            )
+        if 4 in {int(joint) for joint in joints}:
+            wheel_preview = self.build_reference_wheel_low_speed_plan(
+                legs, parameters
+            )
+            # One wheel cycle contains two coordinated zero-speed handoffs.
+            # Each half-cycle must have enough room to ramp, decelerate, and
+            # prove every selected J4 is stopped before reversing direction.
+            wheel_minimum_cycle_seconds = (
+                4.0
+                * wheel_preview.target_speed_rad_s
+                / wheel_preview.acceleration_rad_s2
+                + 2.0 * wheel_preview.stop_confirmation_seconds
+            )
+            if wheel_minimum_cycle_seconds > 200.0:
+                raise RobotError(
+                    "wheel speed/acceleration requires a cycle longer than the "
+                    "200 second verified contract bound"
+                )
+            minimum_cycle_seconds = max(
+                minimum_cycle_seconds, wheel_minimum_cycle_seconds
+            )
+            adjustment_reasons.append(
+                "raised_to_cover_two_wheel_ramps_and_feedback_proven_stops"
+            )
         return create_fatigue_plan(
             archive_path,
             legs=legs,
             joints=joints,
             cycle_count=parameters.get("cycle_count", 1),
             cycle_seconds=parameters.get("motion_seconds", 8.0),
+            minimum_cycle_seconds=minimum_cycle_seconds,
+            cycle_seconds_adjustment_reason=";".join(adjustment_reasons),
             segment_cycles=parameters.get("fatigue_segment_cycles", 20),
             pause_seconds=parameters.get("fatigue_pause_seconds", 5.0),
             maximum_hours=parameters.get("fatigue_maximum_hours", 8.0),
             temperature_limit_celsius=parameters.get("temperature_limit", 65.0),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
-            fatigue_route_verified=bool(parameters.get("fatigue_route_verified", False)),
+            fatigue_route_verified=self._route_operation_verified(
+                FATIGUE_RUNTIME_OPERATION
+            ),
+            test_environment_mode=parameters.get(
+                "test_environment_mode", "unconfirmed"
+            ),
+            test_environment_acknowledged=parameters.get(
+                "test_environment_acknowledged", False
+            ),
         )
 
     def build_reference_limit_probe_plan(
@@ -645,6 +1406,24 @@ class RobotConnection:
             "wheel_torque_limit" if selected_joints == {4} else "torque_limit",
             2.0 if selected_joints == {4} else 3.0,
         )
+        reverse_cycles = parameters.get("maximum_reverse_cycles")
+        if reverse_cycles is None:
+            try:
+                requested_cycles = float(parameters.get("cycle_count", 1))
+                segment_cycles = float(
+                    parameters.get("fatigue_segment_cycles", 20)
+                )
+                # One low-level contract executes only one bounded segment.
+                # Sizing this guard from the full multi-hour cycle count can
+                # reject an otherwise valid 200000-cycle *plan* before the
+                # 24-hour duration gate has a chance to explain the real
+                # problem.  Keep the reversal budget exact to the largest
+                # segment that can actually reach one vendor process.
+                reverse_cycles = 2.0 * min(
+                    requested_cycles, segment_cycles
+                )
+            except (TypeError, ValueError):
+                reverse_cycles = parameters.get("cycle_count", 1)
         return create_limit_probe_plan(
             legs=legs,
             joints=joints,
@@ -660,10 +1439,12 @@ class RobotConnection:
             feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
             contact_confirmation_samples=parameters.get("contact_confirmation_samples", 3),
             emergency_torque_nm=parameters.get("emergency_torque_limit"),
-            maximum_reverse_cycles=parameters.get("maximum_reverse_cycles", 12),
+            maximum_reverse_cycles=reverse_cycles,
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
-            limit_route_verified=bool(parameters.get("limit_route_verified", False)),
+            limit_route_verified=self._route_operation_verified(
+                LIMIT_EXPLORATION_OPERATION
+            ),
         )
 
     def build_reference_wheel_low_speed_plan(
@@ -679,9 +1460,18 @@ class RobotConnection:
             acceleration_rad_s2=parameters.get("wheel_acceleration", 0.03),
             maximum_position_lead_rad=parameters.get("wheel_position_lead", 0.05),
             feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
+            resistance_torque_nm=parameters.get("wheel_torque_limit", 2.0),
+            emergency_torque_nm=parameters.get("wheel_emergency_torque_limit"),
+            stall_speed_rad_s=parameters.get("stall_velocity", 0.02),
+            overspeed_limit_rad_s=parameters.get("wheel_position_overspeed"),
+            stop_speed_threshold_rad_s=parameters.get("wheel_stop_speed", 0.005),
+            stop_confirmation_seconds=parameters.get("wheel_stop_confirmation_seconds", 0.60),
+            contact_confirmation_samples=parameters.get("contact_confirmation_samples", 3),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
-            wheel_route_verified=bool(parameters.get("wheel_route_verified", False)),
+            wheel_route_verified=self._route_operation_verified(
+                WHEEL_LOW_SPEED_OPERATION
+            ),
         )
 
     def _probe_server_key(self, host: str, port: int, timeout: float = 8.0) -> paramiko.PKey:
@@ -789,6 +1579,24 @@ class RobotConnection:
 
     def disconnect(self) -> None:
         with self._lock:
+            # A reference fatigue run can be between short motion segments, so
+            # ``_run_channel`` is not its sole ownership proof.  Never let a
+            # reconnect, window callback, or third-party caller erase the
+            # unique cancel token / exact runner handle while any part of the
+            # supervised run is still active or awaiting acknowledged cleanup.
+            runtime_owned = bool(
+                self._running
+                or self._reference_runtime_running
+                or self._run_channel is not None
+                or self._factory_reference_cancel_path
+                or self._factory_motion_lock_acquired.is_set()
+            )
+            if runtime_owned:
+                raise RobotError(
+                    "motion runtime still owns this connection; request the "
+                    "route-owned stop and wait for acknowledged cleanup before "
+                    "disconnecting"
+                )
             channel = self._run_channel
             self._run_channel = None
             daemon_channel = self._sdk_daemon_channel
@@ -815,6 +1623,7 @@ class RobotConnection:
         self._sdk_daemon_ready.clear()
         self._exclusive_control = False
         self._exclusive_ready.clear()
+        self._factory_motion_lock_acquired.clear()
         self._stop_requested.set()
 
     def _transport(self) -> paramiko.Transport:
@@ -960,10 +1769,16 @@ class RobotConnection:
         remote_dir: str,
         *,
         accept_companion_host_key: bool = False,
+        _reference_runtime_owned: bool = False,
     ) -> CompatibilityProfile:
         """Build a PC-side profile using only read-only remote probes."""
-        if self.running:
+        with self._lock:
+            low_level_running = self._running
+            reference_running = self._reference_runtime_running
+        if low_level_running or (reference_running and not _reference_runtime_owned):
             raise RobotError("测试运行中，不能执行兼容性探测")
+        if _reference_runtime_owned and not reference_running:
+            raise RobotError("reference runtime profile refresh has no active supervisor")
         remote_dir = _remote_dir(remote_dir)
         identity_host = self._connected_host
         if not identity_host:
@@ -1055,6 +1870,17 @@ class RobotConnection:
         if not profile.motion_allowed:
             self._deployed_dir = ""
         return profile
+
+    def refresh_reference_runtime_profile(self, remote_dir: str) -> CompatibilityProfile:
+        """Run the same read-only probe between supervised fatigue segments."""
+        current = self._compatibility_profile
+        if current is None:
+            raise RobotError("reference runtime has no CompatibilityProfile to refresh")
+        return self.detect_compatibility(
+            current.pc_network,
+            remote_dir,
+            _reference_runtime_owned=True,
+        )
 
     def select_existing_factory_controller(self, remote_dir: str) -> dict[str, str]:
         """Select an already-installed, exact verified controller read-only.
@@ -1427,6 +2253,10 @@ class RobotConnection:
         }
 
     def ensure_sdk_controller(self, remote_dir: str) -> None:
+        raise RobotError(
+            "official_global_sdk=unsupported_for_isolated_joint; "
+            "the legacy SDK daemon entry is permanently disabled"
+        )
         remote_dir = _remote_dir(remote_dir)
         if self._deployed_dir != remote_dir:
             raise RobotError("常驻控制程序尚未部署")
@@ -1548,6 +2378,10 @@ class RobotConnection:
         joints: list[int] | tuple[int, ...],
         parameters: dict[str, Any],
     ) -> None:
+        raise RobotError(
+            "official_global_sdk=unsupported_for_isolated_joint; "
+            "no SDK motion fallback is permitted"
+        )
         remote_dir = _remote_dir(remote_dir)
         if self.running:
             raise RobotError("测试已经在运行")
@@ -1614,7 +2448,6 @@ class RobotConnection:
         if not math.isfinite(seconds):
             seconds = 8.0
         seconds = max(1.0, min(15.0, seconds))
-        command_timeout = int(math.ceil(seconds)) + 45
         sniff_timeout = int(math.ceil(seconds)) + 6
         safe_frequency = 0.20
         remote_binary = f"{remote_dir}/swing_leg_run"
@@ -1740,32 +2573,67 @@ class RobotConnection:
         joints: list[int] | tuple[int, ...],
         parameters: dict[str, Any],
         sudo_password: str,
+        *,
+        _reference_runtime_owned: bool = False,
+        _required_operation: str = FACTORY_SINGLE_RUN_OPERATION,
+        _reference_trace: DebugTraceRecorder | None = None,
     ) -> None:
         """Run isolated J1, coupled J2/J3, and J4 profiles."""
         remote_dir = _remote_dir(remote_dir)
-        if self.running:
+        with self._lock:
+            low_level_running = self._running
+            reference_running = self._reference_runtime_running
+        if low_level_running or (reference_running and not _reference_runtime_owned):
             raise RobotError("测试已经在运行")
+        if _reference_runtime_owned and not reference_running:
+            raise RobotError("reference factory segment has no active supervisor")
+        allowed_internal_operations = {
+            FATIGUE_RUNTIME_OPERATION,
+            LIMIT_EXPLORATION_OPERATION,
+            WHEEL_LOW_SPEED_OPERATION,
+        }
+        if _reference_runtime_owned:
+            if _required_operation not in allowed_internal_operations:
+                raise RobotError("reference factory segment operation is invalid")
+            if _reference_trace is None:
+                raise RobotError("reference factory segment requires a debug trace")
+        elif _required_operation != FACTORY_SINGLE_RUN_OPERATION:
+            raise RobotError("non-reference factory call cannot request a fatigue operation")
+        elif _reference_trace is not None:
+            raise RobotError("non-reference factory call cannot attach a fatigue trace")
+        elif any(str(key).startswith("_reference_") for key in parameters):
+            raise RobotError(
+                "reference-only motion parameters require the supervised adapter"
+            )
         if self.connected:
-            profile = self._compatibility_profile
+            profile = self._require_fresh_compatibility_profile()
             if (
-                profile is None
-                or not profile.motion_allowed
+                not profile.motion_allowed
                 or profile.selected_motion_route != FACTORY_ECAN_ROUTE
             ):
                 reason = (
                     profile.block_reason
-                    if profile is not None
-                    else "尚未生成CompatibilityProfile"
+                    if profile.block_reason
+                    else "CompatibilityProfile未选中厂家ECAN路线"
                 )
                 raise RobotError(
                     "底层厂家发送入口已由CompatibilityProfile闭锁，"
                     "任何页面均不得绕过："
                     + reason
                 )
-            if not bool(parameters.get("factory_route_verified", False)):
+            required_operations = {_required_operation}
+            if _reference_runtime_owned:
+                required_operations.add(FATIGUE_RUNTIME_OPERATION)
+            missing_operations = sorted(
+                operation
+                for operation in required_operations
+                if not self._route_operation_verified(operation)
+            )
+            if missing_operations:
                 raise RobotError(
-                    "factory route lacks an explicit isolated live-verification record; "
-                    "remote motion remains locked"
+                    "factory route lacks an explicit live-verification record for: "
+                    + ",".join(missing_operations)
+                    + "; remote motion remains locked"
                 )
         if self._deployed_dir != remote_dir:
             raise RobotError("原厂隔离控制器尚未部署")
@@ -1781,22 +2649,99 @@ class RobotConnection:
         # seconds.  Keep only a bounded vendor-countdown/cleanup allowance;
         # the old 60/90-second waits amplified driver retry and journal load
         # when a sleeping robot supplied no joint frames.
-        command_timeout = int(math.ceil(seconds)) + 25
+        wheel_release_allowance = 0.0
+        if int(values["wheel_position_servo_enabled"]):
+            wheel_release_allowance = (
+                float(values["wheel_speed"])
+                / float(values["wheel_acceleration"])
+                + float(values["wheel_stop_confirm_seconds"])
+                + 5.0
+            )
+        command_timeout = int(
+            math.ceil(seconds + wheel_release_allowance)
+        ) + 25
         sniff_timeout = command_timeout + 2
         remote_binary = f"{remote_dir}/swing_leg_run"
         remote_isolator = f"{remote_dir}/libcd1_factory_joint_isolator.so"
         remote_sniffer = f"{remote_dir}/cd1_feedback_sniffer"
+        artifact_checks: list[str] = []
+        for artifact_name, artifact_digest in CD1_EXISTING_FACTORY_HASHES.items():
+            artifact_path = f"{remote_dir}/{artifact_name}"
+            artifact_checks.extend(
+                (
+                    f"test -f {shlex.quote(artifact_path)}",
+                    f"test ! -L {shlex.quote(artifact_path)}",
+                    "test \"$(sha256sum "
+                    f"{shlex.quote(artifact_path)} 2>/dev/null | "
+                    "awk '{print $1}')\" = "
+                    f"{shlex.quote(artifact_digest)}",
+                )
+            )
+        artifact_guard = " && ".join(artifact_checks)
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         runtime_lock = "/run/lock/cd1-motion.lock"
         runtime_feedback = "/dev/shm/cd1_joint_feedback_v1"
+        hold_reference = "/dev/shm/cd1_motion_master_command_v1"
         exclusive_ready = "/tmp/cd1_factory_isolator.ready"
         exclusive_go = "/tmp/cd1_factory_isolator.go"
+        reference_run_id = secrets.token_hex(16)
+        reference_cancel = (
+            "/tmp/cd1_factory_reference."
+            + reference_run_id
+            + ".cancel"
+        )
+        reference_runner = reference_cancel.removesuffix(".cancel") + ".runner"
+        command_snapshot = ""
+        if int(values["hold_unselected_joints"]):
+            snapshot_source, snapshot_digest = (
+                self._reference_command_snapshot_source()
+            )
+            command_snapshot = (
+                f"rm -f {shlex.quote(hold_reference)}; "
+                "command -v python3 >/dev/null 2>&1 || "
+                "{ echo MOTION_COMMAND_SNAPSHOT_FAILED reason=python3_missing; "
+                "exit 46; }; "
+                "echo MOTION_COMMAND_SNAPSHOT_SOURCE "
+                f"sha256={snapshot_digest} bytes="
+                f"{len(snapshot_source.encode('utf-8'))} send_count=0; "
+                "python3 -u - --interface eth1 --seconds 2 "
+                f"--output {shlex.quote(hold_reference)} "
+                f"<<'{COMMAND_SNAPSHOT_HEREDOC}'\n"
+                + snapshot_source
+                + f"{COMMAND_SNAPSHOT_HEREDOC}\n"
+                + f"test -s {shlex.quote(hold_reference)} || "
+                "{ echo MOTION_COMMAND_SNAPSHOT_MISSING; exit 47; }; "
+            )
 
         root_script = (
-            f"set -u; cd -- {shlex.quote(remote_dir)}; "
-            f"exec 9<> {shlex.quote(runtime_lock)}; "
+            f"set -eu; cd -- {shlex.quote(remote_dir)}; "
+            # /run/lock is volatile, but is commonly sticky with
+            # fs.protected_regular enabled.  Opening a user-owned lock as root
+            # with O_CREAT (9<>) can be rejected even when the inode exists.
+            # Create it only when absent, validate the existing inode, then
+            # open it read-only before the exclusive flock.
+            f"if test ! -e {shlex.quote(runtime_lock)}; then "
+            f"install -m 0664 -o user -g user /dev/null "
+            f"{shlex.quote(runtime_lock)}; fi; "
+            f"test -f {shlex.quote(runtime_lock)} "
+            f"&& test ! -L {shlex.quote(runtime_lock)} "
+            f"&& test \"$(stat -c %u {shlex.quote(runtime_lock)})\" = "
+            "\"$(id -u user)\" "
+            f"&& test \"$(stat -c %g {shlex.quote(runtime_lock)})\" = "
+            "\"$(id -g user)\" "
+            f"&& test \"$(stat -c %a {shlex.quote(runtime_lock)})\" = 664 "
+            f"&& test \"$(stat -c %h {shlex.quote(runtime_lock)})\" = 1 || "
+            "{ echo MOTION_LOCK_INVALID; exit 21; }; "
+            f"exec 9< {shlex.quote(runtime_lock)}; "
             "if ! flock -n 9; then "
             "echo MOTION_LOCK_REFUSED owner=another_test; exit 22; fi; "
+            # Profile detection occurs before lock acquisition.  Recheck the
+            # exact four immutable artifacts while holding the shared motion
+            # lock so a concurrent stage/replace cannot win the small gap
+            # between read-only detection and the first service handoff.
+            f"if ! ( {artifact_guard} ); then "
+            "echo EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED "
+            "reason=hash_or_inode_changed persistent_write=0; exit 25; fi; "
             "test \"$(systemctl is-active motion_master.service)\" = active; "
             "test \"$(systemctl is-active robot_server.service)\" = active; "
             "ip -brief link show eth1 | grep -q LOWER_UP; "
@@ -1821,26 +2766,126 @@ class RobotConnection:
             "case \"$last_critical\" in "
             "*'Critical errors detected'*) "
             "echo HARDWARE_GUARD_REFUSED reason=critical_error; exit 27;; esac; "
+            "remove_owned_reference_file() { "
+            "ref_path=$1; "
+            "if test ! -e \"$ref_path\"; then return 0; fi; "
+            "test -f \"$ref_path\" && test ! -L \"$ref_path\" "
+            "&& test \"$(stat -c %u \"$ref_path\")\" = 0 "
+            "&& test \"$(stat -c %g \"$ref_path\")\" = 0 "
+            "&& test \"$(stat -c %a \"$ref_path\")\" = 600 "
+            "&& test \"$(stat -c %h \"$ref_path\")\" = 1 "
+            "|| return 1; "
+            "rm -f -- \"$ref_path\"; "
+            "}; "
             "cleanup() { "
             "rc=$?; "
-            "if test \"$(systemctl is-active motion_master.service "
-            "2>/dev/null || true)\" != active; then "
-            "systemctl start motion_master.service 2>/dev/null || true; "
-            "echo EXCLUSIVE_CONTROL_RESTORED motion_master=started; fi; "
+            "trap - EXIT INT TERM HUP; "
+            "cleanup_rc=0; "
+            "if test -n \"${cancel_watch_pid:-}\"; then "
+            "kill -TERM \"$cancel_watch_pid\" 2>/dev/null || true; "
+            "wait \"$cancel_watch_pid\" 2>/dev/null || true; fi; "
+            "if test -n \"${factory_pid:-}\" "
+            "&& kill -0 \"$factory_pid\" 2>/dev/null; then "
+            "echo OWNED_FACTORY_CLEANUP action=interrupt_runner; "
+            "kill -INT \"$factory_pid\" 2>/dev/null || true; "
+            "i=0; while kill -0 \"$factory_pid\" 2>/dev/null "
+            "&& test \"$i\" -lt 30; do sleep 0.1; i=$((i+1)); done; "
+            "if kill -0 \"$factory_pid\" 2>/dev/null; then "
+            "kill -TERM \"$factory_pid\" 2>/dev/null || true; fi; "
+            "wait \"$factory_pid\" 2>/dev/null || true; fi; "
+            "if test -n \"${gate_pid:-}\" "
+            "&& kill -0 \"$gate_pid\" 2>/dev/null; then "
+            "kill -TERM \"$gate_pid\" 2>/dev/null || true; "
+            "wait \"$gate_pid\" 2>/dev/null || true; fi; "
+            # The raw sniffer is the temporary single owner of ECAN feedback
+            # during the handoff.  It must be gone before motion_master is
+            # restarted; restoring the service first creates a short dual-
+            # receiver window and has already been associated with feedback
+            # loss on 029 hardware.
             "if test -n \"${sniff_pid:-}\"; then "
             "kill -INT \"$sniff_pid\" 2>/dev/null || true; "
-            "wait \"$sniff_pid\" 2>/dev/null || true; fi; "
+            "wait \"$sniff_pid\" 2>/dev/null || true; "
+            "if kill -0 \"$sniff_pid\" 2>/dev/null; then "
+            "echo NO_DEPLOY_SNIFFER_REMAINS pid=$sniff_pid; cleanup_rc=46; fi; fi; "
             f"rm -f {shlex.quote(runtime_feedback)} "
-            f"{shlex.quote(exclusive_ready)} {shlex.quote(exclusive_go)}; "
-            "echo NO_DEPLOY_RUNTIME_CLEAN rc=$rc persistent_write=0; "
+            f"{shlex.quote(hold_reference)} "
+            f"{shlex.quote(exclusive_ready)} {shlex.quote(exclusive_go)} "
+            "|| cleanup_rc=47; "
+            "if test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" != active; then "
+            "if systemctl start motion_master.service 2>/dev/null "
+            "&& test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" = active; then "
+            "echo EXCLUSIVE_CONTROL_RESTORED motion_master=started; "
+            "else echo EXCLUSIVE_CONTROL_RESTORE_FAILED "
+            "motion_master=inactive; cleanup_rc=45; fi; fi; "
+            "if test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" = active "
+            "&& test \"$(systemctl is-active robot_server.service "
+            "2>/dev/null || true)\" = active "
+            "&& test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" "
+            f"&& test ! -e {shlex.quote(runtime_feedback)} "
+            f"&& test ! -e {shlex.quote(hold_reference)} "
+            f"&& test ! -e {shlex.quote(exclusive_ready)} "
+            f"&& test ! -e {shlex.quote(exclusive_go)} "
+            "&& test \"$cleanup_rc\" -eq 0; then "
+            f"remove_owned_reference_file {shlex.quote(reference_runner)} "
+            "|| cleanup_rc=49; "
+            f"remove_owned_reference_file {shlex.quote(reference_cancel)} "
+            "|| cleanup_rc=49; "
+            f"if test ! -e {shlex.quote(reference_runner)} "
+            f"&& test ! -e {shlex.quote(reference_cancel)} "
+            "&& test \"$cleanup_rc\" -eq 0; then "
+            "echo NO_DEPLOY_RUNTIME_CLEAN rc=$rc cleanup_rc=0 persistent_write=0; "
+            "else echo NO_DEPLOY_RUNTIME_DIRTY rc=$rc cleanup_rc=$cleanup_rc; "
+            "test \"$cleanup_rc\" -ne 0 || cleanup_rc=48; fi; "
+            "else "
+            f"remove_owned_reference_file {shlex.quote(reference_runner)} "
+            "|| cleanup_rc=49; "
+            "echo NO_DEPLOY_RUNTIME_DIRTY rc=$rc cleanup_rc=$cleanup_rc; "
+            "test \"$cleanup_rc\" -ne 0 || cleanup_rc=48; fi; "
+            "final_rc=$rc; if test \"$final_rc\" -eq 0 "
+            "&& test \"$cleanup_rc\" -ne 0; then final_rc=$cleanup_rc; fi; "
+            "exit \"$final_rc\"; "
             "}; "
-            "trap cleanup EXIT INT TERM; "
+            "trap cleanup EXIT INT TERM HUP; "
+            f"test ! -e {shlex.quote(reference_cancel)} || "
+            "{ echo REFERENCE_CANCELLED stage=preexisting_token; exit 130; }; "
+            "echo MOTION_LOCK_ACQUIRED owner=this_factory_segment; "
+            f"test ! -e {shlex.quote(reference_runner)} || "
+            "{ echo REFERENCE_RUNNER_REFUSED reason=preexisting; exit 50; }; "
+            f"( umask 077; set -C; : > {shlex.quote(reference_runner)} ) || "
+            "{ echo REFERENCE_RUNNER_REFUSED reason=create; exit 50; }; "
+            f"test -f {shlex.quote(reference_runner)} "
+            f"&& test ! -L {shlex.quote(reference_runner)} "
+            f"&& test \"$(stat -c %u {shlex.quote(reference_runner)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(reference_runner)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(reference_runner)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(reference_runner)})\" = 1 || "
+            "{ echo REFERENCE_RUNNER_REFUSED reason=metadata; exit 50; }; "
             f"rm -f {shlex.quote(runtime_feedback)} "
             f"{shlex.quote(exclusive_ready)} {shlex.quote(exclusive_go)}; "
             f"timeout --signal=INT --kill-after=3s {sniff_timeout}s "
             f"{shlex.quote(remote_sniffer)} --sniff {sniff_timeout - 1} "
             "& sniff_pid=$!; "
             "sleep 0.5; "
+            "feedback_deadline=$(( $(date +%s) + 5 )); "
+            f"while test ! -e {shlex.quote(runtime_feedback)} "
+            "&& kill -0 \"$sniff_pid\" 2>/dev/null "
+            "&& test \"$(date +%s)\" -lt \"$feedback_deadline\"; do "
+            "sleep 0.05; done; "
+            f"test -f {shlex.quote(runtime_feedback)} "
+            f"&& test ! -L {shlex.quote(runtime_feedback)} "
+            f"&& test \"$(stat -c %u {shlex.quote(runtime_feedback)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(runtime_feedback)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(runtime_feedback)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(runtime_feedback)})\" = 1 "
+            f"&& test \"$(stat -c %s {shlex.quote(runtime_feedback)})\" = "
+            f"{SHARED_FEEDBACK_FRAME_BYTES} "
+            "&& kill -0 \"$sniff_pid\" 2>/dev/null || "
+            "{ echo SHARED_FEEDBACK_REFUSED stage=metadata; exit 53; }; "
+            "echo SHARED_FEEDBACK_METADATA_OK owner=root mode=600 "
+            f"bytes={SHARED_FEEDBACK_FRAME_BYTES}; "
             "( gate_deadline=$(( $(date +%s) + 15 )); "
             f"while test ! -e {shlex.quote(exclusive_ready)} "
             "&& test \"$(date +%s)\" -lt \"$gate_deadline\"; do "
@@ -1848,6 +2893,19 @@ class RobotConnection:
             f"test -e {shlex.quote(exclusive_ready)} || "
             "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
             "stage=ready_timeout; exit 41; }; "
+            f"test -f {shlex.quote(exclusive_ready)} "
+            f"&& test ! -L {shlex.quote(exclusive_ready)} "
+            f"&& test \"$(stat -c %u {shlex.quote(exclusive_ready)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(exclusive_ready)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(exclusive_ready)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(exclusive_ready)})\" = 1 || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=ready_metadata; exit 42; }; "
+            f"test ! -e {shlex.quote(reference_cancel)} || "
+            "{ echo REFERENCE_CANCELLED stage=exclusive_gate; exit 130; }; "
+            f"{command_snapshot}"
+            f"test ! -e {shlex.quote(reference_cancel)} || "
+            "{ echo REFERENCE_CANCELLED stage=command_snapshot; exit 130; }; "
             "systemctl stop motion_master.service; "
             "test \"$(systemctl is-active motion_master.service "
             "2>/dev/null || true)\" != active || "
@@ -1856,23 +2914,57 @@ class RobotConnection:
             "test \"$(systemctl is-active robot_server.service)\" = active || "
             "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
             "stage=robot_server; exit 44; }; "
-            f"touch {shlex.quote(exclusive_go)}; "
+            f"( umask 077; set -C; : > {shlex.quote(exclusive_go)} ) || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=go_create; exit 51; }; "
+            f"test -f {shlex.quote(exclusive_go)} "
+            f"&& test ! -L {shlex.quote(exclusive_go)} "
+            f"&& test \"$(stat -c %u {shlex.quote(exclusive_go)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(exclusive_go)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(exclusive_go)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(exclusive_go)})\" = 1 || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=go_metadata; exit 52; }; "
             "echo EXCLUSIVE_CONTROL_READY motion_master=stopped "
             "robot_server=active "
             ") & gate_pid=$!; "
+            f"test ! -e {shlex.quote(reference_cancel)} || "
+            "{ echo REFERENCE_CANCELLED stage=factory_start; exit 130; }; "
+            # Repeat the immutable-artifact proof immediately before exec.
+            # The first check protects all handoff preparation; this second
+            # check closes the remaining resource/snapshot setup window if an
+            # older external staging tool does not honor the shared lock.
+            f"if ! ( {artifact_guard} ); then "
+            "echo EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED "
+            "reason=hash_or_inode_changed stage=pre_exec "
+            "persistent_write=0; exit 25; fi; "
             "set +e; "
             f"timeout --signal=INT --kill-after=4s {command_timeout}s "
             "env "
+            f"CD1_REFERENCE_RUN_ID={reference_run_id} "
             f"LD_PRELOAD={shlex.quote(remote_isolator)} "
             "CD1_REQUIRE_EXCLUSIVE_GATE=1 "
             "CD1_REPLAY_HANDSHAKE_AFTER_GATE=1 "
-            "CD1_RAW_FEEDBACK_FALLBACK=1 "
+            "CD1_RAW_FEEDBACK_FALLBACK="
+            f"{0 if int(values['reference_runtime']) else 1} "
             "CD1_FEEDBACK_READY_TIMEOUT=8 "
+            f"CD1_REFERENCE_RUNTIME={int(values['reference_runtime'])} "
+            f"CD1_FIXTURE_MODE={int(values['fixture_mode'])} "
+            f"CD1_FIXTURE_ACKNOWLEDGED={int(values['fixture_acknowledged'])} "
             f"CD1_LEGS_MASK={int(values['legs_mask'])} "
             f"CD1_JOINTS_MASK={int(values['joints_mask'])} "
             f"CD1_TARGET_JOINT={int(values['target_joint'])} "
             f"CD1_HOLD_SELECTED_LEG_COMPANIONS={int(values['hold_selected_leg_companions'])} "
+            f"CD1_HOLD_UNSELECTED_JOINTS={int(values['hold_unselected_joints'])} "
             f"CD1_PRESERVE_UNSELECTED_CONTROL_CODES={int(values['preserve_unselected_control_codes'])} "
+            f"CD1_OBSERVE_ONLY={int(values['observe_only'])} "
+            f"CD1_TREAT_CONTROL60_AS_ACTIVE={int(values['treat_control60_as_active'])} "
+            f"CD1_BYPASS_VENDOR_GAIN_GATE={int(values['bypass_vendor_gain_gate'])} "
+            f"CD1_USE_VENDOR_HOME_SEQUENCE={int(values['use_vendor_home_sequence'])} "
+            f"CD1_VENDOR_HOME_REVERSE={int(values['vendor_home_reverse'])} "
+            f"CD1_HOLD_COMPANION_JOINT={int(values['hold_companion_joint'])} "
+            f"CD1_FACTORY_J23_REVERSE={int(values['factory_j23_reverse'])} "
+            f"CD1_DRY_RUN={int(values['dry_run'])} "
             f"CD1_ACTIVE_COMMAND_BURST={int(values['active_command_burst'])} "
             f"CD1_TEST_SECONDS={seconds:.3f} "
             f"CD1_POSITION_AMPLITUDE={float(values['amplitude']):.3f} "
@@ -1909,14 +3001,31 @@ class RobotConnection:
             f"CD1_WHEEL_POSITION_MAX_ERROR={float(values['wheel_position_max_error']):.4f} "
             f"CD1_WHEEL_POSITION_OVERSPEED={float(values['wheel_position_overspeed']):.3f} "
             f"CD1_WHEEL_POSITION_FEEDBACK_TIMEOUT={float(values['wheel_position_feedback_timeout']):.3f} "
+            f"CD1_WHEEL_ACCELERATION={float(values['wheel_acceleration']):.3f} "
+            f"CD1_WHEEL_RESISTANCE_TORQUE={float(values['wheel_resistance_torque']):.3f} "
+            f"CD1_WHEEL_EMERGENCY_TORQUE={float(values['wheel_emergency_torque']):.3f} "
+            f"CD1_WHEEL_STALL_SPEED={float(values['wheel_stall_speed']):.3f} "
+            f"CD1_WHEEL_STOP_SPEED={float(values['wheel_stop_speed']):.3f} "
+            f"CD1_WHEEL_STOP_CONFIRM_SECONDS={float(values['wheel_stop_confirm_seconds']):.3f} "
+            f"CD1_WHEEL_CONTACT_FRAMES={int(values['wheel_contact_frames'])} "
             f"CD1_WHEEL_ALTERNATE={int(values['wheel_alternate'])} "
             f"CD1_LIMIT_BOUNCE={int(values['limit_bounce'])} "
             f"CD1_LIMIT_SPEED={float(values['limit_speed']):.3f} "
+            f"CD1_LIMIT_ACCELERATION={float(values['limit_acceleration']):.3f} "
             f"CD1_J1_LIMIT_SPEED={float(values['joint1_limit_speed']):.3f} "
             f"CD1_J1_LIMIT_MAX_TRAVEL={float(values['joint1_limit_max_travel']):.3f} "
             f"CD1_J23_LIMIT_MAX_TRAVEL={float(values['joint23_limit_max_travel']):.3f} "
+            f"CD1_LIMIT_STALL_VELOCITY={float(values['limit_stall_velocity']):.3f} "
+            f"CD1_LIMIT_BACKOFF_SECONDS={float(values['limit_backoff_seconds']):.3f} "
+            f"CD1_LIMIT_BACKOFF_DISTANCE={float(values['limit_backoff_distance']):.4f} "
+            f"CD1_LIMIT_CONTACT_FRAMES={int(values['limit_contact_frames'])} "
+            f"CD1_LIMIT_MAX_HITS={int(values['limit_max_hits'])} "
+            f"CD1_LIMIT_TORQUE_CONFIRM_NM={float(values['limit_torque_confirm_nm']):.3f} "
+            f"CD1_LIMIT_TORQUE_RISE_NM={float(values['limit_torque_rise_nm']):.3f} "
+            f"CD1_LIMIT_TRACKING_ERROR={float(values['limit_tracking_error']):.4f} "
             f"CD1_LIMIT_ARM_DELAY={float(values['limit_arm_delay']):.3f} "
             f"CD1_LIMIT_APPROACH_SECONDS={float(values['limit_approach_seconds']):.3f} "
+            f"CD1_LIMIT_RETURN_SECONDS={float(values['limit_return_seconds']):.3f} "
             f"CD1_START_REVERSE={int(values['start_reverse'])} "
             f"CD1_J1_ONE_SIDED={int(values['j1_one_sided'])} "
             f"CD1_POSITION_CENTER_SHIFT={float(values['position_center_shift']):.3f} "
@@ -1934,6 +3043,12 @@ class RobotConnection:
             f"CD1_TORQUE_GUARD_BACKOFF_DISTANCE={float(values['torque_guard_backoff_distance']):.3f} "
             f"CD1_TORQUE_GUARD_BACKOFF_TIMEOUT={float(values['torque_guard_backoff_timeout']):.3f} "
             f"CD1_TORQUE_GUARD_FEEDBACK_TIMEOUT={float(values['torque_guard_feedback_timeout']):.3f} "
+            f"CD1_UNSELECTED_HOLD_MAX_EXCURSION={float(values['unselected_hold_max_excursion']):.3f} "
+            f"CD1_UNSELECTED_HOLD_BODY_SOFT_NM={float(values['unselected_hold_body_soft_nm']):.3f} "
+            f"CD1_UNSELECTED_HOLD_BODY_HARD_NM={float(values['unselected_hold_body_hard_nm']):.3f} "
+            f"CD1_UNSELECTED_HOLD_WHEEL_SOFT_NM={float(values['unselected_hold_wheel_soft_nm']):.3f} "
+            f"CD1_UNSELECTED_HOLD_WHEEL_HARD_NM={float(values['unselected_hold_wheel_hard_nm']):.3f} "
+            f"CD1_UNSELECTED_HOLD_WHEEL_OVERSPEED={float(values['unselected_hold_wheel_overspeed']):.3f} "
             f"CD1_CALIBRATED_SAFE_RANGES={int(values['calibrated_safe_ranges'])} "
             f"CD1_J1_SAFE_ACTUAL_MIN={float(values['j1_safe_actual_min']):.6f} "
             f"CD1_J1_SAFE_ACTUAL_MAX={float(values['j1_safe_actual_max']):.6f} "
@@ -1947,10 +3062,38 @@ class RobotConnection:
             f"CD1_J3_SAFE_ACTUAL_MAX={float(values['j3_safe_actual_max']):.6f} "
             f"CD1_J3_SAFE_COMMAND_MIN={float(values['j3_safe_command_min']):.6f} "
             f"CD1_J3_SAFE_COMMAND_MAX={float(values['j3_safe_command_max']):.6f} "
-            f"{shlex.quote(remote_binary)}; "
-            "factory_rc=$?; "
+            f"{shlex.quote(remote_binary)} "
+            "& factory_pid=$!; "
+            f"if ! printf '%s\\n' \"$factory_pid\" > {shlex.quote(reference_runner)}; then "
+            "echo REFERENCE_RUNNER_REFUSED reason=pid_write; "
+            "if kill -0 \"$gate_pid\" 2>/dev/null; then "
+            "kill -TERM \"$gate_pid\" 2>/dev/null || true; "
+            "wait \"$gate_pid\" 2>/dev/null || true; fi; gate_pid=''; "
+            "kill -INT \"$factory_pid\" 2>/dev/null || true; "
+            "i=0; while kill -0 \"$factory_pid\" 2>/dev/null "
+            "&& test \"$i\" -lt 30; do sleep 0.1; i=$((i+1)); done; "
+            "if kill -0 \"$factory_pid\" 2>/dev/null; then "
+            "kill -TERM \"$factory_pid\" 2>/dev/null || true; fi; "
+            "wait \"$factory_pid\" 2>/dev/null || true; "
+            "factory_pid=''; factory_rc=50; "
+            "else "
+            "echo REFERENCE_RUNNER_READY pid=$factory_pid "
+            f"run_id={reference_run_id}; "
+            "( while kill -0 \"$factory_pid\" 2>/dev/null "
+            f"&& test ! -e {shlex.quote(reference_cancel)}; do "
+            "sleep 0.05; done; "
+            f"if test -e {shlex.quote(reference_cancel)} "
+            "&& kill -0 \"$factory_pid\" 2>/dev/null; then "
+            "echo REFERENCE_CANCEL_ACK stage=factory_runtime "
+            "action=interrupt_owned_runner; "
+            "kill -INT \"$factory_pid\" 2>/dev/null || true; fi ) "
+            "& cancel_watch_pid=$!; "
+            "wait \"$factory_pid\"; factory_rc=$?; "
+            "kill -TERM \"$cancel_watch_pid\" 2>/dev/null || true; "
+            "wait \"$cancel_watch_pid\" 2>/dev/null || true; fi; "
             "set -e; "
-            "gate_rc=0; wait \"$gate_pid\" || gate_rc=$?; "
+            "gate_rc=0; if test -n \"$gate_pid\"; then "
+            "wait \"$gate_pid\" || gate_rc=$?; fi; "
             "echo EXCLUSIVE_GATE_SUPERVISOR_EXIT=$gate_rc; "
             "echo FACTORY_EXIT=$factory_rc; "
             "test \"$gate_rc\" -eq 0 || exit \"$gate_rc\"; "
@@ -1960,16 +3103,25 @@ class RobotConnection:
             f"exec {sudo_runner} sh -c {shlex.quote(root_script)}"
         )
         channel = self._transport().open_session(timeout=15)
+        self._factory_motion_lock_acquired.clear()
+        self._factory_runner_identity_observed.clear()
+        # Claim the channel and its unguessable cancellation identity before
+        # the first byte can start a remote shell.  Any exec/send/shutdown
+        # exception is therefore still recoverable through the exact owned
+        # token and can never fall through to broad process-name cleanup.
+        with self._lock:
+            self._run_channel = channel
+            self._running = True
+            self._factory_reference_cancel_path = reference_cancel
+            self._run_exit_code = None
+            self._exclusive_control = True
+            self._factory_run_result = None
+            self._factory_run_done.clear()
+        self._stop_requested.clear()
         channel.exec_command(command)
         if sudo_password:
             channel.sendall((sudo_password + "\n").encode("utf-8"))
         channel.shutdown_write()
-        with self._lock:
-            self._run_channel = channel
-            self._running = True
-            self._run_exit_code = None
-            self._exclusive_control = True
-        self._stop_requested.clear()
         self._append_log(
             f"[运行] 保护隔离路径：腿 {','.join(map(str, legs))}；"
             f"关节 {','.join(map(str, joints))}；{seconds:g} 秒；"
@@ -2007,25 +3159,277 @@ class RobotConnection:
                 )
             )
         )
-        threading.Thread(
+        reader = threading.Thread(
             target=self._read_factory_output,
             args=(
                 channel,
                 {
-                    (int(leg), int(joint))
+                    (
+                        int(leg),
+                        int(parameters.get("_reference_primary_joint", joint)),
+                    )
                     for leg in legs
                     for joint in joints
                 },
                 True,
             ),
+            kwargs={"trace": _reference_trace},
             daemon=True,
-        ).start()
+        )
+        try:
+            reader.start()
+        except Exception:
+            # The remote route has already been launched.  Preserve its unique
+            # cancellation identity and local ownership state so the
+            # supervisor can stop that exact runner; clearing the state here
+            # would strand a possibly active segment until its long timeout.
+            channel.close()
+            with self._lock:
+                self._run_exit_code = -1
+                self._factory_run_result = FactoryRunResult(
+                    -1,
+                    (),
+                    False,
+                    False,
+                    False,
+                    False,
+                    "reader_thread_start_failed",
+                )
+                self._factory_run_done.set()
+            raise
+
+    def start_reference_factory_segment(
+        self,
+        contract: ReferenceSegmentContract,
+        parameters: dict[str, Any],
+        *,
+        remote_dir: str,
+        sudo_password: str,
+        trace: DebugTraceRecorder,
+    ) -> None:
+        """Translate one audited PC contract into the existing no-deploy route."""
+        target = contract.target
+        environment = contract.environment_dict()
+        if target.kind not in {"body_limit_cycle", "wheel_low_speed_cycle"}:
+            raise RobotError(f"unsupported reference target kind={target.kind}")
+        if environment.get("CD1_REFERENCE_RUNTIME") != "1":
+            raise RobotError("reference contract is missing its runtime marker")
+        try:
+            fixture_mode = int(environment["CD1_FIXTURE_MODE"])
+            fixture_acknowledged = int(
+                environment["CD1_FIXTURE_ACKNOWLEDGED"]
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RobotError("reference contract fixture fields are invalid") from exc
+        if fixture_mode not in (1, 2, 3) or fixture_acknowledged != 1:
+            raise RobotError("reference contract fixture is not acknowledged")
+        # Defense in depth for direct/internal callers: every executable value
+        # comes from the immutable ReferenceSegmentContract below.  Raw
+        # operator dictionaries are diagnostic input only and cannot override
+        # gains, masks, torque limits, feedback gates, or fixture policy.
+        values: dict[str, Any] = {}
+        values.update(
+            {
+                "cycle_count": contract.requested_cycles,
+                "motion_seconds": contract.maximum_seconds,
+                "_reference_segment_seconds": contract.maximum_seconds,
+                "_reference_primary_joint": target.primary_joint,
+                "_reference_hold_coupled_companion": (
+                    target.hold_coupled_companion
+                ),
+                "_reference_runtime": True,
+                "_reference_fixture_mode": fixture_mode,
+                "_reference_fixture_acknowledged": True,
+                "unselected_hold_max_excursion": float(
+                    environment["CD1_UNSELECTED_HOLD_MAX_EXCURSION"]
+                ),
+                "unselected_hold_body_soft_nm": float(
+                    environment["CD1_UNSELECTED_HOLD_BODY_SOFT_NM"]
+                ),
+                "unselected_hold_body_hard_nm": float(
+                    environment["CD1_UNSELECTED_HOLD_BODY_HARD_NM"]
+                ),
+                "unselected_hold_wheel_soft_nm": float(
+                    environment["CD1_UNSELECTED_HOLD_WHEEL_SOFT_NM"]
+                ),
+                "unselected_hold_wheel_hard_nm": float(
+                    environment["CD1_UNSELECTED_HOLD_WHEEL_HARD_NM"]
+                ),
+                "unselected_hold_wheel_overspeed": float(
+                    environment["CD1_UNSELECTED_HOLD_WHEEL_OVERSPEED"]
+                ),
+            }
+        )
+        if target.kind == "body_limit_cycle":
+            values.update(
+                {
+                    "_reference_limit_bounce": True,
+                    "limit_speed": float(environment["CD1_LIMIT_SPEED"]),
+                    "limit_acceleration": float(
+                        environment["CD1_LIMIT_ACCELERATION"]
+                    ),
+                    "limit_max_travel": float(
+                        environment[
+                            "CD1_J1_LIMIT_MAX_TRAVEL"
+                            if target.primary_joint == 1
+                            else "CD1_J23_LIMIT_MAX_TRAVEL"
+                        ]
+                    ),
+                    "position_margin": float(
+                        environment["CD1_LIMIT_BACKOFF_DISTANCE"]
+                    ),
+                    "_reference_limit_backoff_seconds": float(
+                        environment["CD1_LIMIT_BACKOFF_SECONDS"]
+                    ),
+                    "_reference_limit_approach_seconds": float(
+                        environment["CD1_LIMIT_APPROACH_SECONDS"]
+                    ),
+                    "_reference_limit_return_seconds": float(
+                        environment["CD1_LIMIT_RETURN_SECONDS"]
+                    ),
+                    "stall_velocity": float(
+                        environment["CD1_LIMIT_STALL_VELOCITY"]
+                    ),
+                    "torque_limit": float(
+                        environment["CD1_LIMIT_TORQUE_CONFIRM_NM"]
+                    ),
+                    "torque_rise_nm": float(
+                        environment["CD1_LIMIT_TORQUE_RISE_NM"]
+                    ),
+                    "tracking_error": float(
+                        environment["CD1_LIMIT_TRACKING_ERROR"]
+                    ),
+                    "contact_confirmation_samples": int(
+                        environment["CD1_LIMIT_CONTACT_FRAMES"]
+                    ),
+                    "emergency_torque_limit": float(
+                        environment["CD1_TORQUE_GUARD_HARD_NM"]
+                    ),
+                    "feedback_timeout": float(
+                        environment["CD1_TORQUE_GUARD_FEEDBACK_TIMEOUT"]
+                    ),
+                }
+            )
+            required_operation = LIMIT_EXPLORATION_OPERATION
+        else:
+            values.update(
+                {
+                    "_reference_limit_bounce": False,
+                    "wheel_position_servo_enabled": True,
+                    "wheel_speed": float(environment["CD1_WHEEL_SPEED"]),
+                    "wheel_acceleration": float(
+                        environment["CD1_WHEEL_ACCELERATION"]
+                    ),
+                    "wheel_position_max_error": float(
+                        environment["CD1_WHEEL_POSITION_MAX_ERROR"]
+                    ),
+                    "wheel_position_feedback_timeout": float(
+                        environment["CD1_WHEEL_POSITION_FEEDBACK_TIMEOUT"]
+                    ),
+                    "wheel_torque_limit": float(
+                        environment["CD1_WHEEL_RESISTANCE_TORQUE"]
+                    ),
+                    "wheel_emergency_torque_limit": float(
+                        environment["CD1_WHEEL_EMERGENCY_TORQUE"]
+                    ),
+                    "stall_velocity": float(
+                        environment["CD1_WHEEL_STALL_SPEED"]
+                    ),
+                    "wheel_position_overspeed": float(
+                        environment["CD1_WHEEL_POSITION_OVERSPEED"]
+                    ),
+                    "wheel_stop_speed": float(
+                        environment["CD1_WHEEL_STOP_SPEED"]
+                    ),
+                    "wheel_stop_confirmation_seconds": float(
+                        environment["CD1_WHEEL_STOP_CONFIRM_SECONDS"]
+                    ),
+                    "contact_confirmation_samples": int(
+                        environment["CD1_WHEEL_CONTACT_FRAMES"]
+                    ),
+                    "wheel_alternate": True,
+                    "swing_freq": float(
+                        environment["CD1_POSITION_FREQUENCY"]
+                    ),
+                }
+            )
+            required_operation = WHEEL_LOW_SPEED_OPERATION
+        trace.record(
+            "runtime.contract_dispatch",
+            contract=contract.to_dict(),
+            ignored_raw_parameter_keys=sorted(str(key) for key in parameters),
+            remote_write=0,
+        )
+        self.start_factory_motion(
+            remote_dir,
+            list(target.legs),
+            list(target.command_joints),
+            values,
+            sudo_password,
+            _reference_runtime_owned=True,
+            _required_operation=required_operation,
+            _reference_trace=trace,
+        )
+
+    def wait_reference_factory_segment(
+        self,
+        *,
+        deadline_monotonic: float,
+        cancel_requested: Callable[[], bool],
+        temperature_limit_celsius: float | None = None,
+    ) -> FactoryRunResult:
+        """Wait responsively for one route-owned process and return its evidence."""
+        deadline = float(deadline_monotonic)
+        if not math.isfinite(deadline):
+            raise RobotError("reference segment deadline must be finite")
+        if temperature_limit_celsius is None:
+            raise RobotError(
+                "active reference segment requires an immutable temperature limit"
+            )
+        temperature_limit = float(temperature_limit_celsius)
+        if not math.isfinite(temperature_limit) or not 45.0 <= temperature_limit <= 75.0:
+            raise RobotError(
+                "active reference segment temperature limit is invalid"
+            )
+        while True:
+            try:
+                cancelled = bool(cancel_requested())
+            except Exception as exc:
+                raise RobotError(
+                    f"reference cancel check failed: {exc.__class__.__name__}"
+                ) from exc
+            if cancelled:
+                raise RobotError("operator_cancel_requested")
+            temperature = self.reference_temperature(
+                maximum_age_seconds=5.0
+            )
+            if temperature is None:
+                raise RobotError(
+                    "active_segment_temperature_unavailable_or_stale"
+                )
+            if temperature > temperature_limit:
+                raise RobotError(
+                    "active_segment_temperature_limit_exceeded "
+                    f"max={temperature:.1f} limit={temperature_limit:.1f}"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise RobotError("reference segment deadline exceeded")
+            if self._factory_run_done.wait(min(0.20, remaining)):
+                break
+        with self._lock:
+            result = self._factory_run_result
+        if result is None:
+            raise RobotError("factory segment ended without an evidence result")
+        return result
 
     def _read_factory_output(
         self,
         channel: paramiko.Channel,
         target_joints: set[tuple[int, int]] | None = None,
         require_exclusive: bool = False,
+        *,
+        trace: DebugTraceRecorder | None = None,
     ) -> None:
         stdout_pending = b""
         stderr_pending = b""
@@ -2034,66 +3438,194 @@ class RobotConnection:
         exclusive_ready = False
         exclusive_restored = False
         exclusive_failed = False
+        exclusive_ok = False
         torque_guard_contact = False
         feedback_lost = False
+        observed_markers: set[str] = set()
         max_target_range: float | None = None
         max_target_torque: float | None = None
+        joint_motion_stats: dict[tuple[int, int], tuple[float, float]] = {}
+        limit_contact_count = 0
+        limit_backoff_confirmed_count = 0
+        limit_scan_complete_hits: int | None = None
+        wheel_scheduled_reverse_count = 0
+        wheel_completed_reverse_count = 0
+        sniffer_result_line_count = 0
+        sniffer_duplicate_slot_count = 0
+        reader_failed = False
 
         def consume(data: bytes, pending: bytes, prefix: str = "") -> bytes:
             nonlocal reached_motion, reached_end
             nonlocal exclusive_ready, exclusive_restored, exclusive_failed
             nonlocal torque_guard_contact, feedback_lost
             nonlocal max_target_range, max_target_torque
+            nonlocal limit_contact_count, limit_backoff_confirmed_count
+            nonlocal limit_scan_complete_hits
+            nonlocal wheel_scheduled_reverse_count, wheel_completed_reverse_count
+            nonlocal sniffer_result_line_count, sniffer_duplicate_slot_count
             merged = pending + data
+            if len(merged) > FACTORY_OUTPUT_MAX_LINE_BYTES and b"\n" not in merged:
+                raise RobotError("factory output line exceeded the PC safety bound")
             lines = merged.split(b"\n")
             for raw in lines[:-1]:
+                if len(raw) > FACTORY_OUTPUT_MAX_LINE_BYTES:
+                    raise RobotError("factory output line exceeded the PC safety bound")
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
-                if (
-                    "ISOLATED_MOTION_BEGIN" in line
-                    or "SAFE_ORIGINAL_MOTION_BEGIN" in line
-                ):
+                stripped_line = line.strip()
+                first_token = (
+                    stripped_line.split(maxsplit=1)[0]
+                    if stripped_line
+                    else ""
+                )
+                # Ownership markers must be processed before the PC trace is
+                # written.  A full/damaged log volume may itself throw, but it
+                # must not erase proof that this exact route acquired the
+                # shared lock and is eligible for route-owned cancellation.
+                if first_token == "MOTION_LOCK_ACQUIRED":
+                    self._factory_motion_lock_acquired.set()
+                runner_identity = re.fullmatch(
+                    r"REFERENCE_RUNNER_READY pid=\d+ "
+                    r"run_id=([0-9a-f]{32})",
+                    stripped_line,
+                )
+                if runner_identity is not None:
+                    # This marker is emitted only after the root-owned runner
+                    # inode contains the exact timeout PID.  A later
+                    # postflight-clean fallback is safe only with this proof;
+                    # otherwise a delayed SSH exec could start after an early
+                    # cancellation token had already been removed.
+                    expected_cancel = (
+                        "/tmp/cd1_factory_reference."
+                        + runner_identity.group(1)
+                        + ".cancel"
+                    )
+                    with self._lock:
+                        identity_matches = (
+                            self._factory_reference_cancel_path
+                            == expected_cancel
+                        )
+                    if identity_matches:
+                        self._factory_runner_identity_observed.set()
+                if trace is not None:
+                    trace.record(
+                        "factory.output",
+                        stream="stderr" if prefix else "stdout",
+                        line=line,
+                    )
+                if re.fullmatch(r"[A-Z][A-Z0-9_]+", first_token):
+                    observed_markers.add(first_token)
+                if first_token in {
+                    "ISOLATED_MOTION_BEGIN",
+                    "SAFE_ORIGINAL_MOTION_BEGIN",
+                }:
                     reached_motion = True
-                if (
-                    "ISOLATED_MOTION_END" in line
-                    or "SAFE_ORIGINAL_MOTION_END" in line
-                ):
+                if first_token in {
+                    "ISOLATED_MOTION_END",
+                    "SAFE_ORIGINAL_MOTION_END",
+                }:
                     reached_end = True
                 if (
-                    "EXCLUSIVE_CONTROL_READY motion_master=paused" in line
-                    or "EXCLUSIVE_CONTROL_READY motion_master=stopped" in line
-                    or "SAFE_ORIGINAL_EXCLUSIVE motion_master=inactive" in line
+                    first_token == "EXCLUSIVE_CONTROL_READY"
+                    and re.search(
+                        r"(?:^|\s)motion_master=(?:paused|stopped)(?:\s|$)",
+                        stripped_line,
+                    )
+                ) or (
+                    first_token == "SAFE_ORIGINAL_EXCLUSIVE"
+                    and re.search(
+                        r"(?:^|\s)motion_master=inactive(?:\s|$)",
+                        stripped_line,
+                    )
                 ):
                     exclusive_ready = True
                 if (
-                    "EXCLUSIVE_CONTROL_RESTORED motion_master=continued" in line
-                    or "EXCLUSIVE_CONTROL_RESTORED motion_master=started" in line
-                    or "SAFE_ORIGINAL_CONTROL_RESTORED motion_master=active" in line
+                    first_token == "EXCLUSIVE_CONTROL_RESTORED"
+                    and re.search(
+                        r"(?:^|\s)motion_master=(?:continued|started)(?:\s|$)",
+                        stripped_line,
+                    )
+                ) or (
+                    first_token == "SAFE_ORIGINAL_CONTROL_RESTORED"
+                    and re.search(
+                        r"(?:^|\s)motion_master=active(?:\s|$)",
+                        stripped_line,
+                    )
                 ):
                     exclusive_restored = True
-                if (
-                    "EXCLUSIVE_GATE_FAILED" in line
-                    or "EXCLUSIVE_GATE_SUPERVISOR_FAILED" in line
-                    or "SAFE_ORIGINAL_FAILED" in line
-                ):
+                if first_token in {
+                    "EXCLUSIVE_GATE_FAILED",
+                    "EXCLUSIVE_GATE_SUPERVISOR_FAILED",
+                    "EXCLUSIVE_HANDSHAKE_REPLAY_FAILED",
+                    "EXCLUSIVE_HANDSHAKE_REPLAY_ABORT",
+                    "COMMAND_FRAME_CHECKSUM_FAIL_CLOSED",
+                    "REFERENCE_SAFETY_INTERRUPT",
+                    "TEST_ENVIRONMENT_REFUSED",
+                    "EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED",
+                    "EXCLUSIVE_CONTROL_RESTORE_FAILED",
+                    "REFERENCE_NORMAL_COMPLETION_FAILED",
+                    "NO_DEPLOY_RUNTIME_DIRTY",
+                    "NO_DEPLOY_SNIFFER_REMAINS",
+                    "SAFE_ORIGINAL_FAILED",
+                }:
                     exclusive_failed = True
-                if "TORQUE_LIMIT_CONTACT" in line:
+                if first_token == "TORQUE_LIMIT_CONTACT":
                     torque_guard_contact = True
+                if first_token == "LIMIT_CONTACT":
+                    limit_contact_count += 1
+                if first_token == "LIMIT_BACKOFF_CONFIRMED":
+                    limit_backoff_confirmed_count += 1
+                if first_token == "LIMIT_SCAN_COMPLETE":
+                    complete = re.search(r"\bhits=(\d+)\b", line)
+                    if complete:
+                        limit_scan_complete_hits = int(complete.group(1))
                 if (
-                    "TORQUE_GUARD_FEEDBACK_LOST" in line
-                    or "ISOLATOR_FEEDBACK_READY_TIMEOUT" in line
+                    first_token == "WHEEL_GROUP_STOP_REQUEST"
+                    and "reason=scheduled_reverse" in line
+                ):
+                    wheel_scheduled_reverse_count += 1
+                if first_token == "WHEEL_SCHEDULED_REVERSE_CONFIRMED":
+                    wheel_completed_reverse_count += 1
+                if first_token in {
+                    "TORQUE_GUARD_FEEDBACK_LOST",
+                    "ISOLATOR_FEEDBACK_READY_TIMEOUT",
+                    "WHEEL_POSITION_FEEDBACK_DISCONTINUITY",
+                    "WHEEL_GROUP_FEEDBACK_LOST",
+                    "WHEEL_GROUP_FEEDBACK_MISSING",
+                }:
+                    feedback_lost = True
+                if (
+                    first_token == "WHEEL_POSITION_GUARD_TRIP"
+                    and "reason=feedback_missing_or_stale" in stripped_line
                 ):
                     feedback_lost = True
-                feedback = re.search(
+                feedback = re.fullmatch(
                     r"SNIFF_RESULT leg=(\d+) joint=(\d+).*?"
-                    r"range=([0-9]+(?:\.[0-9]+)?).*?"
-                    r"torque_abs_max=([0-9]+(?:\.[0-9]+)?)",
-                    line,
+                    r"range=([-+0-9.eE]+).*?"
+                    r"torque_abs_max=([-+0-9.eE]+).*",
+                    line.strip(),
                 )
                 if feedback:
+                    sniffer_result_line_count += 1
                     key = (int(feedback.group(1)), int(feedback.group(2)))
-                    if target_joints is None or key in target_joints:
-                        travel = float(feedback.group(3))
-                        torque = float(feedback.group(4))
+                    travel = abs(float(feedback.group(3)))
+                    torque = abs(float(feedback.group(4)))
+                    if math.isfinite(travel) and math.isfinite(torque):
+                        previous_stats = joint_motion_stats.get(key)
+                        if previous_stats is not None:
+                            sniffer_duplicate_slot_count += 1
+                        joint_motion_stats[key] = (
+                            max(travel, previous_stats[0])
+                            if previous_stats is not None
+                            else travel,
+                            max(torque, previous_stats[1])
+                            if previous_stats is not None
+                            else torque,
+                        )
+                    if (
+                        math.isfinite(travel)
+                        and math.isfinite(torque)
+                        and (target_joints is None or key in target_joints)
+                    ):
                         max_target_range = max(
                             travel,
                             max_target_range if max_target_range is not None else travel,
@@ -2103,6 +3635,8 @@ class RobotConnection:
                             max_target_torque if max_target_torque is not None else torque,
                         )
                 self._append_log(prefix + line)
+            if len(lines[-1]) > FACTORY_OUTPUT_MAX_LINE_BYTES:
+                raise RobotError("factory output line exceeded the PC safety bound")
             return lines[-1]
 
         try:
@@ -2128,7 +3662,7 @@ class RobotConnection:
             exclusive_ok = (
                 not require_exclusive
                 or (exclusive_ready and exclusive_restored)
-            )
+            ) and not exclusive_failed
             if (
                 code == 0
                 and reached_motion
@@ -2176,17 +3710,282 @@ class RobotConnection:
                     f"motion={int(reached_motion)}"
                 )
         except Exception as exc:
+            reader_failed = True
             code = -1
             self._append_log(f"[运行] 原厂安全路径日志通道中断: {exc}")
         finally:
             self._stop_requested.set()
-            channel.close()
+            try:
+                channel.close()
+            except Exception as exc:
+                # A failed channel close makes the remote outcome uncertain.
+                # Continue publishing an evidence result, but retain the exact
+                # cancellation token and local busy state until its remote ACK.
+                reader_failed = True
+                code = -1
+                exclusive_ok = False
+                self._append_log(
+                    "[fatigue safety] factory channel close failed; "
+                    "route-owned cancellation remains required: "
+                    f"{exc.__class__.__name__}: {exc}"
+                )
+            expected_targets = set(target_joints or ())
+            target_rows = [
+                joint_motion_stats[key]
+                for key in sorted(expected_targets)
+                if key in joint_motion_stats
+            ]
+            target_min_range = (
+                min(row[0] for row in target_rows)
+                if target_rows
+                else None
+            )
+            target_feedback_complete = bool(
+                expected_targets and expected_targets <= set(joint_motion_stats)
+            )
+            unselected_rows = [
+                (key, values)
+                for key, values in joint_motion_stats.items()
+                if key not in expected_targets
+            ]
+            unselected_max_joint: tuple[int, int] | None = None
+            unselected_max_range: float | None = None
+            if unselected_rows:
+                unselected_max_joint, unselected_values = max(
+                    unselected_rows,
+                    key=lambda item: (item[1][0], item[0]),
+                )
+                unselected_max_range = unselected_values[0]
             with self._lock:
-                if self._run_channel is channel:
+                owns_channel = self._run_channel is channel
+                if owns_channel and not reader_failed:
                     self._run_channel = None
+                    self._factory_reference_cancel_path = ""
                 self._run_exit_code = code
-                self._running = False
-                self._exclusive_control = False
+                self._factory_run_result = FactoryRunResult(
+                    exit_code=code,
+                    markers=tuple(sorted(observed_markers)),
+                    reached_motion=reached_motion,
+                    reached_end=reached_end,
+                    exclusive_ok=exclusive_ok,
+                    feedback_lost=feedback_lost,
+                    output_summary=(
+                        f"exit={code} motion={int(reached_motion)} "
+                        f"end={int(reached_end)} exclusive={int(exclusive_ok)} "
+                        f"feedback_lost={int(feedback_lost)} "
+                        f"target_range_rad="
+                        f"{max_target_range if max_target_range is not None else 'unavailable'} "
+                        f"target_peak_torque_nm="
+                        f"{max_target_torque if max_target_torque is not None else 'unavailable'} "
+                        f"target_min_range_rad="
+                        f"{target_min_range if target_min_range is not None else 'unavailable'} "
+                        f"target_feedback_complete={int(target_feedback_complete)} "
+                        f"sniffer_slots={len(joint_motion_stats)}/16 "
+                        f"unselected_max_range_rad="
+                        f"{unselected_max_range if unselected_max_range is not None else 'unavailable'} "
+                        f"unselected_max_joint="
+                        f"{unselected_max_joint if unselected_max_joint is not None else 'unavailable'} "
+                        f"limit_contacts={limit_contact_count} "
+                        f"limit_backoffs={limit_backoff_confirmed_count} "
+                        f"limit_complete_hits="
+                        f"{limit_scan_complete_hits if limit_scan_complete_hits is not None else 'unavailable'} "
+                        f"wheel_scheduled_reverses={wheel_scheduled_reverse_count} "
+                        f"wheel_completed_reverses={wheel_completed_reverse_count} "
+                        f"sniffer_result_lines={sniffer_result_line_count} "
+                        f"sniffer_duplicate_slots={sniffer_duplicate_slot_count} "
+                        f"markers={','.join(sorted(observed_markers))}"
+                    ),
+                    target_position_range_rad=max_target_range,
+                    target_peak_torque_nm=max_target_torque,
+                    target_min_position_range_rad=target_min_range,
+                    target_feedback_complete=target_feedback_complete,
+                    unselected_max_position_range_rad=unselected_max_range,
+                    unselected_max_position_joint=unselected_max_joint,
+                    joint_motion_stats=tuple(
+                        (leg, joint, values[0], values[1])
+                        for (leg, joint), values in sorted(joint_motion_stats.items())
+                    ),
+                    limit_contact_count=limit_contact_count,
+                    limit_backoff_confirmed_count=(
+                        limit_backoff_confirmed_count
+                    ),
+                    limit_scan_complete_hits=limit_scan_complete_hits,
+                    wheel_scheduled_reverse_count=(
+                        wheel_scheduled_reverse_count
+                    ),
+                    wheel_completed_reverse_count=(
+                        wheel_completed_reverse_count
+                    ),
+                    sniffer_result_line_count=sniffer_result_line_count,
+                    sniffer_duplicate_slot_count=sniffer_duplicate_slot_count,
+                )
+                # On a reader/trace failure the remote process outcome is
+                # unknown.  Keep the closed channel as a local ownership
+                # sentinel until the supervisor receives the unique remote
+                # cancellation acknowledgement.  Normal EOF/exit still clears
+                # the segment immediately.
+                self._running = bool(owns_channel and reader_failed)
+                self._exclusive_control = bool(owns_channel and reader_failed)
+                self._factory_run_done.set()
+                if not reader_failed:
+                    self._factory_motion_lock_acquired.clear()
+                    self._factory_runner_identity_observed.clear()
+
+    def stop_reference_factory_segment(
+        self,
+        remote_dir: str,
+        sudo_password: str,
+    ) -> str:
+        """Cancel one reference segment through its unguessable owned handle.
+
+        This path never uses process-name cleanup, before or after the shared
+        lock marker.  The privileged launcher watches a root-owned cancellation
+        token and records the exact ``timeout`` runner PID in another root-owned
+        file.  The PC remains locally locked until the launcher removes the
+        token after restoring services and proving its runtime objects clean.
+        """
+        _remote_dir(remote_dir)
+        with self._lock:
+            if not (self._running and self._run_channel is not None):
+                return "reference_segment_inactive remote_cleanup=0"
+            cancel_path = self._factory_reference_cancel_path
+            allow_postflight_fallback = (
+                self._factory_runner_identity_observed.is_set()
+            )
+        cancel_match = re.fullmatch(
+            r"/tmp/cd1_factory_reference\.([0-9a-f]{32})\.cancel",
+            cancel_path,
+        )
+        if cancel_match is None:
+            raise RobotError(
+                "reference segment has no valid route-owned cancellation token; "
+                "broad remote cleanup was not run"
+            )
+        reference_run_id = cancel_match.group(1)
+        runner_path = cancel_path.removesuffix(".cancel") + ".runner"
+        if not re.fullmatch(
+            r"/tmp/cd1_factory_reference\.[0-9a-f]{32}\.runner",
+            runner_path,
+        ):
+            raise RobotError("reference segment runner identity is invalid")
+        runtime_feedback = "/dev/shm/cd1_joint_feedback_v1"
+        hold_reference = "/dev/shm/cd1_motion_master_command_v1"
+        exclusive_ready = "/tmp/cd1_factory_isolator.ready"
+        exclusive_go = "/tmp/cd1_factory_isolator.go"
+        sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
+        cancellation_script = (
+            "set -eu; "
+            f"if test ! -e {shlex.quote(cancel_path)}; then "
+            f"( umask 077; set -C; : > {shlex.quote(cancel_path)} ) || "
+            "{ echo REFERENCE_CANCEL_REFUSED reason=create; exit 53; }; fi; "
+            f"test -f {shlex.quote(cancel_path)} "
+            f"&& test ! -L {shlex.quote(cancel_path)} "
+            f"&& test \"$(stat -c %u {shlex.quote(cancel_path)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(cancel_path)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(cancel_path)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(cancel_path)})\" = 1 || "
+            "{ echo REFERENCE_CANCEL_REFUSED reason=metadata; exit 53; }; "
+            "echo REFERENCE_CANCEL_REQUESTED owner=this_factory_segment; "
+            "i=0; while test -e "
+            f"{shlex.quote(cancel_path)} "
+            "&& test \"$i\" -lt 20; do sleep 0.1; i=$((i+1)); done; "
+            f"if test \"{int(allow_postflight_fallback)}\" = 1 "
+            f"&& test -e {shlex.quote(cancel_path)} "
+            f"&& test ! -e {shlex.quote(runner_path)} "
+            "&& test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" = active "
+            "&& test \"$(systemctl is-active robot_server.service "
+            "2>/dev/null || true)\" = active "
+            "&& test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" "
+            f"&& test ! -e {shlex.quote(runtime_feedback)} "
+            f"&& test ! -e {shlex.quote(hold_reference)} "
+            f"&& test ! -e {shlex.quote(exclusive_ready)} "
+            f"&& test ! -e {shlex.quote(exclusive_go)}; then "
+            f"rm -f -- {shlex.quote(cancel_path)}; "
+            "echo REFERENCE_CANCEL_ACK stage=postflight_already_clean; fi; "
+            f"if test -e {shlex.quote(cancel_path)} "
+            f"&& test -f {shlex.quote(runner_path)} "
+            f"&& test ! -L {shlex.quote(runner_path)} "
+            f"&& test \"$(stat -c %u {shlex.quote(runner_path)})\" = 0 "
+            f"&& test \"$(stat -c %g {shlex.quote(runner_path)})\" = 0 "
+            f"&& test \"$(stat -c %a {shlex.quote(runner_path)})\" = 600 "
+            f"&& test \"$(stat -c %h {shlex.quote(runner_path)})\" = 1; then "
+            f"runner_pid=$(cat -- {shlex.quote(runner_path)}); "
+            "case \"$runner_pid\" in ''|*[!0-9]*) "
+            "echo REFERENCE_RUNNER_INVALID reason=pid;; *) "
+            "runner_exe=$(basename \"$(readlink -f \"/proc/$runner_pid/exe\" "
+            "2>/dev/null || true)\"); "
+            "runner_cmd=$(tr '\\000' ' ' < \"/proc/$runner_pid/cmdline\" "
+            "2>/dev/null || true); "
+            "if test \"$runner_exe\" = timeout "
+            "&& printf '%s' \"$runner_cmd\" | grep -Fq -- swing_leg_run "
+            "&& printf '%s' \"$runner_cmd\" | grep -Fq -- "
+            f"{shlex.quote('CD1_REFERENCE_RUN_ID=' + reference_run_id)}; then "
+            "echo REFERENCE_CANCEL_ESCALATED target=owned_timeout_runner "
+            "action=interrupt; "
+            "kill -INT \"$runner_pid\" 2>/dev/null || true; "
+            "else echo REFERENCE_RUNNER_INVALID reason=identity; fi;; esac; fi; "
+            "i=0; while test -e "
+            f"{shlex.quote(cancel_path)} "
+            "&& test \"$i\" -lt 100; do sleep 0.1; i=$((i+1)); done; "
+            f"if test -e {shlex.quote(cancel_path)}; then "
+            "echo REFERENCE_CANCEL_PENDING cleanup=not_acknowledged; exit 52; fi; "
+            "echo REFERENCE_CANCEL_ACKNOWLEDGED cleanup=route_owned "
+            "broad_process_cleanup=0"
+        )
+        code, output = self._run(
+            f"set -eu; {sudo_validate}; "
+            "exec sudo -n sh -c "
+            + shlex.quote(cancellation_script),
+            timeout=20,
+            stdin_text=(sudo_password + "\n") if sudo_password else "",
+        )
+        acknowledgement_ok = bool(
+            re.search(
+                r"(?m)^REFERENCE_CANCEL_ACKNOWLEDGED "
+                r"cleanup=route_owned broad_process_cleanup=0$",
+                output,
+            )
+        )
+        if code != 0 or not acknowledgement_ok:
+            raise RobotError(
+                "route-owned cancellation was not acknowledged; broad "
+                "remote cleanup was not run: "
+                + (output or f"exit={code}")
+            )
+        with self._lock:
+            channel = self._run_channel
+            if self._factory_run_result is None:
+                self._factory_run_result = FactoryRunResult(
+                    -1,
+                    ("REFERENCE_CANCEL_ACKNOWLEDGED",),
+                    False,
+                    False,
+                    True,
+                    False,
+                    "route_owned_cancel_acknowledged",
+                )
+            self._run_channel = None
+            self._factory_reference_cancel_path = ""
+            self._running = False
+            self._exclusive_control = False
+            self._run_exit_code = -1
+            self._factory_run_done.set()
+            self._factory_motion_lock_acquired.clear()
+            self._factory_runner_identity_observed.clear()
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception as exc:
+                self._append_log(
+                    "[fatigue safety] route-owned remote cleanup completed, "
+                    f"but local channel close raised {exc.__class__.__name__}"
+                )
+        self._append_log(
+            "[fatigue safety] route-owned cancellation acknowledged; "
+            "broad process cleanup was not used"
+        )
+        return output
 
     def start_direct_cycle_motion(
         self,
@@ -2197,6 +3996,10 @@ class RobotConnection:
         sudo_password: str,
     ) -> None:
         """Start a direct cycle run without a blocking device preflight."""
+        raise RobotError(
+            "direct_cycle route is not verified for the supervised reference "
+            "operations; use start_reference_runtime"
+        )
         remote_dir = _remote_dir(remote_dir)
         if self.running:
             raise RobotError("测试已经在运行")
@@ -2404,6 +4207,10 @@ class RobotConnection:
         _safety_phrase: str,
         motion_seconds: float = 8.0,
     ) -> None:
+        raise RobotError(
+            "legacy vendor start is disabled; use the CompatibilityProfile-"
+            "gated reference runtime"
+        )
         remote_dir = _remote_dir(remote_dir)
         if self.running:
             raise RobotError("测试已经在运行")
@@ -2590,70 +4397,37 @@ class RobotConnection:
                 self._exclusive_control = False
             self._exclusive_ready.clear()
 
-    def stop(self, remote_dir: str, sudo_password: str) -> str:
+    def stop(
+        self,
+        remote_dir: str,
+        sudo_password: str,
+    ) -> str:
+        # Wake a multi-hour reference adapter first.  Its active segment has a
+        # unique cancellation token and exact runner handle; it must never fall
+        # through to the generic process-name cleanup used by legacy routes.
+        self.request_reference_runtime_cancel()
         remote_dir = _remote_dir(remote_dir)
         with self._lock:
-            daemon_channel = self._sdk_daemon_channel
-        if daemon_channel is not None and not daemon_channel.exit_status_ready():
-            daemon_channel.sendall((json.dumps({"action": "stop"}) + "\n").encode("utf-8"))
-            deadline = time.monotonic() + 3.0
-            while self.running and time.monotonic() < deadline:
-                time.sleep(0.03)
-            result = "停止命令已发送给常驻控制器"
-            self._append_log(f"[停止] {result}")
-            return result
-        sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
-        script = (
-            f"set -e; {sudo_validate}; "
-            "pids=$(pgrep -x swing_leg_run 2>/dev/null || true); "
-            "sdk_pids=$(pgrep -f '^python3 -u .*/cd1_joint_motion_test.txt ' 2>/dev/null || true); "
-            "direct_pids=$(pgrep -f '[c]d1_cycle_controller --cycle' 2>/dev/null || true); "
-            "sniff_pids=$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null || true); "
-            "pids=\"$pids $sdk_pids $direct_pids $sniff_pids\"; "
-            "if test -n \"$pids\"; then "
-            "for pid in $pids; do sudo -n kill -INT \"$pid\" 2>/dev/null || true; done; "
-            "i=0; while { test -n \"$(pgrep -x swing_leg_run 2>/dev/null)\" || "
-            "test -n \"$(pgrep -f '^python3 -u .*/cd1_joint_motion_test.txt ' 2>/dev/null)\" || "
-            "test -n \"$(pgrep -f '[c]d1_cycle_controller --cycle' 2>/dev/null)\" || "
-            "test -n \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null)\"; } "
-            "&& test $i -lt 30; do "
-            "sleep 0.1; i=$((i+1)); done; "
-            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
-            "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; sleep 0.5; "
-            "for pid in $(pgrep -f '^python3 -u .*/cd1_joint_motion_test.txt ' 2>/dev/null || true); do "
-            "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; "
-            "for pid in $(pgrep -f '[c]d1_cycle_controller --cycle' 2>/dev/null || true); do "
-            "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; "
-            "for pid in $(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null || true); do "
-            "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; "
-            "if test -r /tmp/cd1_factory_motion_master.paused.pid; then "
-            "motion_pid=$(cat /tmp/cd1_factory_motion_master.paused.pid); "
-            "sudo -n kill -CONT \"$motion_pid\" 2>/dev/null || true; fi; "
-            "sudo -n rm -f /tmp/cd1_factory_isolator.ready "
-            "/tmp/cd1_factory_isolator.go "
-            "/tmp/cd1_factory_motion_master.paused.pid; "
-            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
-            "test -z \"$(pgrep -f '^python3 -u .*/cd1_joint_motion_test.txt ' 2>/dev/null)\"; "
-            "test -z \"$(pgrep -f '[c]d1_cycle_controller --cycle' 2>/dev/null)\"; "
-            "test -z \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null)\"; "
-            "echo '测试进程已停止'; else echo '进程已不在运行'; fi; "
-            "sudo -n systemctl start robot_server.service motion_master.service; "
-            "i=0; while test -z \"$(pgrep -x motion_master 2>/dev/null)\" "
-            "&& test $i -lt 30; do sleep 1; i=$((i+1)); done; "
-            "test -n \"$(pgrep -x motion_master 2>/dev/null)\"; "
-            "test \"$(systemctl is-active motion_master.service)\" = active; "
-            "test \"$(systemctl is-active robot_server.service)\" = active"
+            reference_running = self._reference_runtime_running
+            route_owned_segment = bool(
+                self._running
+                and self._run_channel is not None
+                and re.fullmatch(
+                    r"/tmp/cd1_factory_reference\.[0-9a-f]{32}\.cancel",
+                    self._factory_reference_cancel_path,
+                )
+            )
+        if reference_running or route_owned_segment:
+            return self.stop_reference_factory_segment(
+                remote_dir, sudo_password
+            )
+        # Never scan or signal by process name.  A sender without this
+        # connection's random cancellation token may belong to another page or
+        # operator.  Lack of ownership evidence is therefore a hard local
+        # refusal and performs zero remote I/O.
+        raise RobotError(
+            "no route-owned active segment; broad process-name cleanup is disabled"
         )
-        self._stop_requested.set()
-        code, output = self._run(
-            script,
-            timeout=45,
-            stdin_text=(sudo_password + "\n") if sudo_password else "",
-        )
-        if code not in (0,):
-            raise RobotError(output or "停止测试进程失败")
-        self._append_log(f"[停止] {output}")
-        return output
 
     def restore_services(self, sudo_password: str) -> str:
         if self.running and not self._stop_requested.is_set():

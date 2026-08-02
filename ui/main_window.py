@@ -23,7 +23,6 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSpinBox,
     QTextEdit,
     QToolButton,
@@ -38,20 +37,30 @@ from controller.connection_defaults import (
     load_cd1_connection_defaults,
 )
 from controller.leg3_calibration import calibration_path, load_profile
+from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
 from controller.compatibility import (
     CompatibilityProfile,
+    FATIGUE_RUNTIME_OPERATION,
+    LIMIT_EXPLORATION_OPERATION,
     PcNetworkProfile,
+    WHEEL_LOW_SPEED_OPERATION,
     choose_identity_endpoint,
     discover_pc_network,
     write_profile_bundle,
 )
 from controller.robot import (
     HostKeyConfirmationRequired,
-    HostKeyMismatch,
     RobotConnection,
     RobotError,
 )
-from controller.reference_runtime import DebugTraceRecorder, ReferenceRuntimeError
+from controller.reference_runtime import (
+    DebugTraceRecorder,
+    MotionSelection,
+    ReferenceRuntimeError,
+    create_reference_operation_schedule,
+    create_test_environment_policy,
+)
+from controller.runtime_debug import log_runtime_event
 from controller.temperature import (
     TemperatureSnapshot,
     TemperatureStreamClient,
@@ -64,9 +73,15 @@ from controller.temperature import (
 # waiting/error state; it never fills the grid with invented values.
 TEMPERATURE_MONITORING_ENABLED = True
 
-_LIMIT_CONTACT_RE = re.compile(r"LIMIT_CONTACT leg=(\d+) joint=(\d+) hit=(\d+)")
-_LIMIT_RETURN_RE = re.compile(r"LIMIT_SCAN_RETURN leg=(\d+) joint=(\d+) hits=(\d+)")
-_LIMIT_COMPLETE_RE = re.compile(r"LIMIT_SCAN_COMPLETE leg=(\d+) joint=(\d+)")
+_LIMIT_CONTACT_RE = re.compile(
+    r"^LIMIT_CONTACT leg=(\d+) joint=(\d+) hit=(\d+)(?:\s|$)"
+)
+_LIMIT_RETURN_RE = re.compile(
+    r"^LIMIT_SCAN_RETURN leg=(\d+) joint=(\d+) hits=(\d+)(?:\s|$)"
+)
+_LIMIT_COMPLETE_RE = re.compile(
+    r"^LIMIT_SCAN_COMPLETE leg=(\d+) joint=(\d+)(?:\s|$)"
+)
 
 
 class WorkerSignals(QObject):
@@ -86,7 +101,20 @@ class Worker(QRunnable):
         try:
             self.signals.result.emit(self.fn())
         except Exception as exc:  # surfaced to the GUI with its original type
-            exc.__traceback_text__ = traceback.format_exc()  # type: ignore[attr-defined]
+            traceback_text = traceback.format_exc()
+            # Preserve the historical convenience attribute when the
+            # exception supports it, but never let an unusual exception with
+            # restricted ``__setattr__`` suppress the original failure.
+            try:
+                exc.__traceback_text__ = traceback_text  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            log_runtime_event(
+                "worker.exception",
+                exception_type=exc.__class__.__name__,
+                message=str(exc),
+                traceback=traceback_text,
+            )
             self.signals.error.emit(exc)
         finally:
             self.signals.finished.emit()
@@ -118,6 +146,14 @@ class TemperatureMonitorWorker(QRunnable):
                 self.signals.state.emit,
                 self.signals.error.emit,
             )
+        except Exception as exc:
+            log_runtime_event(
+                "temperature_worker.exception",
+                exception_type=exc.__class__.__name__,
+                message=str(exc),
+                traceback=traceback.format_exc(),
+            )
+            self.signals.error.emit(exc)
         finally:
             self.signals.finished.emit()
 
@@ -200,6 +236,11 @@ class MotionParameterDialog(QDialog):
             "wheel_speed": 0.10,
             "torque_limit": 3.0,
             "wheel_torque_limit": 2.0,
+            "limit_speed": 0.03,
+            "limit_acceleration": 0.010,
+            "fatigue_segment_cycles": 10,
+            "fatigue_pause_seconds": 5.0,
+            "fatigue_maximum_hours": 8.0,
         },
         "标准摆动": {
             "kp": 400.0,
@@ -214,6 +255,11 @@ class MotionParameterDialog(QDialog):
             "wheel_speed": 0.10,
             "torque_limit": 3.0,
             "wheel_torque_limit": 2.0,
+            "limit_speed": 0.05,
+            "limit_acceleration": 0.020,
+            "fatigue_segment_cycles": 20,
+            "fatigue_pause_seconds": 5.0,
+            "fatigue_maximum_hours": 8.0,
         },
         "轮关节检查": {
             "kp": 400.0,
@@ -228,25 +274,30 @@ class MotionParameterDialog(QDialog):
             "wheel_speed": 0.10,
             "torque_limit": 3.0,
             "wheel_torque_limit": 2.0,
+            "limit_speed": 0.03,
+            "limit_acceleration": 0.010,
+            "fatigue_segment_cycles": 20,
+            "fatigue_pause_seconds": 5.0,
+            "fatigue_maximum_hours": 8.0,
         },
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("摆动参数设置")
+        self.setWindowTitle("受保护限位与疲劳参数")
         self.setModal(True)
-        self.setMinimumWidth(650)
+        self.setMinimumWidth(760)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
 
-        title = QLabel("摆动幅度与速度")
+        title = QLabel("受保护限位、低速轮动与疲劳分段")
         title.setObjectName("SectionTitle")
         layout.addWidget(title)
         hint = QLabel(
-            "关节1从实时位置平滑起步；关节2必须与关节3成对运行；"
-            "腿部速度可自由调节。关节4保留反馈限速的轮子模式。"
+            "这里的值只生成电脑端动作合同，不会自行解锁发送。J1～J3按低速"
+            "接近、连续阻力确认、退让和反向状态机运行；J4使用反馈限速轮组。"
         )
         hint.setProperty("muted", True)
         hint.setWordWrap(True)
@@ -263,52 +314,63 @@ class MotionParameterDialog(QDialog):
         preset_row.addWidget(self.preset_button)
         layout.addLayout(preset_row)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(10)
+        # Historical vendor gain/frequency values remain available to the
+        # immutable-package parser but are intentionally not exposed as a way
+        # to bypass the verified reference contract.
         self.kp_spin = self._spin(400.0, 5.0, 1, 0.0, 1000.0)
         self.kd_spin = self._spin(20.0, 0.5, 1, 0.0, 100.0)
         self.kp1_spin = self._spin(8.0, 1.0, 1, 0.0, 30.0)
         self.kd1_spin = self._spin(0.8, 0.1, 1, 0.0, 3.0)
         self.freq_spin = self._spin(0.05, 0.01, 2, 0.01, 0.5)
-        fields = (
-            ("腿部 P", self.kp_spin, 0, 0),
-            ("腿部 D", self.kd_spin, 0, 1),
-            ("腿部动作速度（Hz）", self.freq_spin, 0, 2),
-            ("轮部 P", self.kp1_spin, 1, 0),
-            ("轮部 D", self.kd1_spin, 1, 1),
-        )
-        for label_text, widget, row, column in fields:
-            field = QVBoxLayout()
-            field.setSpacing(4)
-            field.addWidget(QLabel(label_text))
-            field.addWidget(widget)
-            grid.addLayout(field, row, column)
-        layout.addLayout(grid)
 
-        layout.addWidget(QLabel("相对摆幅与反馈保护"))
+        layout.addWidget(QLabel("实际进入动作合同的参数"))
         safety_grid = QGridLayout()
         safety_grid.setHorizontalSpacing(12)
         safety_grid.setVerticalSpacing(10)
-        self.amplitude_spin = self._spin(0.250, 0.005, 3, 0.002, 1.50)
+        self.amplitude_spin = self._spin(0.250, 0.005, 3, 0.005, 1.50)
         self.wheel_amplitude_spin = self._spin(0.004, 0.001, 3, 0.001, 0.20)
-        self.motion_seconds_spin = self._spin(8.0, 1.0, 1, 1.0, 15.0)
+        self.motion_seconds_spin = self._spin(8.0, 1.0, 1, 2.0, 15.0)
         self.cycle_count_spin = QSpinBox()
-        self.cycle_count_spin.setRange(1, 1000)
+        # Match the PC-side fatigue contract.  The independent maximum-hours
+        # estimate still rejects an oversized plan, while low-speed J4 tests
+        # can now express several hours without being capped at 1000 cycles.
+        self.cycle_count_spin.setRange(1, 200_000)
         self.cycle_count_spin.setValue(1)
         self.wheel_speed_spin = self._spin(0.05, 0.01, 2, 0.01, 0.25)
+        self.limit_speed_spin = self._spin(0.05, 0.01, 2, 0.01, 0.25)
+        self.limit_acceleration_spin = self._spin(
+            0.020, 0.005, 3, 0.001, 0.20
+        )
         self.torque_limit_spin = self._spin(3.00, 0.10, 2, 0.05, 20.0)
         self.wheel_torque_limit_spin = self._spin(2.00, 0.10, 2, 0.05, 20.0)
-        self.velocity_limit_spin = self._spin(0.03, 0.01, 2, 0.01, 1.0)
+        self.velocity_limit_spin = self._spin(0.03, 0.01, 2, 0.01, 0.10)
         self.temperature_limit_spin = self._spin(65.0, 1.0, 1, 45.0, 75.0)
         self.position_margin_spin = self._spin(0.030, 0.005, 3, 0.005, 0.10)
-        self.feedback_timeout_spin = self._spin(1.5, 0.5, 1, 0.3, 5.0)
+        self.feedback_timeout_spin = self._spin(1.5, 0.5, 1, 0.3, 2.0)
+        self.contact_samples_spin = QSpinBox()
+        self.contact_samples_spin.setRange(2, 10)
+        self.contact_samples_spin.setValue(3)
+        self.segment_cycles_spin = QSpinBox()
+        self.segment_cycles_spin.setRange(1, 500)
+        self.segment_cycles_spin.setValue(20)
+        self.segment_pause_spin = self._spin(5.0, 1.0, 1, 0.0, 600.0)
+        self.maximum_hours_spin = self._spin(8.0, 0.5, 1, 0.1, 24.0)
         safety_fields = (
-            ("最大探索摆幅", self.amplitude_spin, 0, 0),
-            ("四轮共同目标速度（rad/s）", self.wheel_speed_spin, 0, 1),
-            ("循环次数 / 轮子圈数", self.cycle_count_spin, 0, 2),
-            ("腿关节扭矩观察阈值", self.torque_limit_spin, 1, 0),
-            ("轮关节扭矩观察阈值", self.wheel_torque_limit_spin, 1, 1),
+            ("J1-J3最大半行程（rad）", self.amplitude_spin, 0, 0),
+            ("J1-J3接近速度（rad/s）", self.limit_speed_spin, 0, 1),
+            ("J1-J3加速度（rad/s²）", self.limit_acceleration_spin, 0, 2),
+            ("腿关节接触扭矩（N·m）", self.torque_limit_spin, 1, 0),
+            ("轮关节接触扭矩（N·m）", self.wheel_torque_limit_spin, 1, 1),
+            ("连续确认帧数", self.contact_samples_spin, 1, 2),
+            ("停滞速度阈值（rad/s）", self.velocity_limit_spin, 2, 0),
+            ("接触退让距离（rad）", self.position_margin_spin, 2, 1),
+            ("反馈超时（s）", self.feedback_timeout_spin, 2, 2),
+            ("温度上限（°C）", self.temperature_limit_spin, 3, 0),
+            ("请求单循环时长（s）", self.motion_seconds_spin, 3, 1),
+            ("J4共同目标速度（rad/s）", self.wheel_speed_spin, 3, 2),
+            ("每段循环数", self.segment_cycles_spin, 4, 0),
+            ("段间暂停（s）", self.segment_pause_spin, 4, 1),
+            ("总时长硬上限（h）", self.maximum_hours_spin, 4, 2),
         )
         for label_text, widget, row, column in safety_fields:
             field = QVBoxLayout()
@@ -319,8 +381,9 @@ class MotionParameterDialog(QDialog):
         layout.addLayout(safety_grid)
 
         self.safety_notice = QLabel(
-            "腿关节必须先取得新鲜反馈才会起动；达到触限扭矩后立即反向退回并结束。"
-            "J4反馈丢失或实际轮速超限时立即释放。"
+            "腿关节必须先取得新鲜反馈才会起动；早期阻力只按障碍退让反向，"
+            "接近搜索边缘的连续阻力才可能计为限位。J4反馈丢失或实际轮速超限"
+            "会立即闭锁。所有参数在运行期间冻结，重新启动程序后恢复保守默认值。"
         )
         self.safety_notice.setObjectName("WarningBox")
         self.safety_notice.setWordWrap(True)
@@ -366,6 +429,8 @@ class MotionParameterDialog(QDialog):
             "motion_seconds": self.motion_seconds_spin.value(),
             "cycle_count": self.cycle_count_spin.value(),
             "wheel_speed": self.wheel_speed_spin.value(),
+            "limit_speed": self.limit_speed_spin.value(),
+            "limit_acceleration": self.limit_acceleration_spin.value(),
             "wheel_position_servo_enabled": True,
             "torque_limit": self.torque_limit_spin.value(),
             "wheel_torque_limit": self.wheel_torque_limit_spin.value(),
@@ -373,6 +438,10 @@ class MotionParameterDialog(QDialog):
             "temperature_limit": self.temperature_limit_spin.value(),
             "position_margin": self.position_margin_spin.value(),
             "feedback_timeout": self.feedback_timeout_spin.value(),
+            "contact_confirmation_samples": self.contact_samples_spin.value(),
+            "fatigue_segment_cycles": self.segment_cycles_spin.value(),
+            "fatigue_pause_seconds": self.segment_pause_spin.value(),
+            "fatigue_maximum_hours": self.maximum_hours_spin.value(),
         }
         return result
 
@@ -395,12 +464,28 @@ class MotionParameterDialog(QDialog):
         self.motion_seconds_spin.setValue(float(values["motion_seconds"]))
         self.cycle_count_spin.setValue(int(float(values.get("cycle_count", 1))))
         self.wheel_speed_spin.setValue(float(values.get("wheel_speed", 0.10)))
+        self.limit_speed_spin.setValue(float(values.get("limit_speed", 0.05)))
+        self.limit_acceleration_spin.setValue(
+            float(values.get("limit_acceleration", 0.020))
+        )
         self.torque_limit_spin.setValue(float(values["torque_limit"]))
         self.wheel_torque_limit_spin.setValue(float(values["wheel_torque_limit"]))
         self.velocity_limit_spin.setValue(float(values["velocity_limit"]))
         self.temperature_limit_spin.setValue(float(values["temperature_limit"]))
         self.position_margin_spin.setValue(float(values["position_margin"]))
         self.feedback_timeout_spin.setValue(float(values["feedback_timeout"]))
+        self.contact_samples_spin.setValue(
+            int(float(values.get("contact_confirmation_samples", 3)))
+        )
+        self.segment_cycles_spin.setValue(
+            int(float(values.get("fatigue_segment_cycles", 20)))
+        )
+        self.segment_pause_spin.setValue(
+            float(values.get("fatigue_pause_seconds", 5.0))
+        )
+        self.maximum_hours_spin.setValue(
+            float(values.get("fatigue_maximum_hours", 8.0))
+        )
 
 
 class MainWindow(QMainWindow):
@@ -436,7 +521,18 @@ class MainWindow(QMainWindow):
         # loop also skips hardware ownership settling on the live CD1.
         self.factory_binary_path = factory_binary_path
         self.factory_config_path = factory_config_path
-        self.robot = RobotConnection(data_dir / "known_hosts")
+        self.robot = RobotConnection(
+            data_dir / "known_hosts",
+            command_snapshot_source_path=(
+                payload_dir / "cd1_raw_command_snapshot.py"
+            ),
+        )
+        # Installing code capability does not grant motion authority.  Every
+        # start still needs a fresh profile whose selected route explicitly
+        # verifies fatigue plus the requested body/wheel operation.
+        self.robot.install_reference_runtime_adapter(
+            ExistingFactoryReferenceAdapter()
+        )
         self.thread_pool = QThreadPool.globalInstance()
         self.settings = settings or QSettings()
         self.busy_count = 0
@@ -460,6 +556,12 @@ class MainWindow(QMainWindow):
         self.leg_buttons: list[QToolButton] = []
         self.joint_buttons: list[QToolButton] = []
         self._updating_motion_selection = False
+        self._fixture_selection_signature: (
+            tuple[tuple[int, ...], tuple[int, ...]] | None
+        ) = None
+        self._fixture_acknowledged_signature: (
+            tuple[str, tuple[int, ...], tuple[int, ...]] | None
+        ) = None
         self.setWindowTitle("Swing Leg Console · 摆腿关节测试工具（测试版）")
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
@@ -668,7 +770,7 @@ class MainWindow(QMainWindow):
     def _build_parameter_card(self) -> QFrame:
         card, layout = self._card(
             "02  关节循环",
-            "直接点击腿和关节：单腿可任选一个或多个关节；多腿自动运行每条腿的全部关节。",
+            "直接点击腿和关节：单腿或多腿都只运行明确选中的关节，身体轴按顺序执行。",
         )
 
         self.motion_mode_combo = QComboBox(self)
@@ -719,12 +821,46 @@ class MainWindow(QMainWindow):
         self.mode_notice.setWordWrap(True)
         layout.addWidget(self.mode_notice)
 
+        layout.addWidget(self._field_label("疲劳测试支架工况（必须明确选择）"))
+        self.test_environment_combo = QComboBox()
+        self.test_environment_combo.addItem(
+            "未确认：保持动作闭锁", "unconfirmed"
+        )
+        self.test_environment_combo.addItem(
+            "关节支架：机身固定，J1-J3全行程净空", "body_joint_fixture"
+        )
+        self.test_environment_combo.addItem(
+            "轮子支架：机身固定，所选J4全部悬空", "wheel_fixture"
+        )
+        self.test_environment_combo.addItem(
+            "全净空支架：机身固定，所选关节与轮子均无干涉",
+            "full_clearance_fixture",
+        )
+        self.test_environment_combo.setToolTip(
+            "选择类型后还必须点击独立确认按钮；程序不会从反馈中猜测支架状态，"
+            "支架接触将按障碍阻力执行退让或闭锁。"
+        )
+        self.test_environment_combo.currentIndexChanged.connect(
+            self._test_environment_changed
+        )
+        layout.addWidget(self.test_environment_combo)
+        self.test_environment_ack_button = QPushButton(
+            "确认当前支架、所选轴与全行程净空"
+        )
+        self.test_environment_ack_button.setToolTip(
+            "确认只对当前腿/关节、当前连接和本次程序会话有效；改变选择、重连或重启后失效。"
+        )
+        self.test_environment_ack_button.clicked.connect(
+            self._acknowledge_test_environment
+        )
+        layout.addWidget(self.test_environment_ack_button)
+
         parameter_row = QHBoxLayout()
         self.parameter_summary = QLabel()
         self.parameter_summary.setProperty("muted", True)
         self.parameter_summary.setWordWrap(True)
         self.run_count_spin = QSpinBox()
-        self.run_count_spin.setRange(1, 1000)
+        self.run_count_spin.setRange(1, 200_000)
         self.run_count_spin.setValue(1)
         self.run_count_spin.setMinimumWidth(80)
         # Visible J4 speed is a PC-side plan setting.  Its value is mirrored
@@ -738,17 +874,17 @@ class MainWindow(QMainWindow):
         self.wheel_speed_control_spin.setToolTip(
             "J4 planned low speed; a verified feedback-clamped route is still required."
         )
-        self.parameter_button = QPushButton("设置摆动参数")
+        self.parameter_button = QPushButton("安全参数…")
         self.parameter_button.clicked.connect(self._open_motion_parameters)
         parameter_row.addWidget(self.parameter_summary, 1)
         parameter_row.addWidget(QLabel("循环次数"))
         parameter_row.addWidget(self.run_count_spin)
         parameter_row.addWidget(QLabel("J4 低速"))
         parameter_row.addWidget(self.wheel_speed_control_spin)
+        parameter_row.addWidget(self.parameter_button)
         layout.addLayout(parameter_row)
 
         self.parameter_dialog = MotionParameterDialog(self)
-        self.parameter_button.setVisible(False)
         self.run_count_spin.valueChanged.connect(self._run_count_changed)
         self.wheel_speed_control_spin.valueChanged.connect(self._wheel_speed_changed)
 
@@ -788,12 +924,143 @@ class MainWindow(QMainWindow):
         self._refresh_motion_summary()
         self._update_controls()
 
+    def _test_environment_changed(self, _index: int) -> None:
+        # Merely choosing an item is not physical acknowledgement.  The
+        # separate confirmation button is deliberate friction against an
+        # accidental fixture selection.
+        self._fixture_acknowledged_signature = None
+        log_runtime_event(
+            "fixture.selection_changed",
+            mode=self.test_environment_combo.currentData(),
+            legs=self._selected_legs(),
+            joints=self._selected_joints(),
+            acknowledged=0,
+        )
+        self._save_settings()
+        self._refresh_motion_summary()
+        self._update_controls()
+
+    def _current_fixture_authorization_signature(
+        self,
+    ) -> tuple[str, tuple[int, ...], tuple[int, ...]]:
+        return (
+            str(self.test_environment_combo.currentData() or "unconfirmed"),
+            tuple(self._selected_legs()),
+            tuple(self._selected_joints()),
+        )
+
+    def _test_environment_acknowledged(self) -> bool:
+        mode = str(self.test_environment_combo.currentData() or "unconfirmed")
+        return bool(
+            mode != "unconfirmed"
+            and self._fixture_acknowledged_signature
+            == self._current_fixture_authorization_signature()
+        )
+
+    def _acknowledge_test_environment(self) -> None:
+        mode = str(self.test_environment_combo.currentData() or "unconfirmed")
+        if mode == "unconfirmed":
+            QMessageBox.warning(
+                self,
+                "尚未选择支架",
+                "请先选择与现场一致的支架类型；未确认时动作入口保持锁定。",
+            )
+            return
+        selection = MotionSelection(
+            legs=tuple(self._selected_legs()),
+            joints=tuple(self._selected_joints()),
+        )
+        try:
+            policy = create_test_environment_policy(
+                mode=mode,
+                selection=selection,
+                acknowledged=True,
+            )
+        except ReferenceRuntimeError as exc:
+            QMessageBox.warning(self, "支架工况无效", str(exc))
+            return
+        if not policy.execution_allowed:
+            QMessageBox.warning(
+                self,
+                "支架与所选轴不匹配",
+                policy.blocked_reason,
+            )
+            return
+        requirements = "\n".join(f"- {item}" for item in policy.requirements)
+        answer = QMessageBox.question(
+            self,
+            "确认本次支架与净空",
+            "本次确认仅适用于：\n"
+            f"腿：{','.join(map(str, selection.legs))}\n"
+            f"关节：{','.join(map(str, selection.joints))}\n\n"
+            "请现场逐项确认：\n"
+            f"{requirements}\n\n"
+            "以上条件全部真实满足吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            self._fixture_acknowledged_signature = None
+            log_runtime_event(
+                "fixture.acknowledgement_declined",
+                mode=mode,
+                legs=selection.legs,
+                joints=selection.joints,
+            )
+            self._update_controls()
+            return
+        self._fixture_acknowledged_signature = (
+            self._current_fixture_authorization_signature()
+        )
+        log_runtime_event(
+            "fixture.acknowledged",
+            mode=mode,
+            legs=selection.legs,
+            joints=selection.joints,
+            requirements=policy.requirements,
+        )
+        self._refresh_motion_summary()
+        self._update_controls()
+
+    def _reset_test_environment_acknowledgement(self, reason: str) -> None:
+        previous = self.test_environment_combo.currentData()
+        self._fixture_acknowledged_signature = None
+        self.test_environment_combo.blockSignals(True)
+        self.test_environment_combo.setCurrentIndex(0)
+        self.test_environment_combo.blockSignals(False)
+        self.settings.remove("motion/test_environment")
+        if previous != "unconfirmed":
+            log_runtime_event(
+                "fixture.acknowledgement_reset",
+                previous=previous,
+                reason=reason,
+            )
+            self._refresh_motion_summary()
+
     def _motion_selection_changed(self) -> None:
         if self._updating_motion_selection:
             return
+        previous_signature = self._fixture_selection_signature
         self._apply_motion_selection_rules()
+        current_signature = self._current_motion_selection_signature()
+        if (
+            previous_signature is not None
+            and current_signature != previous_signature
+        ):
+            # A fixture acknowledgement applies only to the exact physical
+            # axes inspected by the operator.  Adding/removing a leg or joint
+            # changes clearance requirements and must return to fail-closed.
+            self._reset_test_environment_acknowledgement(
+                "motion_selection_changed"
+            )
+        self._fixture_selection_signature = current_signature
         self._save_settings()
         self._update_controls()
+
+    def _current_motion_selection_signature(
+        self,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        return (tuple(self._selected_legs()), tuple(self._selected_joints()))
 
     def _apply_motion_selection_rules(self) -> None:
         self._updating_motion_selection = True
@@ -807,31 +1074,26 @@ class MainWindow(QMainWindow):
                 fallback_leg.setChecked(True)
                 checked_legs = [fallback_leg]
 
+            for button in self.joint_buttons:
+                button.setEnabled(True)
+            checked_joints = [
+                button for button in self.joint_buttons if button.isChecked()
+            ]
+            if not checked_joints:
+                fallback_joint = (
+                    sender if sender in self.joint_buttons else self.joint_buttons[0]
+                )
+                fallback_joint.setChecked(True)
+                checked_joints = [fallback_joint]
             if len(checked_legs) > 1:
-                for button in self.joint_buttons:
-                    button.setChecked(True)
-                    button.setEnabled(False)
-                checked_joints = list(self.joint_buttons)
+                # Never silently add J4 to a body-joint fatigue selection.
+                # The runtime expands an explicit selection into sequential
+                # body targets and only creates a wheel group when J4 is chosen.
                 actual_mode = "multi_leg"
+            elif len(checked_joints) > 1:
+                actual_mode = "multi_joint"
             else:
-                for button in self.joint_buttons:
-                    button.setEnabled(True)
-                checked_legs = [
-                    button for button in self.leg_buttons if button.isChecked()
-                ]
-                checked_joints = [
-                    button for button in self.joint_buttons if button.isChecked()
-                ]
-                if not checked_joints:
-                    fallback_joint = (
-                        sender if sender in self.joint_buttons else self.joint_buttons[0]
-                    )
-                    fallback_joint.setChecked(True)
-                    checked_joints = [fallback_joint]
-                if len(checked_joints) > 1:
-                    actual_mode = "multi_joint"
-                else:
-                    actual_mode = "single_joint"
+                actual_mode = "single_joint"
 
             mode_index = self.motion_mode_combo.findData(actual_mode)
             if (
@@ -851,12 +1113,11 @@ class MainWindow(QMainWindow):
         selected_joints = [
             button.text().replace(" ", "") for button in self.joint_buttons if button.isChecked()
         ]
-        j23_coupled = self.joint_buttons[1].isChecked() or self.joint_buttons[2].isChecked()
         mode = self.motion_mode_combo.currentData()
         if mode == "multi_leg":
             selection_text = (
                 f"多腿活动 · {'、'.join(selected_legs)} · "
-                "每腿关节1～4"
+                f"每腿 {'、'.join(selected_joints)}"
             )
         elif mode == "multi_joint":
             selection_text = (
@@ -877,18 +1138,26 @@ class MainWindow(QMainWindow):
             self.mode_notice.setObjectName("CardHint")
             if mode == "multi_leg":
                 self.mode_notice.setText(
-                    "已选择多条腿：四个关节自动全选；回到单腿后可重新自由选择关节。"
+                    "多腿模式仍由操作者明确选择关节；J1/J2/J3按腿、按轴顺序触限往返，"
+                    "只有明确勾选J4时才加入轮组低速疲劳。"
                 )
             else:
                 self.mode_notice.setText(
-                    "单腿可直接选择一个或多个关节；J2必须与J3成对；触限立即反向卸载并结束本轮。"
+                    "单腿可直接选择一个或多个关节；J2或J3单选时，程序会在"
+                    "底层主动保持其耦合伴随轴，但验收仍只计算操作者所选轴；"
+                    "确认触限或障碍后立即反向卸载，反馈证明退让后才继续。"
                 )
         _refresh_style(self.mode_notice)
         self.motion_summary.setText(f"当前选择：{selection_text}")
 
         self.parameter_summary.setText(
             f"J4 低速={self.wheel_speed_control_spin.value():.2f} rad/s（仅计划）· "
-            "J1/J2/J3 力矩+低速+跟踪误差确认 · 接触后退让并反向继续"
+            f"J1-J3={self.parameter_dialog.limit_speed_spin.value():.2f} rad/s/"
+            f"±{self.parameter_dialog.amplitude_spin.value():.3f} rad · "
+            f"最长={self.parameter_dialog.maximum_hours_spin.value():.1f}h · "
+            "力矩+低速+跟踪误差确认 · 接触后退让并反向继续 · "
+            f"支架={self.test_environment_combo.currentText()}"
+            f"（{'已确认当前选择' if self._test_environment_acknowledged() else '未确认'}）"
         )
 
     def _build_preflight_card(self) -> QFrame:
@@ -1098,18 +1367,24 @@ class MainWindow(QMainWindow):
 
     def _apply_temperature_snapshot(self, snapshot: TemperatureSnapshot) -> None:
         threshold = self.temperature_warning_celsius
+        observed_temperatures: list[float] = []
         for key, label in self.temperature_labels.items():
             reading = snapshot.joints.get(key)
             if reading is None:
                 label.setText(f"腿{key[0]} J{key[1]}\n-- / -- °C")
                 label.setStyleSheet("")
                 continue
+            observed_temperatures.extend(
+                (reading.motor_celsius, reading.driver_celsius)
+            )
             label.setText(
                 f"腿{key[0]} J{key[1]}\n"
                 f"{reading.motor_celsius:.1f} / {reading.driver_celsius:.1f} °C"
             )
             hot = max(reading.motor_celsius, reading.driver_celsius) >= threshold
             label.setStyleSheet("color: #F3B65A; font-weight: 600;" if hot else "")
+        if observed_temperatures:
+            self.robot.update_reference_temperature(max(observed_temperatures))
         local_time = snapshot.captured_at.astimezone().strftime("%H:%M:%S")
         self.temperature_status_label.setText(
             f"{snapshot.control_host} · 16/16 · 5 Hz 实时 · {local_time}"
@@ -1152,7 +1427,7 @@ class MainWindow(QMainWindow):
             self.payload_label.setText(f"历史大包校验失败：{exc} · 直连控制程序仍可单独使用")
             return
         self.payload_label.setText(
-            f"CD1 OneClick v0.9.0  ·  {info['architecture']}  ·  直连循环测试"
+            f"CD1 OneClick v0.9.0  ·  {info['architecture']}  ·  受保护参考运行时"
         )
 
         self.payload_label.setText(self.payload_label.text().replace(" AOS", ""))
@@ -1191,7 +1466,7 @@ class MainWindow(QMainWindow):
         saved_count = self.settings.value(
             "motion/factory_cycle_count", 1, type=int
         )
-        defaults["cycle_count"] = max(1, min(1000, saved_count))
+        defaults["cycle_count"] = max(1, min(200_000, saved_count))
         saved_wheel_speed = self.settings.value("motion/wheel_speed", 0.05, type=float)
         defaults["wheel_speed"] = max(0.01, min(0.25, float(saved_wheel_speed)))
         self.parameter_dialog.restore(defaults)
@@ -1201,6 +1476,12 @@ class MainWindow(QMainWindow):
         self.wheel_speed_control_spin.blockSignals(True)
         self.wheel_speed_control_spin.setValue(float(defaults["wheel_speed"]))
         self.wheel_speed_control_spin.blockSignals(False)
+        # A physical fixture acknowledgement is scoped to the current app
+        # session and connected robot.  Never restore it from a previous run.
+        self.settings.remove("motion/test_environment")
+        self.test_environment_combo.blockSignals(True)
+        self.test_environment_combo.setCurrentIndex(0)
+        self.test_environment_combo.blockSignals(False)
         saved_legs = {
             int(value)
             for value in self.settings.value("motion/factory_legs", "1", type=str).split(",")
@@ -1220,6 +1501,9 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_motion_selection = False
         self._apply_motion_selection_rules()
+        self._fixture_selection_signature = (
+            self._current_motion_selection_signature()
+        )
 
     def _save_settings(self) -> None:
         self.settings.setValue("connection/host", self.host_edit.text().strip())
@@ -1230,6 +1514,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("connection/auth", self.auth_combo.currentData())
         self.settings.setValue("motion/factory_cycle_count", self.run_count_spin.value())
         self.settings.setValue("motion/wheel_speed", self.wheel_speed_control_spin.value())
+        self.settings.remove("motion/test_environment")
         self.settings.setValue("motion/factory_mode", self.motion_mode_combo.currentData())
         self.settings.setValue("motion/factory_legs", ",".join(map(str, self._selected_legs())))
         self.settings.setValue("motion/factory_joints", ",".join(map(str, self._selected_joints())))
@@ -1289,6 +1574,7 @@ class MainWindow(QMainWindow):
         accept_host_key: bool,
         accept_companion_host_key: bool = False,
     ) -> None:
+        self._reset_test_environment_acknowledgement("new_connection_attempt")
         args = self._connection_args(accept_host_key)
         remote_dir = self.remote_dir_edit.text().strip()
 
@@ -1418,6 +1704,7 @@ class MainWindow(QMainWindow):
         if self.robot.running:
             QMessageBox.warning(self, "无法断开", "测试仍在运行，请先停止测试进程。")
             return
+        self._reset_test_environment_acknowledgement("disconnect")
         self._stop_temperature_monitor(silent=True)
         self.robot.disconnect()
         self.preflight_ok = False
@@ -1467,6 +1754,10 @@ class MainWindow(QMainWindow):
         values = self.parameter_dialog.values()
         values["cycle_count"] = self.run_count_spin.value()
         values["wheel_speed"] = self.wheel_speed_control_spin.value()
+        values["test_environment_mode"] = self.test_environment_combo.currentData()
+        values["test_environment_acknowledged"] = (
+            self._test_environment_acknowledged()
+        )
         if self._selected_legs() == [3] and self._selected_joints() == [1, 2, 3]:
             profile_path = calibration_path(self.data_dir)
             if profile_path.is_file():
@@ -1489,10 +1780,48 @@ class MainWindow(QMainWindow):
                     return "尚未生成CompatibilityProfile，发送路线保持闭锁。"
                 if not profile.motion_allowed:
                     return "CompatibilityProfile失败闭锁：" + profile.block_reason
+                assessment = profile.route(profile.selected_motion_route)
+                if assessment is None or assessment.status != "supported":
+                    return "CompatibilityProfile未提供受支持的当前发送路线。"
+                required_operations = {FATIGUE_RUNTIME_OPERATION}
+                selected_joints = set(self._selected_joints())
+                if selected_joints.intersection((1, 2, 3)):
+                    required_operations.add(LIMIT_EXPLORATION_OPERATION)
+                if 4 in selected_joints:
+                    required_operations.add(WHEEL_LOW_SPEED_OPERATION)
+                missing_operations = sorted(
+                    required_operations - set(assessment.verified_operations)
+                )
+                if missing_operations:
+                    operation_labels = {
+                        FATIGUE_RUNTIME_OPERATION: "分段疲劳运行",
+                        LIMIT_EXPLORATION_OPERATION: "力矩/限位反转",
+                        WHEEL_LOW_SPEED_OPERATION: "J4低速轮动",
+                    }
+                    return (
+                        "CompatibilityProfile尚未实机验证本次操作："
+                        + "、".join(
+                            operation_labels.get(operation, operation)
+                            for operation in missing_operations
+                        )
+                        + "；发送入口保持闭锁。"
+                    )
             if not self._selected_legs():
                 return "至少选择一条腿。"
             if not self._selected_joints():
                 return "至少选择一个关节。"
+            fixture = create_test_environment_policy(
+                mode=self.test_environment_combo.currentData(),
+                selection=MotionSelection(
+                    legs=tuple(self._selected_legs()),
+                    joints=tuple(self._selected_joints()),
+                ),
+                acknowledged=(
+                    self._test_environment_acknowledged()
+                ),
+            )
+            if not fixture.execution_allowed:
+                return "支架工况未通过：" + fixture.blocked_reason
             from controller.robot import build_factory_motion_settings
 
             build_factory_motion_settings(
@@ -1588,6 +1917,9 @@ class MainWindow(QMainWindow):
                 if 4 in joints
                 else None
             )
+            operation_schedule = create_reference_operation_schedule(
+                fatigue_plan, limit_plan, wheel_plan
+            )
             trace = DebugTraceRecorder(
                 self.data_dir / "debug" / "fatigue", fatigue_plan.run_id
             )
@@ -1596,10 +1928,19 @@ class MainWindow(QMainWindow):
                 plan=fatigue_plan.to_dict(),
                 limit_probe_plan=limit_plan.to_dict() if limit_plan else None,
                 wheel_low_speed_plan=wheel_plan.to_dict() if wheel_plan else None,
+                operation_schedule=[
+                    operation.to_dict() for operation in operation_schedule
+                ],
                 connection_host=self.robot.host_label,
                 action="no_remote_command_sent_by_planner",
             )
-        except ReferenceRuntimeError as exc:
+        except (ReferenceRuntimeError, RobotError, OSError) as exc:
+            log_runtime_event(
+                "fatigue.plan_creation_failed",
+                exception_type=exc.__class__.__name__,
+                message=str(exc),
+                remote_command_sent=0,
+            )
             QMessageBox.warning(self, "疲劳计划未通过", str(exc))
             return
         self._append_local_log(
@@ -1620,7 +1961,21 @@ class MainWindow(QMainWindow):
             if reason
         ]
         if blocked:
-            trace.record("plan.blocked", reasons=blocked, planner_sent=0)
+            try:
+                trace.record("plan.blocked", reasons=blocked, planner_sent=0)
+            except (OSError, ReferenceRuntimeError) as exc:
+                log_runtime_event(
+                    "fatigue.plan_block_log_failed",
+                    exception_type=exc.__class__.__name__,
+                    remote_command_sent=0,
+                )
+                QMessageBox.warning(
+                    self,
+                    "本地审计日志不可用",
+                    "动作仍保持锁定；无法记录本次闭锁证据："
+                    f"{exc.__class__.__name__}",
+                )
+                return
             QMessageBox.warning(
                 self,
                 "动作路线尚未验证",
@@ -1641,13 +1996,14 @@ class MainWindow(QMainWindow):
                 raise RobotError(
                     "启动前兼容性复核失败，未发送运动指令：" + profile.block_reason
                 )
-            self.robot.select_existing_factory_controller(remote_dir)
-            self.robot.start_factory_motion(
-                remote_dir,
-                legs,
-                joints,
-                params,
-                self.sudo_edit.text(),
+            self.robot.start_reference_runtime(
+                remote_dir=remote_dir,
+                fatigue_plan=fatigue_plan,
+                limit_plan=limit_plan,
+                wheel_plan=wheel_plan,
+                parameters=params,
+                sudo_password=self.sudo_edit.text(),
+                trace=trace,
             )
             return profile
 
@@ -1704,7 +2060,8 @@ class MainWindow(QMainWindow):
     def _update_limit_status_from_log(self, line: str) -> None:
         """Surface only verified limit-search milestones on the main page."""
         text = line.removeprefix("[stderr] ").strip()
-        if "ISOLATOR_WAITING_FEEDBACK" in text:
+        first_token = text.split(maxsplit=1)[0] if text else ""
+        if first_token == "ISOLATOR_WAITING_FEEDBACK":
             self.limit_status_label.setText("限位：等待所选关节的真实反馈；当前不出力。")
             return
         match = _LIMIT_CONTACT_RE.search(text)
@@ -1728,7 +2085,10 @@ class MainWindow(QMainWindow):
                 f"限位：腿{leg} 关节{joint} 已完成双侧限位并释放。"
             )
             return
-        if "reason=software_travel_cap" in text:
+        if (
+            first_token == "LIMIT_SEARCH_REVERSE"
+            and "reason=software_travel_cap" in text
+        ):
             self.limit_status_label.setText("限位：未确认机械触限，已到探索上限并回摆；不记录为限位。")
 
     def _update_controls(self) -> None:
@@ -1767,7 +2127,11 @@ class MainWindow(QMainWindow):
         self.preflight_button.setEnabled(connected and not running and not busy)
         self.deploy_button.setEnabled(connected and not running and not busy)
         self.start_button.setEnabled(
-            connected and self.deployed and not running and not busy
+            connected
+            and self.deployed
+            and motion_supported
+            and not running
+            and not busy
         )
         self.deploy_button.setToolTip(
             "只读复核CompatibilityProfile和机器狗现有控制器；不上传文件"
@@ -1783,11 +2147,18 @@ class MainWindow(QMainWindow):
         selectors_enabled = not running and not busy
         for button in self.leg_buttons:
             button.setEnabled(selectors_enabled)
-        joints_enabled = selectors_enabled and len(self._selected_legs()) == 1
+        joints_enabled = selectors_enabled
         for button in self.joint_buttons:
             button.setEnabled(joints_enabled)
         self.motion_mode_combo.setEnabled(selectors_enabled)
         self.run_count_spin.setEnabled(selectors_enabled)
+        self.wheel_speed_control_spin.setEnabled(selectors_enabled)
+        self.test_environment_combo.setEnabled(selectors_enabled)
+        self.test_environment_ack_button.setEnabled(
+            selectors_enabled
+            and self.test_environment_combo.currentData() != "unconfirmed"
+        )
+        self.parameter_button.setEnabled(selectors_enabled)
 
         if busy:
             return
@@ -1799,8 +2170,19 @@ class MainWindow(QMainWindow):
             self.status_pill.set_state("idle", "未连接")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.robot.running:
-            QMessageBox.warning(self, "测试仍在运行", "为避免失去控制，请先停止测试进程再关闭窗口。")
+        if self.robot.running or self.busy_count:
+            reason = "motion_running" if self.robot.running else "background_task_running"
+            log_runtime_event(
+                "application.close_blocked",
+                reason=reason,
+                busy_count=self.busy_count,
+            )
+            message = (
+                "为避免失去控制，请先停止测试进程再关闭窗口。"
+                if self.robot.running
+                else "连接、预检或部署任务仍在后台执行，请等待任务结束后再关闭窗口。"
+            )
+            QMessageBox.warning(self, "当前任务尚未安全结束", message)
             event.ignore()
             return
         self._stop_temperature_monitor(silent=True)

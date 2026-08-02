@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 
-PROFILE_SCHEMA_VERSION = 1
+PROFILE_SCHEMA_VERSION = 2
 FACTORY_ECAN_ROUTE = "factory_ecan_isolator"
 FACTORY_SNIFFER_HANDOFF_ROUTE = "factory_ecan_isolator_sniffer_handoff"
 STREAMED_WRITER_SHARED_LISTENER_ROUTE = "streamed_writer_direct_shared_listener"
@@ -26,11 +26,18 @@ VENDOR_STEER_STATE0_ROUTE = "vendor_motion_layer_steer_state0"
 VENDOR_CART_STATE16_ROUTE = "vendor_cart_motion_state16"
 NO_MOTION_ROUTE = "none"
 
+FACTORY_SINGLE_RUN_OPERATION = "factory_single_run"
+FATIGUE_RUNTIME_OPERATION = "fatigue_runtime"
+LIMIT_EXPLORATION_OPERATION = "limit_exploration"
+WHEEL_LOW_SPEED_OPERATION = "wheel_low_speed"
+
 SUPPORTED = "supported"
 BLOCKED = "blocked"
 UNSUPPORTED_ISOLATED = "unsupported_for_isolated_joint"
 FAILED_NO_EFFECTIVE_MOTION = "failed_no_effective_motion"
 FAILED_FEEDBACK_LOST_BEFORE_MOTION = "failed_feedback_lost_before_motion"
+FAILED_FEEDBACK_LOST_AFTER_MOTION = "failed_feedback_lost_after_motion"
+FAILED_UNSAFE_NONISOLATED_MOTION = "failed_unsafe_nonisolated_motion"
 PHYSICAL_LINK_CONFIRMED_BELOW_ACCEPTANCE = "physical_link_confirmed_below_acceptance"
 UNVERIFIED = "unverified"
 
@@ -48,6 +55,36 @@ REQUIRED_ISOLATOR_CAPABILITIES = (
     "CD1_REQUIRE_EXCLUSIVE_GATE",
     "ISOLATOR_FEEDBACK_STREAM_ACTIVE",
     "TORQUE_LIMIT_CONTACT",
+)
+REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES = (
+    "CD1_LIMIT_ACCELERATION",
+    "LIMIT_BACKOFF_CONFIRMED",
+    "WHEEL_GROUP_FEEDBACK_LOST",
+    "WHEEL_GROUP_RELEASE_CONFIRMED",
+    "WHEEL_SCHEDULED_REVERSE_CONFIRMED",
+    "OBSTACLE_REVERSE",
+    "OBSTACLE_BACKOFF_CONFIRMED",
+    "TEST_ENVIRONMENT_ACCEPTED",
+    "CD1_HOLD_UNSELECTED_JOINTS",
+    "UNSELECTED_HOLD_REFERENCE_READY",
+    "UNSELECTED_HOLD_GUARD_TRIP",
+    "backoff_target=",
+    "stage=go_marker_metadata",
+    "ISOLATOR_FEEDBACK_SHARED_READY",
+    "REFERENCE_NORMAL_COMPLETION_SIGNAL",
+    "EXCLUSIVE_HANDSHAKE_REPLAY_ABORT",
+    "WHEEL_POSITION_FEEDBACK_DISCONTINUITY",
+    "actual_travel_from_center=",
+    "mapped_actual=",
+    "CONTROL60_ALWAYS_ACTIVE",
+    "COMMAND_FRAME_CHECKSUM_FAIL_CLOSED",
+    "REFERENCE_SAFETY_INTERRUPT",
+)
+KNOWN_ISOLATOR_CAPABILITIES = tuple(
+    dict.fromkeys(
+        REQUIRED_ISOLATOR_CAPABILITIES
+        + REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES
+    )
 )
 SHARE_AUDIENCES = ("root", "wheel", "multi_joint")
 
@@ -113,6 +150,7 @@ class RouteAssessment:
     reason: str
     control_host: str = ""
     feedback_host: str = ""
+    verified_operations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -467,7 +505,7 @@ def identity_probe_script(remote_dir: str) -> str:
         "strings libcd1_factory_joint_isolator.so 2>/dev/null "
         f"| grep -q {shlex.quote(marker)} "
         f"&& printf 'CAPABILITY\\t%s\\n' {shlex.quote(marker)} || true;"
-        for marker in REQUIRED_ISOLATOR_CAPABILITIES
+        for marker in KNOWN_ISOLATOR_CAPABILITIES
     )
     return (
         "set +e; "
@@ -733,6 +771,10 @@ def build_compatibility_profile(
     capability_match = all(
         capability in capabilities for capability in REQUIRED_ISOLATOR_CAPABILITIES
     )
+    reference_runtime_capability_match = all(
+        capability in capabilities
+        for capability in REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES
+    )
     feedback_state, sleep_state = _feedback_state(identity, companion)
     core_services_ready = all(
         identity.services.get(name) == "active"
@@ -854,10 +896,14 @@ def build_compatibility_profile(
         else "当前机型尚未验证保留原厂Kp门的streamed writer/direct shared listener"
     )
     streamed_writer_bypass_gain_reason = (
-        "在已有isolator中新增CD1_BYPASS_VENDOR_GAIN_GATE开关，仅允许"
-        "direct-writer + smoke + J1-only组合；首帧强制center/velocity=0，"
-        "0.75秒反馈门限保持不变。电脑端24项测试已通过，但尚未实机验证"
-        "反馈连续性、Kp门绕过后的首次命令、停止和清理，因此保持unverified"
+        "S10 PRO-029 streamed-writer direct gain-gate bypass burst1进入"
+        "ISOLATED_MOTION_BEGIN后仅维持约5.107秒新鲜反馈，随后age=0.752s"
+        "触发FEEDBACK_LOST；腿3-J1 range=0.002589rad，目标跟踪弱。"
+        "burst2在BEGIN后约0.880秒即反馈丢失，腿3-J1 range=0.000247rad，"
+        "未选body max=0.000253rad、J4 max=0.001443rad，证明burst会加剧"
+        "反馈竞争，因此burst3被禁止。两轮退出后反馈曾整体停止更新，恢复后"
+        "16/16、SENDERS空、共享锁释放；该精确路线登记为"
+        "failed_feedback_lost_after_motion，不能解锁运动"
         if known_029
         else "当前机型尚未验证BYPASS_VENDOR_GAIN_GATE受限直写路线"
     )
@@ -903,12 +949,16 @@ def build_compatibility_profile(
         "/MOTION_STATE处理器直接调用UpdateTargetMode。反汇编确认0x1001名为"
         "“基础-平地”，属于腿式步态，不能用于state16轮式路线；同时确认"
         "CD1CargoPolicy、wheel_idx、switchToCargo及updateFunctionGroup存在真实调用。"
-        "因此独立候选修正为/MOTION_STATE 0x10 -> /STEER，GAIT发布必须为0。"
-        "电脑端cart-probe默认硬锁：起点state0，以state16零速entry 1.5秒、"
-        "settle 0.5秒进入，body门0.010rad、扭矩门8/5Nm、entry J4速度门"
-        "0.10rad/s；确认后才允许2秒极小STEER，停止>=0.6秒并恢复原state0后确认。"
-        "SDK/JOINTS/GAIT/NAV发布或调用均必须为0。当前尚未实证0x10进入姿态、"
-        "Steer单位/坐标系、有效轮动和退出恢复，入口保持硬锁"
+        "随后唯一cargo/state16零速入口实测在active wheel command为0时已带动"
+        "所有关节：body overspeed=2.215rad/s，body range最大2.908517rad、"
+        "扭矩最大51.897812Nm；四J4 range=1.534638/1.454725/1.488655/"
+        "1.499448rad，峰值速度0.959420/0.799317/0.829158/0.783715rad/s。"
+        "本轮MOTION_STATE发布139次、GAIT 0x5004和严格零STEER各159次，"
+        "SDK/MOTION_SDK/JOINTS_CMD/NAV均0；返回state0时release_ok=0，"
+        "因为零速阶段仍有约0.64rad/s运动。随后只读复核state0/gait0/velocity0、"
+        "10/200Hz与16/16恢复，SENDERS空且双锁释放，已恢复可继续。"
+        "该整车模式入口属于failed_unsafe_nonisolated_motion，永久不能作为"
+        "逐轮、逐关节或疲劳路线；不得再用无GAIT变体盲重试"
         if known_029
         else "当前机型尚未只读确认MOTION_STATE 0x10小车模式及其STEER语义"
     )
@@ -919,6 +969,11 @@ def build_compatibility_profile(
             reason=factory_reason,
             control_host=identity.host,
             feedback_host=companion.host or identity.host,
+            verified_operations=(
+                (FACTORY_SINGLE_RUN_OPERATION,)
+                if factory_status == SUPPORTED
+                else ()
+            ),
         ),
         RouteAssessment(
             route=FACTORY_SNIFFER_HANDOFF_ROUTE,
@@ -944,7 +999,11 @@ def build_compatibility_profile(
         ),
         RouteAssessment(
             route=STREAMED_WRITER_BYPASS_GAIN_ROUTE,
-            status=UNVERIFIED,
+            status=(
+                FAILED_FEEDBACK_LOST_AFTER_MOTION
+                if known_029
+                else UNVERIFIED
+            ),
             reason=streamed_writer_bypass_gain_reason,
             control_host=identity.host,
             feedback_host=companion.host or identity.host,
@@ -972,7 +1031,11 @@ def build_compatibility_profile(
         ),
         RouteAssessment(
             route=VENDOR_CART_STATE16_ROUTE,
-            status=UNVERIFIED,
+            status=(
+                FAILED_UNSAFE_NONISOLATED_MOTION
+                if known_029
+                else UNVERIFIED
+            ),
             reason=vendor_cart_state16_reason,
             control_host=companion.host,
             feedback_host=companion.host,
@@ -1062,6 +1125,15 @@ def build_compatibility_profile(
             f"hashes={int(hash_match)} capabilities={int(capability_match)}",
         ),
         CompatibilityConclusion(
+            "reference_fatigue_runtime_capabilities",
+            "success" if reference_runtime_capability_match else UNVERIFIED,
+            "required="
+            + ",".join(REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES)
+            + "; detected="
+            + (",".join(identity.capabilities) or "none")
+            + "; capability_presence_alone_never_unlocks_motion",
+        ),
+        CompatibilityConclusion(
             "factory_ecan_isolator_sniffer_handoff",
             "failed" if known_029 else UNVERIFIED,
             factory_sniffer_handoff_reason,
@@ -1073,7 +1145,7 @@ def build_compatibility_profile(
         ),
         CompatibilityConclusion(
             "streamed_writer_direct_shared_listener_bypass_vendor_gain_gate",
-            UNVERIFIED,
+            "failed" if known_029 else UNVERIFIED,
             streamed_writer_bypass_gain_reason,
         ),
         CompatibilityConclusion(
@@ -1129,18 +1201,17 @@ def build_compatibility_profile(
         ),
         CompatibilityConclusion(
             "vendor_cart_motion_state16",
-            UNVERIFIED,
+            "failed" if known_029 else UNVERIFIED,
             vendor_cart_state16_reason,
         ),
         CompatibilityConclusion(
             "vendor_cart_motion_state16_schedule",
-            "not_scheduled_yet" if known_029 else UNVERIFIED,
+            "failed" if known_029 else UNVERIFIED,
             (
-                "state16->STEER唯一轮已申请但未获批；当前唯一实体窗口继续给腿3-J1 "
-                "gain-gate bypass，因为整车模式切换影响面更大。cart-probe命令未开始，"
-                "LIVE_CART_PROBE=False，所有话题/SDK/JOINTS发布0，锁0、残留0、"
-                "机器狗文件0修改。待腿3清理共享后重新申请；该状态不是route failure"
-                "或preflight failure"
+                "原先not_scheduled_yet状态已被后续唯一cargo/state16零速实体轮覆盖；"
+                "该轮发生全身非隔离运动并且退出验收失败，路线现为永久失败，"
+                "不是待调度候选。后验已恢复16/16、发送端为空、双锁释放，"
+                "但恢复健康不撤销危险结论"
                 if known_029
                 else "当前机型没有state16 cart-probe调度记录"
             ),
@@ -1255,6 +1326,17 @@ def render_profile_text(profile: CompatibilityProfile) -> str:
         + (",".join(profile.identity.health_alerts) or "none"),
         f"factory_hashes_match={int(profile.factory_hashes_match)}",
         f"factory_capabilities_match={int(profile.factory_capabilities_match)}",
+        "reference_runtime_capabilities_match="
+        + str(
+            int(
+                all(
+                    capability in set(profile.identity.capabilities)
+                    for capability in REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES
+                )
+            )
+        ),
+        "identity_capabilities="
+        + (",".join(profile.identity.capabilities) or "none"),
         f"factory_model_verified={int(profile.factory_model_verified)}",
         f"selected_motion_route={profile.selected_motion_route}",
         f"motion_allowed={int(profile.motion_allowed)}",
@@ -1266,7 +1348,9 @@ def render_profile_text(profile: CompatibilityProfile) -> str:
     ]
     lines.extend(
         f"- {item.route}: {item.status}; control={item.control_host or '-'}; "
-        f"feedback={item.feedback_host or '-'}; {item.reason}"
+        f"feedback={item.feedback_host or '-'}; "
+        f"verified_operations={','.join(item.verified_operations) or 'none'}; "
+        f"{item.reason}"
         for item in profile.routes
     )
     lines.extend(("", "跨页面共享结论"))
