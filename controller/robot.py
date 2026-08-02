@@ -17,6 +17,19 @@ from typing import Any
 import paramiko
 
 from .archive import extract_payload, render_ini
+from .compatibility import (
+    CD1_EXISTING_FACTORY_HASHES,
+    FACTORY_ECAN_ROUTE,
+    CompatibilityProfile,
+    NodeEvidence,
+    PcNetworkProfile,
+    build_compatibility_profile,
+    companion_host_for,
+    companion_probe_script,
+    identity_probe_script,
+    parse_node_probe,
+    unavailable_node,
+)
 
 
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
@@ -48,6 +61,8 @@ def build_sdk_motion_args(
         raise RobotError("至少选择一条腿，腿编号只能是 1～4")
     if not selected_joints or any(value < 1 or value > 4 for value in selected_joints):
         raise RobotError("至少选择一个关节，关节编号只能是 1～4")
+    if 2 in selected_joints and 3 not in selected_joints:
+        raise RobotError("关节2必须与关节3同时选择；J2/J3是成对联动轨迹，禁止单独运行J2")
 
     values = {
         "duration": _finite_between("运行时间", parameters.get("motion_seconds"), 1.0, 15.0),
@@ -206,68 +221,267 @@ def build_factory_motion_settings(
     except (TypeError, ValueError):
         count = 10
     count = max(1, min(1000, count))
-    frequency = finite_value("swing_freq", 0.10, 0.05, 0.50)
+    frequency = finite_value("swing_freq", 0.05, 0.01, 0.50)
+    requested_wheel_speed = finite_value("wheel_speed", 0.10, 0.05, 3.0)
+    wheel_sync_enabled = 4 in selected_joints and len(selected_legs) > 1
+    wheel_position_servo_enabled = bool(
+        parameters.get("wheel_position_servo_enabled", 4 in selected_joints)
+    )
+    # The user-selected target is shared by every selected J4.  The integrated
+    # default advances a feedback-clamped position target at that speed instead
+    # of relying on the unstable control=60 velocity loop.  Do not silently cap
+    # a deliberate 0.05..3.0 rad/s request.
+    wheel_speed = requested_wheel_speed
 
-    # CD1's thigh (J2) and calf (J3) use one vendor trajectory.  Leaving the
-    # other slot passive is the documented failure path: it can hold still or
-    # keep pushing in one direction.  The UI may still show the joint the user
-    # chose, but the deployed packet mask must retain both slots.
-    j23_coupled = bool({2, 3}.intersection(selected_joints))
+    # J2/J3 are mechanically coupled.  A user-selected J2/J3 pair keeps the
+    # vendor paired trajectory.  A J3-only request adds J2 to the transmitted
+    # mask as an active position hold, so J3 cannot unload through a passive
+    # thigh joint; J2 remains absent from the user's acceptance-result set.
+    j23_coupled = 2 in selected_joints and 3 in selected_joints
+    j23_companion_hold = 3 in selected_joints and 2 not in selected_joints
+    leg1_j3_verified_profile = (
+        selected_legs == (1,) and selected_joints == (3,)
+    )
+    # NEXT LIVE SESSION: route this exact profile through
+    # tools/run_verified_leg1_j3_baseline.py from the UI after the 029
+    # compatibility preflight.  Do not substitute the older stop-service/raw
+    # sniffer launcher, and do not raise speed/effort until a new live round
+    # establishes those parameters.
+    leg3_protected_combo = (
+        selected_legs == (3,) and selected_joints == (1, 2, 3)
+    )
+    calibrated_ranges: dict[int, dict[str, float]] = {}
+    if leg3_protected_combo:
+        complete = parameters.get("leg3_calibration_complete", False)
+        if not (
+            complete is True
+            or str(complete).strip().lower() in {"1", "true", "yes", "on"}
+        ):
+            raise RobotError(
+                "腿3 J1/J2/J3组合运动前必须先逐轴完成双侧校准；"
+                "不得在未知安全区内同时寻找限位"
+            )
+        for joint in (1, 2, 3):
+            prefix = f"leg3_j{joint}_safe"
+            actual_min = _finite_between(
+                f"腿3 J{joint}实际安全下限",
+                parameters.get(f"{prefix}_actual_min"),
+                -20.0,
+                20.0,
+            )
+            actual_max = _finite_between(
+                f"腿3 J{joint}实际安全上限",
+                parameters.get(f"{prefix}_actual_max"),
+                -20.0,
+                20.0,
+            )
+            command_min = _finite_between(
+                f"腿3 J{joint}命令安全下限",
+                parameters.get(f"{prefix}_command_min"),
+                -20.0,
+                20.0,
+            )
+            command_max = _finite_between(
+                f"腿3 J{joint}命令安全上限",
+                parameters.get(f"{prefix}_command_max"),
+                -20.0,
+                20.0,
+            )
+            if actual_max - actual_min < 0.04:
+                raise RobotError(f"腿3 J{joint}实际安全区宽度不足0.04 rad")
+            if command_max - command_min < 0.04:
+                raise RobotError(f"腿3 J{joint}命令安全区宽度不足0.04 rad")
+            calibrated_ranges[joint] = {
+                "actual_min": actual_min,
+                "actual_max": actual_max,
+                "command_min": command_min,
+                "command_max": command_max,
+            }
+        frequency = min(frequency, 0.10)
     effective_joints = tuple(
-        sorted(set(selected_joints).union((2, 3)))
-        if j23_coupled
-        else selected_joints
+        sorted(set(selected_joints) | ({2} if j23_companion_hold else set()))
+    )
+    target_joint = (
+        3 if 3 in selected_joints
+        else 2 if 2 in selected_joints
+        else 1 if 1 in selected_joints
+        else 4
     )
 
     legs_mask = sum(1 << (leg - 1) for leg in selected_legs)
     joints_mask = sum(1 << (joint - 1) for joint in effective_joints)
-    body_limit_search = any(joint in (1, 2, 3) for joint in effective_joints)
-    if effective_joints == (4,):
-        base_seconds = 12.0
-    elif body_limit_search:
-        # A completed scan exits early after both ends are confirmed.  This is
-        # only the no-contact / no-feedback ceiling, not a fixed oscillation
-        # duration or a user-tuned parameter.
-        base_seconds = 70.0
-    elif len(selected_legs) == 1 and len(effective_joints) == 1:
-        base_seconds = max(10.0, 1.0 / frequency)
-    else:
-        base_seconds = 20.0
+    base_seconds = (
+        finite_value("motion_seconds", 20.0, 20.0, 3600.0)
+        if leg1_j3_verified_profile
+        else finite_value("motion_seconds", 12.0, 2.0, 15.0)
+    )
+    combo_amplitude = (
+        min(
+            0.10,
+            0.45
+            * min(
+                item["command_max"] - item["command_min"]
+                for item in calibrated_ranges.values()
+            ),
+        )
+        if leg3_protected_combo
+        else (0.50 if leg1_j3_verified_profile else 0.25)
+    )
     return {
         "legs_mask": legs_mask,
         "joints_mask": joints_mask,
         "j23_coupled": int(j23_coupled),
         "count": count,
-        "frequency": frequency,
-        "seconds": min(21600.0, base_seconds if body_limit_search else base_seconds * count),
-        # J1~J3 default to a two-sided hardware-limit scan.  The isolator
-        # will not arm until every selected axis has fresh feedback, detects a
-        # contact from resistance + speed collapse, backs off, reverses, then
-        # returns to the midpoint of the two recorded endpoints.
-        "amplitude": finite_value("motion_amplitude", 0.25, 0.02, 0.60),
-        "joint1_kp": 400,
-        "joint1_kd": 20,
-        "joint23_kp": 800,
-        "joint23_kd": 40,
-        # The isolator enforces control=60 for J4.  Keep it here as profile
-        # metadata so the formal backend and its tests describe the whole mode.
-        "wheel_control": 60,
-        "wheel_speed": finite_value("wheel_speed", 2.0, 0.05, 3.0),
+        # The 029 leg-1/J3 baseline completed a full 20-second physical run
+        # at 0.10 Hz.  Keep that reproducible profile distinct from future
+        # faster settings, which still need their own guarded live evidence.
+        "frequency": 0.10 if leg1_j3_verified_profile else frequency,
+        "seconds": base_seconds,
+        # Keep the proven 1000/50 output.  The dedicated leg-3 combination
+        # starts inside the smaller envelope established after the live
+        # 25.799 N·m contact; speed remains user-set.
+        "amplitude": combo_amplitude,
+        "joint1_kp": 1000,
+        "joint1_kd": 50,
+        # J3-only now has to lift through an actively held J2, so it uses the
+        # same high-output gains as the paired trajectory.
+        "joint23_kp": 1000 if (j23_coupled or j23_companion_hold) else 200,
+        "joint23_kd": 50 if (j23_coupled or j23_companion_hold) else 10,
+        # The safe integrated J4 path uses control=4 with a tiny, feedback-
+        # clamped position lead.  control=60 remains available only when an
+        # explicit diagnostic caller disables the position servo.
+        "wheel_control": 4 if wheel_position_servo_enabled else 60,
+        "wheel_speed": wheel_speed,
         "wheel_kd": 100,
-        "wheel_alternate": 1,
-        "limit_bounce": int(body_limit_search),
+        "wheel_sync_enabled": int(wheel_sync_enabled),
+        # Same target speed, different effort.  Live observation is the source
+        # of truth for J4: legs 1/2 are the near-stalled pair, while legs 3/4
+        # are the visibly fast pair.  The absolute J4 feedback values do not
+        # match the physical wheel speed and must not be used to invert them.
+        "wheel_kd_leg1": int(
+            finite_value("wheel_kd_leg1", 300, 0, 1000)
+        ),
+        "wheel_kd_leg2": int(
+            finite_value("wheel_kd_leg2", 300, 0, 1000)
+        ),
+        "wheel_kd_leg3": int(
+            finite_value("wheel_kd_leg3", 60, 0, 1000)
+        ),
+        "wheel_kd_leg4": int(
+            finite_value("wheel_kd_leg4", 60, 0, 1000)
+        ),
+        "wheel_kd_ramp_enabled": int(
+            bool(parameters.get("wheel_kd_ramp_enabled", False))
+        ),
+        "wheel_kd_ramp_start": int(
+            finite_value("wheel_kd_ramp_start", 300, 0, 1000)
+        ),
+        "wheel_kd_ramp_end": int(
+            finite_value("wheel_kd_ramp_end", 60, 0, 1000)
+        ),
+        "wheel_speed_ramp_enabled": int(
+            bool(parameters.get("wheel_speed_ramp_enabled", False))
+        ),
+        "wheel_speed_ramp_start": finite_value(
+            "wheel_speed_ramp_start", 0.30, 0.05, 3.0
+        ),
+        "wheel_speed_ramp_end": finite_value(
+            "wheel_speed_ramp_end", 0.06, 0.05, 3.0
+        ),
+        "wheel_pulse_enabled": int(
+            bool(parameters.get("wheel_pulse_enabled", False))
+        ),
+        "wheel_pulse_period": finite_value(
+            "wheel_pulse_period", 0.50, 0.10, 2.0
+        ),
+        "wheel_pulse_duty": finite_value(
+            "wheel_pulse_duty", 0.10, 0.02, 1.0
+        ),
+        "wheel_position_servo_enabled": int(
+            wheel_position_servo_enabled
+        ),
+        "wheel_position_kp_leg1": int(
+            finite_value("wheel_position_kp_leg1", 40, 0, 1000)
+        ),
+        "wheel_position_kp_leg2": int(
+            finite_value("wheel_position_kp_leg2", 40, 0, 1000)
+        ),
+        "wheel_position_kp_leg3": int(
+            finite_value("wheel_position_kp_leg3", 10, 0, 1000)
+        ),
+        "wheel_position_kp_leg4": int(
+            finite_value("wheel_position_kp_leg4", 10, 0, 1000)
+        ),
+        "wheel_position_kd": int(
+            finite_value("wheel_position_kd", 2, 0, 100)
+        ),
+        "wheel_position_max_error": finite_value(
+            "wheel_position_max_error", 0.010, 0.002, 0.100
+        ),
+        "wheel_position_overspeed": finite_value(
+            "wheel_position_overspeed", 0.75, 0.10, 10.0
+        ),
+        "wheel_position_feedback_timeout": finite_value(
+            "wheel_position_feedback_timeout", 0.25, 0.05, 2.0
+        ),
+        "wheel_alternate": int(bool(parameters.get("wheel_alternate", True))),
+        "limit_bounce": 0,
         "limit_speed": 0.55,
         "joint1_limit_speed": 0.50,
         "joint1_limit_max_travel": 1.50,
         "joint23_limit_max_travel": 2.50,
         "limit_arm_delay": 0.0,
         "limit_approach_seconds": 30.0,
-        "start_reverse": 0,
-        "j1_one_sided": 0,
+        "start_reverse": int(leg1_j3_verified_profile),
+        "j1_one_sided": int(1 in effective_joints),
         "position_center_shift": 0.0,
+        "use_feedback_center": int(1 in effective_joints),
         "use_factory_trajectory": 0,
-        "use_factory_j23": 0,
+        "use_factory_j23": int(
+            2 in effective_joints or 3 in effective_joints
+        ),
+        "target_joint": target_joint,
+        "hold_selected_leg_companions": int(j23_companion_hold),
+        "preserve_unselected_control_codes": 0,
+        "active_command_burst": 1,
+        "trajectory_blend_seconds": (
+            0.0
+            if leg1_j3_verified_profile
+            else (5.0 if leg3_protected_combo else 3.0)
+        ),
+        "factory_j23_range_scale": (
+            0.10 if leg3_protected_combo else (0.25 if j23_coupled else 1.0)
+        ),
         "j23_return_on_stall": 1,
+        "torque_guard": int(any(joint <= 3 for joint in effective_joints)),
+        "torque_guard_arm_seconds": 0.0 if leg3_protected_combo else 0.10,
+        "torque_guard_soft_nm": (
+            14.0
+            if leg1_j3_verified_profile
+            else (8.0 if (j23_companion_hold or leg3_protected_combo) else 10.0)
+        ),
+        "torque_guard_hard_nm": (
+            20.0
+            if leg1_j3_verified_profile
+            else (14.0 if (j23_companion_hold or leg3_protected_combo) else 18.0)
+        ),
+        "torque_guard_soft_samples": 2,
+        "torque_guard_release_nm": 5.0,
+        "torque_guard_backoff_speed": 0.06 if leg3_protected_combo else 0.12,
+        "torque_guard_backoff_distance": 0.04 if leg3_protected_combo else 0.10,
+        "torque_guard_backoff_timeout": 1.50,
+        "torque_guard_feedback_timeout": 0.75,
+        "calibrated_safe_ranges": int(leg3_protected_combo),
+        **{
+            f"j{joint}_safe_{coordinate}_{bound}": (
+                calibrated_ranges[joint][f"{coordinate}_{bound}"]
+                if leg3_protected_combo
+                else 0.0
+            )
+            for joint in (1, 2, 3)
+            for coordinate in ("actual", "command")
+            for bound in ("min", "max")
+        },
     }
 
 
@@ -325,6 +539,9 @@ class RobotConnection:
         self._logs: deque[tuple[int, str]] = deque(maxlen=4000)
         self._log_sequence = 0
         self._deployed_dir = ""
+        self._connected_host = ""
+        self._connection_options: dict[str, Any] = {}
+        self._compatibility_profile: CompatibilityProfile | None = None
         self._exclusive_control = False
         self._exclusive_ready = threading.Event()
         self._stop_requested = threading.Event()
@@ -343,6 +560,10 @@ class RobotConnection:
     @property
     def host_label(self) -> str:
         return self._host_label
+
+    @property
+    def compatibility_profile(self) -> CompatibilityProfile | None:
+        return self._compatibility_profile
 
     def _append_log(self, line: str) -> None:
         line = line.rstrip("\r\n")
@@ -442,6 +663,15 @@ class RobotConnection:
             client.close()
             raise
         self._client = client
+        self._connected_host = host
+        self._connection_options = {
+            "port": int(port),
+            "username": username,
+            "auth_mode": auth_mode,
+            "password": password,
+            "key_path": key_path,
+        }
+        self._compatibility_profile = None
         self._host_label = f"{username}@{host}:{int(port)}"
         self._append_log(f"[连接] 已连接 {self._host_label}")
         transport = client.get_transport()
@@ -472,6 +702,9 @@ class RobotConnection:
         self._client = None
         self._host_label = ""
         self._deployed_dir = ""
+        self._connected_host = ""
+        self._connection_options = {}
+        self._compatibility_profile = None
         self._sdk_daemon_dir = ""
         self._sdk_daemon_ready.clear()
         self._exclusive_control = False
@@ -513,6 +746,265 @@ class RobotConnection:
             channel.close()
         combined = (stdout + stderr).decode("utf-8", errors="replace").strip()
         return code, combined
+
+    @staticmethod
+    def _run_with_client(
+        client: paramiko.SSHClient,
+        script: str,
+        *,
+        timeout: float,
+    ) -> tuple[int, str]:
+        transport = client.get_transport()
+        if transport is None or not transport.is_active():
+            raise RobotError("只读探针SSH连接不可用")
+        command = "sh -lc " + shlex.quote(script)
+        channel = transport.open_session(timeout=timeout)
+        channel.settimeout(timeout)
+        channel.exec_command(command)
+        channel.shutdown_write()
+        stdout = bytearray()
+        stderr = bytearray()
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if channel.recv_ready():
+                    stdout.extend(channel.recv(65536))
+                if channel.recv_stderr_ready():
+                    stderr.extend(channel.recv_stderr(65536))
+                if (
+                    channel.exit_status_ready()
+                    and not channel.recv_ready()
+                    and not channel.recv_stderr_ready()
+                ):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RobotError("只读探针执行超时")
+                time.sleep(0.02)
+            code = channel.recv_exit_status()
+        finally:
+            channel.close()
+        return code, (stdout + stderr).decode("utf-8", errors="replace").strip()
+
+    def _connect_read_only_peer(
+        self,
+        host: str,
+        *,
+        accept_host_key: bool,
+    ) -> tuple[paramiko.SSHClient, str]:
+        options = self._connection_options
+        if not options:
+            raise RobotError("缺少当前SSH认证参数，无法核验伴随节点")
+        port = int(options["port"])
+        alias = host if port == 22 else f"[{host}]:{port}"
+        host_keys = paramiko.HostKeys()
+        if self.known_hosts_path.exists():
+            host_keys.load(str(self.known_hosts_path))
+        known = host_keys.lookup(alias)
+        if not known:
+            server_key = self._probe_server_key(host, port)
+            if not accept_host_key:
+                raise HostKeyConfirmationRequired(
+                    alias,
+                    server_key.get_name(),
+                    _sha256_fingerprint(server_key),
+                )
+            self.known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
+            host_keys.add(alias, server_key.get_name(), server_key)
+            host_keys.save(str(self.known_hosts_path))
+
+        client = paramiko.SSHClient()
+        client.load_host_keys(str(self.known_hosts_path))
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        kwargs: dict[str, Any] = {
+            "hostname": host,
+            "port": port,
+            "username": str(options["username"]),
+            "timeout": 8,
+            "banner_timeout": 8,
+            "auth_timeout": 10,
+        }
+        auth_mode = str(options["auth_mode"])
+        if auth_mode == "password":
+            kwargs.update(
+                password=str(options["password"]),
+                allow_agent=False,
+                look_for_keys=False,
+            )
+        elif auth_mode == "key":
+            kwargs.update(
+                key_filename=str(Path(str(options["key_path"])).expanduser()),
+                passphrase=str(options["password"]) or None,
+                allow_agent=False,
+                look_for_keys=False,
+            )
+        else:
+            kwargs.update(allow_agent=True, look_for_keys=True)
+        try:
+            client.connect(**kwargs)
+        except Exception:
+            client.close()
+            raise
+        transport = client.get_transport()
+        assert transport is not None
+        return client, _sha256_fingerprint(transport.get_remote_server_key())
+
+    def detect_compatibility(
+        self,
+        pc_network: PcNetworkProfile,
+        remote_dir: str,
+        *,
+        accept_companion_host_key: bool = False,
+    ) -> CompatibilityProfile:
+        """Build a PC-side profile using only read-only remote probes."""
+        if self.running:
+            raise RobotError("测试运行中，不能执行兼容性探测")
+        remote_dir = _remote_dir(remote_dir)
+        identity_host = self._connected_host
+        if not identity_host:
+            raise RobotError("尚未连接identity/ECAN节点")
+        identity_code, identity_output = self._run(
+            identity_probe_script(remote_dir),
+            timeout=15,
+        )
+        identity_transport = self._transport()
+        identity = parse_node_probe(
+            identity_host,
+            "identity_ecan",
+            identity_output,
+            reachable=True,
+            authenticated=True,
+            fingerprint=_sha256_fingerprint(
+                identity_transport.get_remote_server_key()
+            ),
+        )
+        if identity_code != 0:
+            identity = NodeEvidence(
+                **{
+                    **identity.__dict__,
+                    "errors": identity.errors
+                    + (f"identity_probe_exit={identity_code}",),
+                }
+            )
+
+        companion_host = companion_host_for(identity_host, pc_network)
+        if not companion_host or companion_host == identity_host:
+            companion = unavailable_node(
+                companion_host,
+                "ros_sdk_companion",
+                "没有独立的106伴随节点候选",
+            )
+        else:
+            peer: paramiko.SSHClient | None = None
+            try:
+                peer, peer_fingerprint = self._connect_read_only_peer(
+                    companion_host,
+                    accept_host_key=accept_companion_host_key,
+                )
+                companion_code, companion_output = self._run_with_client(
+                    peer,
+                    companion_probe_script(),
+                    timeout=28,
+                )
+                companion = parse_node_probe(
+                    companion_host,
+                    "ros_sdk_companion",
+                    companion_output,
+                    reachable=True,
+                    authenticated=True,
+                    fingerprint=peer_fingerprint,
+                )
+                if companion_code != 0:
+                    companion = NodeEvidence(
+                        **{
+                            **companion.__dict__,
+                            "errors": companion.errors
+                            + (f"companion_probe_exit={companion_code}",),
+                        }
+                    )
+            except HostKeyConfirmationRequired:
+                raise
+            except Exception as exc:
+                companion = unavailable_node(
+                    companion_host,
+                    "ros_sdk_companion",
+                    f"{exc.__class__.__name__}: {exc}",
+                )
+            finally:
+                if peer is not None:
+                    peer.close()
+        profile = build_compatibility_profile(
+            pc_network,
+            identity,
+            companion,
+            wifi_entry_host=pc_network.wifi_entry_host,
+        )
+        self._compatibility_profile = profile
+        self._append_log(
+            "[兼容性] "
+            f"class={profile.device_class} topology={profile.topology} "
+            f"feedback={profile.feedback_state} "
+            f"route={profile.selected_motion_route} "
+            f"allowed={int(profile.motion_allowed)}"
+        )
+        if not profile.motion_allowed:
+            self._deployed_dir = ""
+        return profile
+
+    def select_existing_factory_controller(self, remote_dir: str) -> dict[str, str]:
+        """Select an already-installed, exact verified controller read-only.
+
+        This performs no upload, compile, rename, chmod, configuration edit or
+        cleanup. A changed robot image is rejected so compatibility can be
+        reviewed on the PC instead of silently overwriting the robot.
+        """
+        if self.running:
+            raise RobotError("测试运行中，不能切换控制器")
+        profile = self._compatibility_profile
+        if profile is not None and not profile.motion_allowed:
+            raise RobotError(
+                "CompatibilityProfile未选出安全发送路线，运动入口失败闭锁："
+                + profile.block_reason
+            )
+        remote_dir = _remote_dir(remote_dir)
+        checks = []
+        for name, digest in CD1_EXISTING_FACTORY_HASHES.items():
+            target = f"{remote_dir}/{name}"
+            checks.append(
+                f"test \"$(sha256sum {shlex.quote(target)} 2>/dev/null "
+                f"| awk '{{print $1}}')\" = {shlex.quote(digest)}"
+            )
+        script = (
+            "set -e; "
+            f"cd -- {shlex.quote(remote_dir)}; "
+            "test -x swing_leg_run; "
+            "test -r swing_leg_run.ini; "
+            "test -r libcd1_factory_joint_isolator.so; "
+            "test -x cd1_feedback_sniffer; "
+            + "; ".join(checks)
+            + "; "
+            "grep -Eq '^enable_legs_mask=0x1$' swing_leg_run.ini; "
+            "strings libcd1_factory_joint_isolator.so "
+            "| grep -q 'CD1_REQUIRE_EXCLUSIVE_GATE'; "
+            "strings libcd1_factory_joint_isolator.so "
+            "| grep -q 'ISOLATOR_FEEDBACK_STREAM_ACTIVE'; "
+            "strings libcd1_factory_joint_isolator.so "
+            "| grep -q 'TORQUE_LIMIT_CONTACT'; "
+            "printf 'EXISTING_FACTORY_READY dir=%s persistent_write=0\\n' \"$PWD\"; "
+            "sha256sum swing_leg_run swing_leg_run.ini "
+            "libcd1_factory_joint_isolator.so cd1_feedback_sniffer"
+        )
+        code, output = self._run(script, timeout=20)
+        if code != 0 or "EXISTING_FACTORY_READY" not in output:
+            raise RobotError(
+                "机器狗上现有控制器与电脑端已验证版本不一致；"
+                "为遵守只读原则，已拒绝覆盖或运行。\n"
+                + output
+            )
+        self._deployed_dir = remote_dir
+        self._append_log(
+            f"[控制器] 已只读核验现有控制器：{remote_dir}（未部署、未改文件）"
+        )
+        return {"remote_dir": remote_dir, "verification": output}
 
     def preflight(self) -> list[dict[str, Any]]:
         checks: list[dict[str, Any]] = []
@@ -946,6 +1438,11 @@ class RobotConnection:
         remote_dir = _remote_dir(remote_dir)
         if self.running:
             raise RobotError("测试已经在运行")
+        if self.connected:
+            raise RobotError(
+                "official_global_sdk=unsupported_for_isolated_joint；"
+                "底层SDK发送入口已锁死，任何页面均不得绕过"
+            )
         if self._deployed_dir != remote_dir:
             raise RobotError("安全 SDK 控制程序尚未部署")
         args = build_sdk_motion_args(legs, joints, parameters)
@@ -975,7 +1472,7 @@ class RobotConnection:
             f"关节 {','.join(map(str, joints))}；{duration:g} 秒后自动停止"
         )
 
-    def start_factory_motion(
+    def _start_factory_motion_original_disabled(
         self,
         remote_dir: str,
         legs: list[int] | tuple[int, ...],
@@ -983,81 +1480,117 @@ class RobotConnection:
         parameters: dict[str, Any],
         sudo_password: str,
     ) -> None:
-        """Run the proven vendor binary with selected packet slots enabled."""
+        """Archived original-binary whole-leg route; intentionally has no caller."""
         remote_dir = _remote_dir(remote_dir)
         if self.running:
             raise RobotError("测试已经在运行")
         if self._deployed_dir != remote_dir:
-            raise RobotError("原厂隔离控制器尚未部署")
+            raise RobotError("原厂安全控制器尚未部署")
         values = build_factory_motion_settings(legs, joints, parameters)
-        seconds = float(values["seconds"])
-        # J2/J3 retain the vendor's coupled gain ramp.  Its preparation time
-        # is not part of the requested test window; cutting it off at +18 s
-        # produced FACTORY_EXIT=130 before ISOLATED_MOTION_END.
-        command_timeout = int(math.ceil(seconds)) + (
-            90 if int(values["limit_bounce"])
-            else 60 if int(values["j23_coupled"]) else 18
-        )
-        sniff_timeout = command_timeout + 2
+        selected_joints = tuple(sorted(set(int(value) for value in joints)))
+        if selected_joints != (1,):
+            raise RobotError(
+                "当前接入的是原厂单腿轨迹，UI 暂挂在 J1 入口；"
+                "实测为腿内 J2/J3 联动，并非独立 J1。"
+                "须完成数据包映射后再开放 J2/J3/J4 独立选择"
+            )
+        try:
+            seconds = float(parameters.get("motion_seconds", 8.0))
+        except (TypeError, ValueError):
+            seconds = 8.0
+        if not math.isfinite(seconds):
+            seconds = 8.0
+        seconds = max(1.0, min(15.0, seconds))
+        command_timeout = int(math.ceil(seconds)) + 45
+        sniff_timeout = int(math.ceil(seconds)) + 6
+        safe_frequency = 0.20
         remote_binary = f"{remote_dir}/swing_leg_run"
         remote_ini = f"{remote_dir}/swing_leg_run.ini"
-        remote_isolator = f"{remote_dir}/libcd1_factory_joint_isolator.so"
         remote_sniffer = f"{remote_dir}/cd1_feedback_sniffer"
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
+        safe_ini = (
+            "# S10-26 high-output mapping profile generated by SwingLegConsole\n"
+            "kp=200.0\n"
+            "kd=10.0\n"
+            "kp1=0.0\n"
+            "kd1=0.0\n"
+            f"swing_freq={safe_frequency:g}\n"
+            "hipx_pos_list=0.173,0.323,0.173,0.023,0.173\n"
+            f"enable_legs_mask=0x{int(values['legs_mask']):X}\n"
+        )
 
         root_script = (
             f"cd -- {shlex.quote(remote_dir)}; "
-            "test \"$(systemctl is-active motion_master.service)\" = active; "
-            "test \"$(systemctl is-active robot_server.service)\" = active; "
-            "ip -brief link show eth1 | grep -q LOWER_UP; "
-            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
-            "sed -i -E "
-            + shlex.quote(
-                f"s/^enable_legs_mask=.*/enable_legs_mask=0x{int(values['legs_mask']):X}/"
-            )
-            + " "
-            + shlex.quote(remote_ini)
-            + "; "
-            "rm -f .factory_feedback.log; "
+            "factory_pid=''; sniff_pid=''; "
+            "cleanup() { "
+            "if test -n \"$factory_pid\"; then "
+            "kill -INT \"$factory_pid\" 2>/dev/null || true; sleep 0.2; "
+            "kill -TERM \"$factory_pid\" 2>/dev/null || true; "
+            "wait \"$factory_pid\" 2>/dev/null || true; fi; "
+            "if test -n \"$sniff_pid\"; then "
+            "kill -INT \"$sniff_pid\" 2>/dev/null || true; "
+            "wait \"$sniff_pid\" 2>/dev/null || true; fi; "
+            "systemctl start robot_server.service motion_master.service "
+            ">/dev/null 2>&1 || true; "
+            "i=0; while test -z \"$(pgrep -x motion_master 2>/dev/null)\" "
+            "&& test $i -lt 30; do sleep 1; i=$((i+1)); done; "
+            "if test \"$(systemctl is-active motion_master.service)\" = active "
+            "&& test \"$(systemctl is-active robot_server.service)\" = active "
+            "&& test -n \"$(pgrep -x motion_master 2>/dev/null)\"; then "
+            "echo SAFE_ORIGINAL_CONTROL_RESTORED motion_master=active "
+            "robot_server=active; else "
+            "echo SAFE_ORIGINAL_FAILED stage=service_restore; fi; "
+            "}; trap cleanup EXIT INT TERM; "
+            "test \"$(systemctl is-active motion_master.service)\" = active "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=motion_master_preflight; exit 21; }; "
+            "test \"$(systemctl is-active robot_server.service)\" = active "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=robot_server_preflight; exit 22; }; "
+            "ip -brief link show eth1 | grep -q LOWER_UP "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=eth1; exit 23; }; "
+            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\" "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=stale_factory; exit 24; }; "
+            f"printf %s {shlex.quote(safe_ini)} > {shlex.quote(remote_ini)}; "
+            "rm -f .factory_output.log .factory_feedback.log; "
             f"timeout --signal=INT --kill-after=3s {sniff_timeout}s "
             f"{shlex.quote(remote_sniffer)} --sniff {sniff_timeout - 1} "
             ">.factory_feedback.log 2>&1 & sniff_pid=$!; "
             "sleep 0.5; "
-            "set +e; "
-            f"timeout --signal=INT --kill-after=4s {command_timeout}s "
-            "env "
-            f"LD_PRELOAD={shlex.quote(remote_isolator)} "
-            f"CD1_LEGS_MASK={int(values['legs_mask'])} "
-            f"CD1_JOINTS_MASK={int(values['joints_mask'])} "
-            f"CD1_TEST_SECONDS={seconds:.3f} "
-            f"CD1_POSITION_AMPLITUDE={float(values['amplitude']):.3f} "
-            f"CD1_POSITION_FREQUENCY={float(values['frequency']):.3f} "
-            f"CD1_BODY_KP={int(values['joint1_kp'])} "
-            f"CD1_BODY_KD={int(values['joint1_kd'])} "
-            f"CD1_J23_KP={int(values['joint23_kp'])} "
-            f"CD1_J23_KD={int(values['joint23_kd'])} "
-            f"CD1_WHEEL_SPEED={float(values['wheel_speed']):.3f} "
-            f"CD1_WHEEL_KD={int(values['wheel_kd'])} "
-            f"CD1_WHEEL_ALTERNATE={int(values['wheel_alternate'])} "
-            f"CD1_LIMIT_BOUNCE={int(values['limit_bounce'])} "
-            f"CD1_LIMIT_SPEED={float(values['limit_speed']):.3f} "
-            f"CD1_J1_LIMIT_SPEED={float(values['joint1_limit_speed']):.3f} "
-            f"CD1_J1_LIMIT_MAX_TRAVEL={float(values['joint1_limit_max_travel']):.3f} "
-            f"CD1_J23_LIMIT_MAX_TRAVEL={float(values['joint23_limit_max_travel']):.3f} "
-            f"CD1_LIMIT_ARM_DELAY={float(values['limit_arm_delay']):.3f} "
-            f"CD1_LIMIT_APPROACH_SECONDS={float(values['limit_approach_seconds']):.3f} "
-            f"CD1_START_REVERSE={int(values['start_reverse'])} "
-            f"CD1_J1_ONE_SIDED={int(values['j1_one_sided'])} "
-            f"CD1_POSITION_CENTER_SHIFT={float(values['position_center_shift']):.3f} "
-            f"CD1_USE_FACTORY_TRAJECTORY={int(values['use_factory_trajectory'])} "
-            f"CD1_USE_FACTORY_J23={int(values['use_factory_j23'])} "
-            f"CD1_J23_RETURN_ON_STALL={int(values['j23_return_on_stall'])} "
-            f"{shlex.quote(remote_binary)}; "
-            "factory_rc=$?; "
+            f"stdbuf -oL -eL {shlex.quote(remote_binary)} "
+            ">.factory_output.log 2>&1 & factory_pid=$!; "
+            "deadline=$(( $(date +%s) + 9 )); "
+            "while ! grep -q '测试开始' .factory_output.log 2>/dev/null "
+            "&& kill -0 \"$factory_pid\" 2>/dev/null "
+            "&& test $(date +%s) -lt $deadline; do sleep 0.02; done; "
+            "grep -q '测试开始' .factory_output.log 2>/dev/null "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=motion_marker; "
+            "cat .factory_output.log; exit 31; }; "
+            "echo SAFE_ORIGINAL_MARKER_REACHED; "
+            "systemctl stop motion_master.service "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=exclusive_stop; exit 32; }; "
+            "test \"$(systemctl is-active motion_master.service)\" != active "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=exclusive_state; exit 33; }; "
+            "test \"$(systemctl is-active robot_server.service)\" = active "
+            "|| { echo SAFE_ORIGINAL_FAILED stage=robot_server_during_motion; exit 34; }; "
+            "echo SAFE_ORIGINAL_EXCLUSIVE motion_master=inactive robot_server=active; "
+            f"echo SAFE_ORIGINAL_MOTION_BEGIN seconds={seconds:.3f} "
+            f"legs_mask=0x{int(values['legs_mask']):X} joint=1 "
+            f"frequency={safe_frequency:g} position_min=0.023 position_max=0.323 "
+            "kp=200 kd=10; "
+            f"sleep {seconds:.3f}; "
+            "echo SAFE_ORIGINAL_MOTION_END; "
+            "kill -INT \"$factory_pid\" 2>/dev/null || true; "
+            "i=0; while kill -0 \"$factory_pid\" 2>/dev/null "
+            "&& test $i -lt 30; do sleep 0.1; i=$((i+1)); done; "
+            "kill -TERM \"$factory_pid\" 2>/dev/null || true; "
+            "wait \"$factory_pid\" 2>/dev/null; factory_rc=$?; factory_pid=''; "
             "kill -INT \"$sniff_pid\" 2>/dev/null || true; "
-            "wait \"$sniff_pid\"; sniff_rc=$?; "
-            "echo FACTORY_EXIT=$factory_rc SNIFFER_EXIT=$sniff_rc; "
-            "cat .factory_feedback.log; "
+            "wait \"$sniff_pid\" 2>/dev/null; sniff_rc=$?; sniff_pid=''; "
+            "echo SAFE_ORIGINAL_FACTORY_EXIT=$factory_rc "
+            "SAFE_ORIGINAL_SNIFFER_EXIT=$sniff_rc; "
+            "echo SAFE_ORIGINAL_FACTORY_LOG_BEGIN; cat .factory_output.log; "
+            "echo SAFE_ORIGINAL_FACTORY_LOG_END; "
+            "echo SAFE_ORIGINAL_FEEDBACK_LOG_BEGIN; cat .factory_feedback.log; "
+            "echo SAFE_ORIGINAL_FEEDBACK_LOG_END; "
             "exit 0"
         )
         command = "sh -lc " + shlex.quote(
@@ -1075,33 +1608,382 @@ class RobotConnection:
             self._exclusive_control = False
         self._stop_requested.clear()
         self._append_log(
-            f"[运行] 原厂隔离测试已启动：腿 {','.join(map(str, legs))}；"
-            f"关节 {','.join(map(str, joints))}；循环 {int(values['count'])} 次；"
-            "J1=单侧展开回摆，J4=速度正反转"
-            + ("；J2/J3已自动联动" if values["j23_coupled"] else "")
+            f"[运行] 原厂低速单腿轨迹已启动：腿 {','.join(map(str, legs))}；"
+            f"UI=J1入口但实机关节映射待确认；{seconds:g} 秒；"
+            f"{safe_frequency:g} Hz；"
+            "kp/kd=200/10；位置 0.023～0.323 rad（指令跨度 0.30 rad）；"
+            "原程序输出和反馈抓包均保留"
         )
         threading.Thread(
             target=self._read_factory_output,
-            args=(channel,),
+            args=(channel, {(int(leg), 1) for leg in legs}, True),
             daemon=True,
         ).start()
 
-    def _read_factory_output(self, channel: paramiko.Channel) -> None:
+    def start_factory_motion(
+        self,
+        remote_dir: str,
+        legs: list[int] | tuple[int, ...],
+        joints: list[int] | tuple[int, ...],
+        parameters: dict[str, Any],
+        sudo_password: str,
+    ) -> None:
+        """Run isolated J1, coupled J2/J3, and J4 profiles."""
+        remote_dir = _remote_dir(remote_dir)
+        if self.running:
+            raise RobotError("测试已经在运行")
+        if self.connected:
+            profile = self._compatibility_profile
+            if (
+                profile is None
+                or not profile.motion_allowed
+                or profile.selected_motion_route != FACTORY_ECAN_ROUTE
+            ):
+                reason = (
+                    profile.block_reason
+                    if profile is not None
+                    else "尚未生成CompatibilityProfile"
+                )
+                raise RobotError(
+                    "底层厂家发送入口已由CompatibilityProfile闭锁，"
+                    "任何页面均不得绕过："
+                    + reason
+                )
+        if self._deployed_dir != remote_dir:
+            raise RobotError("原厂隔离控制器尚未部署")
+        selected_joints = tuple(sorted(set(int(value) for value in joints)))
+        if 2 in selected_joints and 3 not in selected_joints:
+            raise RobotError(
+                "J2单轴映射正在修复；主程序当前只允许J2与J3成对运行，"
+                "不能把尚未稳定复现的J2单轴路径当作已接入"
+            )
+        values = build_factory_motion_settings(legs, joints, parameters)
+        seconds = float(values["seconds"])
+        # Feedback readiness now fails closed inside the isolator after eight
+        # seconds.  Keep only a bounded vendor-countdown/cleanup allowance;
+        # the old 60/90-second waits amplified driver retry and journal load
+        # when a sleeping robot supplied no joint frames.
+        command_timeout = int(math.ceil(seconds)) + 25
+        sniff_timeout = command_timeout + 2
+        remote_binary = f"{remote_dir}/swing_leg_run"
+        remote_isolator = f"{remote_dir}/libcd1_factory_joint_isolator.so"
+        remote_sniffer = f"{remote_dir}/cd1_feedback_sniffer"
+        sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
+        runtime_lock = "/run/lock/cd1-motion.lock"
+        runtime_feedback = "/dev/shm/cd1_joint_feedback_v1"
+        exclusive_ready = "/tmp/cd1_factory_isolator.ready"
+        exclusive_go = "/tmp/cd1_factory_isolator.go"
+
+        root_script = (
+            f"set -u; cd -- {shlex.quote(remote_dir)}; "
+            f"exec 9<> {shlex.quote(runtime_lock)}; "
+            "if ! flock -n 9; then "
+            "echo MOTION_LOCK_REFUSED owner=another_test; exit 22; fi; "
+            "test \"$(systemctl is-active motion_master.service)\" = active; "
+            "test \"$(systemctl is-active robot_server.service)\" = active; "
+            "ip -brief link show eth1 | grep -q LOWER_UP; "
+            "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
+            "test -z \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' "
+            "2>/dev/null)\"; "
+            "load1=$(cut -d' ' -f1 /proc/loadavg); cpus=$(nproc); "
+            "cpu_idle=$(vmstat 1 2 | tail -1 | awk '{print $15}'); "
+            "available=$(awk '/MemAvailable:/{print int($2/1024)}' "
+            "/proc/meminfo); "
+            "if ! awk -v idle=\"$cpu_idle\" "
+            "'BEGIN { exit !(idle >= 25.0) }'; then "
+            "echo RESOURCE_GUARD_REFUSED load1=$load1 cpus=$cpus "
+            "cpu_idle=$cpu_idle; exit 23; fi; "
+            "if test \"$available\" -lt 2048; then "
+            "echo MEMORY_GUARD_REFUSED available_mb=$available; exit 24; fi; "
+            "last_critical=$(journalctl -b -u motion_master.service "
+            "-u robot_server.service --since '-5 min' --no-pager "
+            "2>/dev/null | "
+            "grep -Ea 'Critical errors detected|All critical errors resolved' "
+            "| tail -1 || true); "
+            "case \"$last_critical\" in "
+            "*'Critical errors detected'*) "
+            "echo HARDWARE_GUARD_REFUSED reason=critical_error; exit 27;; esac; "
+            "cleanup() { "
+            "rc=$?; "
+            "if test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" != active; then "
+            "systemctl start motion_master.service 2>/dev/null || true; "
+            "echo EXCLUSIVE_CONTROL_RESTORED motion_master=started; fi; "
+            "if test -n \"${sniff_pid:-}\"; then "
+            "kill -INT \"$sniff_pid\" 2>/dev/null || true; "
+            "wait \"$sniff_pid\" 2>/dev/null || true; fi; "
+            f"rm -f {shlex.quote(runtime_feedback)} "
+            f"{shlex.quote(exclusive_ready)} {shlex.quote(exclusive_go)}; "
+            "echo NO_DEPLOY_RUNTIME_CLEAN rc=$rc persistent_write=0; "
+            "}; "
+            "trap cleanup EXIT INT TERM; "
+            f"rm -f {shlex.quote(runtime_feedback)} "
+            f"{shlex.quote(exclusive_ready)} {shlex.quote(exclusive_go)}; "
+            f"timeout --signal=INT --kill-after=3s {sniff_timeout}s "
+            f"{shlex.quote(remote_sniffer)} --sniff {sniff_timeout - 1} "
+            "& sniff_pid=$!; "
+            "sleep 0.5; "
+            "( gate_deadline=$(( $(date +%s) + 15 )); "
+            f"while test ! -e {shlex.quote(exclusive_ready)} "
+            "&& test \"$(date +%s)\" -lt \"$gate_deadline\"; do "
+            "sleep 0.02; done; "
+            f"test -e {shlex.quote(exclusive_ready)} || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=ready_timeout; exit 41; }; "
+            "systemctl stop motion_master.service; "
+            "test \"$(systemctl is-active motion_master.service "
+            "2>/dev/null || true)\" != active || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=motion_master_stop; exit 43; }; "
+            "test \"$(systemctl is-active robot_server.service)\" = active || "
+            "{ echo EXCLUSIVE_GATE_SUPERVISOR_FAILED "
+            "stage=robot_server; exit 44; }; "
+            f"touch {shlex.quote(exclusive_go)}; "
+            "echo EXCLUSIVE_CONTROL_READY motion_master=stopped "
+            "robot_server=active "
+            ") & gate_pid=$!; "
+            "set +e; "
+            f"timeout --signal=INT --kill-after=4s {command_timeout}s "
+            "env "
+            f"LD_PRELOAD={shlex.quote(remote_isolator)} "
+            "CD1_REQUIRE_EXCLUSIVE_GATE=1 "
+            "CD1_REPLAY_HANDSHAKE_AFTER_GATE=1 "
+            "CD1_RAW_FEEDBACK_FALLBACK=1 "
+            "CD1_FEEDBACK_READY_TIMEOUT=8 "
+            f"CD1_LEGS_MASK={int(values['legs_mask'])} "
+            f"CD1_JOINTS_MASK={int(values['joints_mask'])} "
+            f"CD1_TARGET_JOINT={int(values['target_joint'])} "
+            f"CD1_HOLD_SELECTED_LEG_COMPANIONS={int(values['hold_selected_leg_companions'])} "
+            f"CD1_PRESERVE_UNSELECTED_CONTROL_CODES={int(values['preserve_unselected_control_codes'])} "
+            f"CD1_ACTIVE_COMMAND_BURST={int(values['active_command_burst'])} "
+            f"CD1_TEST_SECONDS={seconds:.3f} "
+            f"CD1_POSITION_AMPLITUDE={float(values['amplitude']):.3f} "
+            f"CD1_POSITION_FREQUENCY={float(values['frequency']):.3f} "
+            f"CD1_TRAJECTORY_BLEND_SECONDS={float(values['trajectory_blend_seconds']):.3f} "
+            f"CD1_FACTORY_J23_RANGE_SCALE={float(values['factory_j23_range_scale']):.3f} "
+            f"CD1_BODY_KP={int(values['joint1_kp'])} "
+            f"CD1_BODY_KD={int(values['joint1_kd'])} "
+            "CD1_BODY_TORQUE_FF=0 "
+            f"CD1_J23_KP={int(values['joint23_kp'])} "
+            f"CD1_J23_KD={int(values['joint23_kd'])} "
+            f"CD1_WHEEL_SPEED={float(values['wheel_speed']):.3f} "
+            f"CD1_WHEEL_KD={int(values['wheel_kd'])} "
+            f"CD1_WHEEL_SYNC={int(values['wheel_sync_enabled'])} "
+            f"CD1_WHEEL_KD_LEG1={int(values['wheel_kd_leg1'])} "
+            f"CD1_WHEEL_KD_LEG2={int(values['wheel_kd_leg2'])} "
+            f"CD1_WHEEL_KD_LEG3={int(values['wheel_kd_leg3'])} "
+            f"CD1_WHEEL_KD_LEG4={int(values['wheel_kd_leg4'])} "
+            f"CD1_WHEEL_KD_RAMP={int(values['wheel_kd_ramp_enabled'])} "
+            f"CD1_WHEEL_KD_RAMP_START={int(values['wheel_kd_ramp_start'])} "
+            f"CD1_WHEEL_KD_RAMP_END={int(values['wheel_kd_ramp_end'])} "
+            f"CD1_WHEEL_SPEED_RAMP={int(values['wheel_speed_ramp_enabled'])} "
+            f"CD1_WHEEL_SPEED_RAMP_START={float(values['wheel_speed_ramp_start']):.3f} "
+            f"CD1_WHEEL_SPEED_RAMP_END={float(values['wheel_speed_ramp_end']):.3f} "
+            f"CD1_WHEEL_PULSE={int(values['wheel_pulse_enabled'])} "
+            f"CD1_WHEEL_PULSE_PERIOD={float(values['wheel_pulse_period']):.3f} "
+            f"CD1_WHEEL_PULSE_DUTY={float(values['wheel_pulse_duty']):.3f} "
+            f"CD1_WHEEL_POSITION_SERVO={int(values['wheel_position_servo_enabled'])} "
+            f"CD1_WHEEL_POSITION_KP_LEG1={int(values['wheel_position_kp_leg1'])} "
+            f"CD1_WHEEL_POSITION_KP_LEG2={int(values['wheel_position_kp_leg2'])} "
+            f"CD1_WHEEL_POSITION_KP_LEG3={int(values['wheel_position_kp_leg3'])} "
+            f"CD1_WHEEL_POSITION_KP_LEG4={int(values['wheel_position_kp_leg4'])} "
+            f"CD1_WHEEL_POSITION_KD={int(values['wheel_position_kd'])} "
+            f"CD1_WHEEL_POSITION_MAX_ERROR={float(values['wheel_position_max_error']):.4f} "
+            f"CD1_WHEEL_POSITION_OVERSPEED={float(values['wheel_position_overspeed']):.3f} "
+            f"CD1_WHEEL_POSITION_FEEDBACK_TIMEOUT={float(values['wheel_position_feedback_timeout']):.3f} "
+            f"CD1_WHEEL_ALTERNATE={int(values['wheel_alternate'])} "
+            f"CD1_LIMIT_BOUNCE={int(values['limit_bounce'])} "
+            f"CD1_LIMIT_SPEED={float(values['limit_speed']):.3f} "
+            f"CD1_J1_LIMIT_SPEED={float(values['joint1_limit_speed']):.3f} "
+            f"CD1_J1_LIMIT_MAX_TRAVEL={float(values['joint1_limit_max_travel']):.3f} "
+            f"CD1_J23_LIMIT_MAX_TRAVEL={float(values['joint23_limit_max_travel']):.3f} "
+            f"CD1_LIMIT_ARM_DELAY={float(values['limit_arm_delay']):.3f} "
+            f"CD1_LIMIT_APPROACH_SECONDS={float(values['limit_approach_seconds']):.3f} "
+            f"CD1_START_REVERSE={int(values['start_reverse'])} "
+            f"CD1_J1_ONE_SIDED={int(values['j1_one_sided'])} "
+            f"CD1_POSITION_CENTER_SHIFT={float(values['position_center_shift']):.3f} "
+            f"CD1_USE_FEEDBACK_CENTER={int(values['use_feedback_center'])} "
+            f"CD1_USE_FACTORY_TRAJECTORY={int(values['use_factory_trajectory'])} "
+            f"CD1_USE_FACTORY_J23={int(values['use_factory_j23'])} "
+            f"CD1_J23_RETURN_ON_STALL={int(values['j23_return_on_stall'])} "
+            f"CD1_TORQUE_GUARD={int(values['torque_guard'])} "
+            f"CD1_TORQUE_GUARD_ARM_SECONDS={float(values['torque_guard_arm_seconds']):.3f} "
+            f"CD1_TORQUE_GUARD_SOFT_NM={float(values['torque_guard_soft_nm']):.3f} "
+            f"CD1_TORQUE_GUARD_HARD_NM={float(values['torque_guard_hard_nm']):.3f} "
+            f"CD1_TORQUE_GUARD_SOFT_SAMPLES={int(values['torque_guard_soft_samples'])} "
+            f"CD1_TORQUE_GUARD_RELEASE_NM={float(values['torque_guard_release_nm']):.3f} "
+            f"CD1_TORQUE_GUARD_BACKOFF_SPEED={float(values['torque_guard_backoff_speed']):.3f} "
+            f"CD1_TORQUE_GUARD_BACKOFF_DISTANCE={float(values['torque_guard_backoff_distance']):.3f} "
+            f"CD1_TORQUE_GUARD_BACKOFF_TIMEOUT={float(values['torque_guard_backoff_timeout']):.3f} "
+            f"CD1_TORQUE_GUARD_FEEDBACK_TIMEOUT={float(values['torque_guard_feedback_timeout']):.3f} "
+            f"CD1_CALIBRATED_SAFE_RANGES={int(values['calibrated_safe_ranges'])} "
+            f"CD1_J1_SAFE_ACTUAL_MIN={float(values['j1_safe_actual_min']):.6f} "
+            f"CD1_J1_SAFE_ACTUAL_MAX={float(values['j1_safe_actual_max']):.6f} "
+            f"CD1_J1_SAFE_COMMAND_MIN={float(values['j1_safe_command_min']):.6f} "
+            f"CD1_J1_SAFE_COMMAND_MAX={float(values['j1_safe_command_max']):.6f} "
+            f"CD1_J2_SAFE_ACTUAL_MIN={float(values['j2_safe_actual_min']):.6f} "
+            f"CD1_J2_SAFE_ACTUAL_MAX={float(values['j2_safe_actual_max']):.6f} "
+            f"CD1_J2_SAFE_COMMAND_MIN={float(values['j2_safe_command_min']):.6f} "
+            f"CD1_J2_SAFE_COMMAND_MAX={float(values['j2_safe_command_max']):.6f} "
+            f"CD1_J3_SAFE_ACTUAL_MIN={float(values['j3_safe_actual_min']):.6f} "
+            f"CD1_J3_SAFE_ACTUAL_MAX={float(values['j3_safe_actual_max']):.6f} "
+            f"CD1_J3_SAFE_COMMAND_MIN={float(values['j3_safe_command_min']):.6f} "
+            f"CD1_J3_SAFE_COMMAND_MAX={float(values['j3_safe_command_max']):.6f} "
+            f"{shlex.quote(remote_binary)}; "
+            "factory_rc=$?; "
+            "set -e; "
+            "gate_rc=0; wait \"$gate_pid\" || gate_rc=$?; "
+            "echo EXCLUSIVE_GATE_SUPERVISOR_EXIT=$gate_rc; "
+            "echo FACTORY_EXIT=$factory_rc; "
+            "test \"$gate_rc\" -eq 0 || exit \"$gate_rc\"; "
+            "exit \"$factory_rc\""
+        )
+        command = "sh -lc " + shlex.quote(
+            f"exec {sudo_runner} sh -c {shlex.quote(root_script)}"
+        )
+        channel = self._transport().open_session(timeout=15)
+        channel.exec_command(command)
+        if sudo_password:
+            channel.sendall((sudo_password + "\n").encode("utf-8"))
+        channel.shutdown_write()
+        with self._lock:
+            self._run_channel = channel
+            self._running = True
+            self._run_exit_code = None
+            self._exclusive_control = True
+        self._stop_requested.clear()
+        self._append_log(
+            f"[运行] 保护隔离路径：腿 {','.join(map(str, legs))}；"
+            f"关节 {','.join(map(str, joints))}；{seconds:g} 秒；"
+            f"腿部速度={float(values['frequency']):g}Hz；"
+            "J1=反馈起点/1000/50/单侧0.25rad；"
+            f"J2/J3=厂家成对轨迹/{int(values['joint23_kp'])}/"
+            f"{int(values['joint23_kd'])}/行程比例"
+            f"{float(values['factory_j23_range_scale']):g}；"
+            + (
+                "J3单轴时J2主动保持；"
+                if int(values["hold_selected_leg_companions"])
+                else ""
+            )
+            + f"扭矩保护={float(values['torque_guard_soft_nm']):g}/"
+            f"{float(values['torque_guard_hard_nm']):g}N·m并立即反向卸载；"
+            + (
+                "J4=反馈限速位置斜坡"
+                if int(values["wheel_position_servo_enabled"])
+                else "J4=旧control60诊断"
+            )
+            + f"/共同目标{float(values['wheel_speed']):g}rad/s"
+            + (
+                f"/逐轮位置P={int(values['wheel_position_kp_leg1'])},"
+                f"{int(values['wheel_position_kp_leg2'])},"
+                f"{int(values['wheel_position_kp_leg3'])},"
+                f"{int(values['wheel_position_kp_leg4'])}"
+                if int(values["wheel_position_servo_enabled"])
+                else (
+                    f"/逐轮Kd={int(values['wheel_kd_leg1'])},"
+                    f"{int(values['wheel_kd_leg2'])},"
+                    f"{int(values['wheel_kd_leg3'])},"
+                    f"{int(values['wheel_kd_leg4'])}"
+                    if int(values["wheel_sync_enabled"])
+                    else f"/Kd={int(values['wheel_kd'])}"
+                )
+            )
+        )
+        threading.Thread(
+            target=self._read_factory_output,
+            args=(
+                channel,
+                {
+                    (int(leg), int(joint))
+                    for leg in legs
+                    for joint in joints
+                },
+                True,
+            ),
+            daemon=True,
+        ).start()
+
+    def _read_factory_output(
+        self,
+        channel: paramiko.Channel,
+        target_joints: set[tuple[int, int]] | None = None,
+        require_exclusive: bool = False,
+    ) -> None:
         stdout_pending = b""
         stderr_pending = b""
         reached_motion = False
         reached_end = False
+        exclusive_ready = False
+        exclusive_restored = False
+        exclusive_failed = False
+        torque_guard_contact = False
+        feedback_lost = False
+        max_target_range: float | None = None
+        max_target_torque: float | None = None
 
         def consume(data: bytes, pending: bytes, prefix: str = "") -> bytes:
             nonlocal reached_motion, reached_end
+            nonlocal exclusive_ready, exclusive_restored, exclusive_failed
+            nonlocal torque_guard_contact, feedback_lost
+            nonlocal max_target_range, max_target_torque
             merged = pending + data
             lines = merged.split(b"\n")
             for raw in lines[:-1]:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
-                if "ISOLATED_MOTION_BEGIN" in line:
+                if (
+                    "ISOLATED_MOTION_BEGIN" in line
+                    or "SAFE_ORIGINAL_MOTION_BEGIN" in line
+                ):
                     reached_motion = True
-                if "ISOLATED_MOTION_END" in line:
+                if (
+                    "ISOLATED_MOTION_END" in line
+                    or "SAFE_ORIGINAL_MOTION_END" in line
+                ):
                     reached_end = True
+                if (
+                    "EXCLUSIVE_CONTROL_READY motion_master=paused" in line
+                    or "EXCLUSIVE_CONTROL_READY motion_master=stopped" in line
+                    or "SAFE_ORIGINAL_EXCLUSIVE motion_master=inactive" in line
+                ):
+                    exclusive_ready = True
+                if (
+                    "EXCLUSIVE_CONTROL_RESTORED motion_master=continued" in line
+                    or "EXCLUSIVE_CONTROL_RESTORED motion_master=started" in line
+                    or "SAFE_ORIGINAL_CONTROL_RESTORED motion_master=active" in line
+                ):
+                    exclusive_restored = True
+                if (
+                    "EXCLUSIVE_GATE_FAILED" in line
+                    or "EXCLUSIVE_GATE_SUPERVISOR_FAILED" in line
+                    or "SAFE_ORIGINAL_FAILED" in line
+                ):
+                    exclusive_failed = True
+                if "TORQUE_LIMIT_CONTACT" in line:
+                    torque_guard_contact = True
+                if (
+                    "TORQUE_GUARD_FEEDBACK_LOST" in line
+                    or "ISOLATOR_FEEDBACK_READY_TIMEOUT" in line
+                ):
+                    feedback_lost = True
+                feedback = re.search(
+                    r"SNIFF_RESULT leg=(\d+) joint=(\d+).*?"
+                    r"range=([0-9]+(?:\.[0-9]+)?).*?"
+                    r"torque_abs_max=([0-9]+(?:\.[0-9]+)?)",
+                    line,
+                )
+                if feedback:
+                    key = (int(feedback.group(1)), int(feedback.group(2)))
+                    if target_joints is None or key in target_joints:
+                        travel = float(feedback.group(3))
+                        torque = float(feedback.group(4))
+                        max_target_range = max(
+                            travel,
+                            max_target_range if max_target_range is not None else travel,
+                        )
+                        max_target_torque = max(
+                            torque,
+                            max_target_torque if max_target_torque is not None else torque,
+                        )
                 self._append_log(prefix + line)
             return lines[-1]
 
@@ -1125,18 +2007,59 @@ class RobotConnection:
             if stderr_pending:
                 consume(stderr_pending + b"\n", b"", "[stderr] ")
             code = channel.recv_exit_status()
-            if code == 0 and reached_motion and reached_end:
-                self._append_log("[结果] 所选关节循环完成")
+            exclusive_ok = (
+                not require_exclusive
+                or (exclusive_ready and exclusive_restored)
+            )
+            if (
+                code == 0
+                and reached_motion
+                and reached_end
+                and exclusive_ok
+                and not exclusive_failed
+            ):
+                if feedback_lost:
+                    self._append_log(
+                        "[结果] 实时阻力反馈中断，控制器已立即转为被动；"
+                        "本轮不判定动作或限位"
+                    )
+                elif torque_guard_contact:
+                    self._append_log(
+                        "[结果] 阻力保护已触发并完成反向卸载；"
+                        "该事件可能是机械限位或外部障碍，须结合速度与现场观察确认"
+                    )
+                elif max_target_range is None or max_target_torque is None:
+                    self._append_log(
+                        "[结果] 没有取得目标关节的有效位移/扭矩数据，不能判定跑通"
+                    )
+                elif max_target_range < 0.1:
+                    self._append_log(
+                        f"[结果] 没有跑起来：目标关节位移 "
+                        f"{max_target_range:.6f} rad < 0.1 rad；"
+                        f"最大反馈扭矩 {max_target_torque:.6f} N·m"
+                    )
+                elif max_target_range < 0.3:
+                    self._append_log(
+                        f"[结果] 已有可见动作但不算跑通：目标关节位移 "
+                        f"{max_target_range:.6f} rad，未达到 0.3 rad；"
+                        f"最大反馈扭矩 {max_target_torque:.6f} N·m"
+                    )
+                else:
+                    self._append_log(
+                        f"[结果] 目标关节位移达到 {max_target_range:.6f} rad，"
+                        f"最大反馈扭矩 {max_target_torque:.6f} N·m；"
+                        "已达到 0.3 rad 数据标准，仍需现场确认关节是否正确"
+                    )
             elif code == 0 and reached_motion:
                 self._append_log("[结果] 动作已启动，但在完成前结束")
             else:
                 self._append_log(
-                    f"[结果] 原厂隔离控制器退出，exit={code}，"
+                    f"[结果] 原厂安全控制器退出，exit={code}，"
                     f"motion={int(reached_motion)}"
                 )
         except Exception as exc:
             code = -1
-            self._append_log(f"[运行] 原厂隔离日志通道中断: {exc}")
+            self._append_log(f"[运行] 原厂安全路径日志通道中断: {exc}")
         finally:
             self._stop_requested.set()
             channel.close()
@@ -1584,18 +2507,28 @@ class RobotConnection:
             "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; "
             "for pid in $(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null || true); do "
             "sudo -n kill -TERM \"$pid\" 2>/dev/null || true; done; "
+            "if test -r /tmp/cd1_factory_motion_master.paused.pid; then "
+            "motion_pid=$(cat /tmp/cd1_factory_motion_master.paused.pid); "
+            "sudo -n kill -CONT \"$motion_pid\" 2>/dev/null || true; fi; "
+            "sudo -n rm -f /tmp/cd1_factory_isolator.ready "
+            "/tmp/cd1_factory_isolator.go "
+            "/tmp/cd1_factory_motion_master.paused.pid; "
             "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
             "test -z \"$(pgrep -f '^python3 -u .*/cd1_joint_motion_test.txt ' 2>/dev/null)\"; "
             "test -z \"$(pgrep -f '[c]d1_cycle_controller --cycle' 2>/dev/null)\"; "
             "test -z \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null)\"; "
             "echo '测试进程已停止'; else echo '进程已不在运行'; fi; "
-            f"sudo -n rm -f -- {shlex.quote(remote_dir + '/.swing_leg_run.pid')} "
-            f"{shlex.quote(remote_dir + '/.cd1_cycle_controller.pid')}"
+            "sudo -n systemctl start robot_server.service motion_master.service; "
+            "i=0; while test -z \"$(pgrep -x motion_master 2>/dev/null)\" "
+            "&& test $i -lt 30; do sleep 1; i=$((i+1)); done; "
+            "test -n \"$(pgrep -x motion_master 2>/dev/null)\"; "
+            "test \"$(systemctl is-active motion_master.service)\" = active; "
+            "test \"$(systemctl is-active robot_server.service)\" = active"
         )
         self._stop_requested.set()
         code, output = self._run(
             script,
-            timeout=20,
+            timeout=45,
             stdin_text=(sudo_password + "\n") if sudo_password else "",
         )
         if code not in (0,):

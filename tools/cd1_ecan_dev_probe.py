@@ -13,6 +13,12 @@ from tools.remote_cd1_motion_probe import connect, run_command
 
 COMMANDS = (
     (
+        "MOTOR_ENABLE_DISASM",
+        "b=/opt/robot/lib/libecanmaster.so; "
+        "objdump -d -C --no-show-raw-insn "
+        "--start-address=0x1ed80 --stop-address=0x1f390 $b",
+    ),
+    (
         "APP_SYMBOLS",
         "b=/home/user/swing-leg-test-direct/swing_leg_run; "
         "nm -C -n $b | grep -E ' (main|ECANDeviceInit|handleMotorData|jointMask|jointIds|joint_unit|ecanMotor|motor)($|\\()'",

@@ -189,7 +189,14 @@ def restore_services(
 
 
 def move_leg1_joint1(
-    client: paramiko.SSHClient, profile: dict[str, object]
+    client: paramiko.SSHClient,
+    profile: dict[str, object],
+    *,
+    max_travel: float = 0.080,
+    frequency: float = 0.10,
+    kp: int = 200,
+    kd: int = 12,
+    torque_limit: float = 6.0,
 ) -> str:
     ready_script = (
         "test \"$(systemctl is-active robot_server.service)\" = active; "
@@ -205,10 +212,11 @@ def move_leg1_joint1(
     move_script = (
         "sudo -n timeout --signal=INT --kill-after=3s 32s "
         + shlex.quote(REMOTE_BINARY)
-        + " --cycle --legs 1 --joints 1 --count 2 "
-        "--max-travel 0.030 --frequency 0.20 --kp 80 --kd 4 "
-        "--torque-limit 3.0 --stall-velocity 0.02 "
-        "--tracking-error 0.006 --backoff 0.004 "
+        + " --cycle --legs 1 --joints 1 --count 1 "
+        f"--max-travel {max_travel:.3f} --frequency {frequency:.3f} "
+        f"--kp {kp} --kd {kd} "
+        f"--torque-limit {torque_limit:.3f} --stall-velocity 0.02 "
+        "--tracking-error 0.010 --backoff 0.008 "
         "--wheel-speed 0.25 --wheel-kd 1 --wheel-torque-limit 2.0 "
         "--feedback-timeout 0.50"
     )

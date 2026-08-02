@@ -27,7 +27,6 @@ constexpr double kLoopSeconds = 0.005;
 constexpr int kContactSamples = 10;
 constexpr int kContactArmSamples = 60;
 constexpr int kSearchReverseSamples = 2400;
-constexpr double kCd1FactorySearchSpeed = 1.0;
 constexpr std::array<float, kJointCount> kCd1FactoryTorques{
     -1.2F, -2.5F, -2.5F, 0.0F,
      2.0F,  2.5F,  2.5F, 0.0F,
@@ -495,8 +494,12 @@ int run_cycle_session(const CycleOptions& options) {
     auto next_tick = last_feedback;
     auto next_live_log = last_feedback;
     bool waiting_for_feedback = false;
+    // A symmetric triangle wave with peak travel ``max_travel`` has a
+    // constant slope of 4 * amplitude * frequency.  Using the configured
+    // frequency here keeps the direct-controller probe bounded and avoids the
+    // former hard-coded 1 rad/s search ramp.
     const float body_step = static_cast<float>(
-        kCd1FactorySearchSpeed * kLoopSeconds);
+        4.0 * options.max_travel * options.frequency * kLoopSeconds);
     while (!g_stop_requested.load() && !all_axes_finished(axes)) {
         const auto now = std::chrono::steady_clock::now();
         const bool got_feedback = receive_latest_feedback(socket, feedback, 2);
@@ -591,12 +594,21 @@ int run_cycle_session(const CycleOptions& options) {
             if (got_feedback) {
                 ++state.phase_samples;
             }
-            state.target += static_cast<float>(state.direction) * body_step;
+            const float soft_limit =
+                state.direction > 0 ? state.upper : state.lower;
+            state.target = move_toward(
+                state.target,
+                soft_limit,
+                body_step);
+            const bool reached_soft_limit =
+                std::abs(state.target - soft_limit) <=
+                std::max(1.0e-6F, body_step * 0.25F);
             const bool contact_armed =
                 state.phase_samples >= kContactArmSamples;
             const bool contact =
                 contact_armed &&
-                std::abs(actual.torque) >= factory_torque * 0.80 &&
+                std::abs(actual.torque) >=
+                    std::min(factory_torque * 0.80, options.torque_limit) &&
                 std::abs(actual.velocity) <=
                     std::max(0.06, options.stall_velocity) &&
                 std::abs(state.target - actual.position) >=
@@ -605,6 +617,8 @@ int run_cycle_session(const CycleOptions& options) {
                 got_feedback && contact ? state.contact_samples + 1 : 0;
             if (state.contact_samples >= kContactSamples) {
                 note_body_reversal(index, state, actual, options, true);
+            } else if (reached_soft_limit) {
+                note_body_reversal(index, state, actual, options, false);
             } else if (state.phase_samples >= kSearchReverseSamples) {
                 state.direction = -state.direction;
                 state.phase_samples = 0;
@@ -620,15 +634,12 @@ int run_cycle_session(const CycleOptions& options) {
             const double gain_ramp = std::min(
                 1.0,
                 std::chrono::duration<double>(now - motion_started).count());
-            const int joint = static_cast<int>(index % 4) + 1;
-            const int factory_kp = joint == 1 ? 180 : 140;
-            const int factory_kd = joint == 1 ? 2 : 6;
             command.position = state.target;
             command.velocity = 0.0F;
             command.torque = 0.0F;
             command.kp = static_cast<std::int16_t>(
-                std::lround(gain_ramp * factory_kp));
-            command.kd = static_cast<std::int16_t>(factory_kd);
+                std::lround(gain_ramp * options.kp));
+            command.kd = static_cast<std::int16_t>(options.kd);
             command.control = 4;
         }
 

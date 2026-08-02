@@ -2,6 +2,6 @@ kp=80.0
 kd=4.0
 kp1=0.0
 kd1=0.0
-swing_freq=0.5
+swing_freq=0.1
 hipx_pos_list=0,-0.174,-0.174,0,0.124,0.124
 enable_legs_mask=0x1

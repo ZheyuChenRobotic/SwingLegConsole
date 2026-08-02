@@ -63,13 +63,44 @@ def run_command(
     stdin_text: str = "",
 ) -> tuple[int, str]:
     stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+    channel = stdout.channel
+    channel.settimeout(timeout)
     if stdin_text:
         stdin.write(stdin_text)
         stdin.flush()
     stdin.channel.shutdown_write()
-    code = stdout.channel.recv_exit_status()
-    output = stdout.read() + stderr.read()
-    return code, output.decode("utf-8", errors="replace").strip()
+    stdout_buffer = bytearray()
+    stderr_buffer = bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if channel.recv_ready():
+                stdout_buffer.extend(channel.recv(65536))
+            if channel.recv_stderr_ready():
+                stderr_buffer.extend(channel.recv_stderr(65536))
+            if (
+                channel.exit_status_ready()
+                and not channel.recv_ready()
+                and not channel.recv_stderr_ready()
+            ):
+                break
+            if time.monotonic() >= deadline:
+                partial = (stdout_buffer + stderr_buffer).decode(
+                    "utf-8",
+                    errors="replace",
+                )
+                raise TimeoutError(
+                    f"remote command timed out after {timeout:.1f}s\n{partial}"
+                )
+            time.sleep(0.02)
+        code = channel.recv_exit_status()
+    finally:
+        channel.close()
+    output = (stdout_buffer + stderr_buffer).decode(
+        "utf-8",
+        errors="replace",
+    )
+    return code, output.strip()
 
 
 def sudo_script(

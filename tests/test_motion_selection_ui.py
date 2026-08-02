@@ -4,6 +4,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -38,82 +40,89 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window.close()
         self.temp_dir.cleanup()
 
-    def test_single_leg_joint_mode_allows_multiple_joints(self) -> None:
+    def test_single_leg_can_select_one_or_multiple_joints_directly(self) -> None:
         self.assertFalse(self.window.joint_choice_panel.isHidden())
-        self.assertTrue(self.window.leg_buttons[1].isChecked())
-        self.assertTrue(self.window.joint_buttons[3].isChecked())
-        self.window.joint_buttons[1].setChecked(True)
+        self.assertEqual(self.window._selected_legs(), [1])
+        self.assertEqual(self.window._selected_joints(), [1])
+
+        self.window.joint_buttons[2].click()
+        self.window.joint_buttons[3].click()
         self.app.processEvents()
+
         self.assertTrue(all(button.isEnabled() for button in self.window.joint_buttons))
-        self.assertEqual(self.window._selected_legs(), [2])
-        self.assertEqual(self.window._selected_joints(), [2, 4])
-        self.assertIn("关节4", self.window.motion_summary.text())
+        self.assertEqual(self.window.motion_mode_combo.currentData(), "multi_joint")
+        self.assertEqual(self.window._selected_legs(), [1])
+        self.assertEqual(self.window._selected_joints(), [1, 3, 4])
+        self.assertIn("腿1", self.window.motion_summary.text())
+        self.assertIn("关节3", self.window.motion_summary.text())
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
-    def test_only_three_simple_motion_modes_are_shown(self) -> None:
-        modes = [
-            (
-                self.window.motion_mode_combo.itemText(index),
-                self.window.motion_mode_combo.itemData(index),
-            )
-            for index in range(self.window.motion_mode_combo.count())
-        ]
-        self.assertEqual(
-            modes,
-            [
-                ("单腿关节活动", "single_joint"),
-                ("多关节活动", "multi_joint"),
-                ("多腿活动", "multi_leg"),
-            ],
-        )
-
-    def test_multiple_legs_select_all_four_joints(self) -> None:
-        self.window.motion_mode_combo.setCurrentIndex(
-            self.window.motion_mode_combo.findData("multi_leg")
-        )
+    def test_second_leg_keeps_both_legs_and_forces_all_joints(self) -> None:
+        self.window.leg_buttons[1].click()
         self.app.processEvents()
+
         self.assertFalse(self.window.joint_choice_panel.isHidden())
         self.assertIn("多腿活动", self.window.motion_summary.text())
-        self.assertGreaterEqual(len(self.window._selected_legs()), 2)
+        self.assertEqual(self.window._selected_legs(), [1, 2])
         self.assertEqual(self.window._selected_joints(), [1, 2, 3, 4])
+        self.assertEqual(self.window.motion_mode_combo.currentData(), "multi_leg")
+        self.assertTrue(all(not button.isEnabled() for button in self.window.joint_buttons))
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
-    def test_multi_joint_allows_multiple_legs_and_then_defaults_all_joints(self) -> None:
-        self.window.motion_mode_combo.setCurrentIndex(
-            self.window.motion_mode_combo.findData("multi_joint")
-        )
-        self.window.leg_buttons[2].setChecked(True)
+    def test_returning_to_one_leg_restores_free_joint_selection(self) -> None:
+        self.window.leg_buttons[1].click()
+        self.window.leg_buttons[0].click()
         self.app.processEvents()
-        self.assertFalse(self.window.joint_choice_panel.isHidden())
-        self.assertFalse(self.window._has_unsupported_joint_selection())
-        self.assertIn("多关节活动", self.window.motion_summary.text())
-        self.assertEqual(self.window._selected_legs(), [2, 3])
-        self.assertEqual(self.window._selected_joints(), [1, 2, 3, 4])
+
+        self.assertEqual(self.window._selected_legs(), [2])
+        self.assertTrue(all(button.isEnabled() for button in self.window.joint_buttons))
+        self.window.joint_buttons[0].click()
+        self.window.joint_buttons[1].click()
+        self.window.joint_buttons[2].click()
+        self.app.processEvents()
+        self.assertEqual(self.window._selected_joints(), [4])
+        self.assertEqual(self.window.motion_mode_combo.currentData(), "single_joint")
+
+    def test_selection_changes_keep_a_read_only_verified_controller(self) -> None:
+        self.window.deployed = True
+        self.window.leg_buttons[1].click()
+        self.window.joint_buttons[2].click()
+        self.app.processEvents()
+
+        self.assertTrue(self.window.deployed)
 
     def test_joint_four_is_the_wheel_without_a_separate_mode(self) -> None:
-        self.window.joint_buttons[3].setChecked(True)
+        self.window.joint_buttons[3].click()
+        self.window.joint_buttons[0].click()
         self.app.processEvents()
         self.assertEqual(self.window._selected_joints(), [4])
         self.assertIn("轮", self.window.motion_summary.text())
-        self.assertEqual(self.window.motion_mode_combo.count(), 3)
+        self.assertTrue(self.window.motion_mode_combo.isHidden())
 
     def test_at_least_one_leg_and_joint_remain_selected(self) -> None:
-        self.window.leg_buttons[0].setChecked(False)
-        self.window.joint_buttons[0].setChecked(False)
-        self.window.joint_buttons[1].setChecked(False)
-        self.window.joint_buttons[2].setChecked(False)
-        self.window.joint_buttons[3].setChecked(False)
+        self.window.leg_buttons[0].click()
+        self.window.joint_buttons[0].click()
         self.app.processEvents()
-        self.assertTrue(any(button.isChecked() for button in self.window.leg_buttons))
-        self.assertTrue(any(button.isChecked() for button in self.window.joint_buttons))
+        self.assertEqual(self.window._selected_legs(), [1])
+        self.assertEqual(self.window._selected_joints(), [1])
 
     def test_leg_three_is_clickable_and_uses_feedback_guard(self) -> None:
         self.assertTrue(self.window.leg_buttons[2].isEnabled())
-        self.window.leg_buttons[0].setChecked(False)
-        self.window.leg_buttons[2].setChecked(True)
+        self.window.leg_buttons[2].click()
+        self.window.leg_buttons[0].click()
         self.app.processEvents()
-        self.assertTrue(self.window.leg_buttons[2].isChecked())
+        self.assertEqual(self.window._selected_legs(), [3])
         self.assertFalse(self.window._has_unsupported_joint_selection())
+
+    def test_leg_three_combination_requires_pc_calibration_profile(self) -> None:
+        self.window.leg_buttons[2].click()
+        self.window.leg_buttons[0].click()
+        self.window.joint_buttons[3].click()
+        self.app.processEvents()
+        self.assertEqual(self.window._selected_legs(), [3])
+        self.assertEqual(self.window._selected_joints(), [1, 2, 3])
+        self.assertIn("逐轴完成双侧校准", self.window._motion_block_reason())
+        self.assertIn("保护锁定", self.window.mode_notice.text())
 
     def test_run_card_has_no_checkbox_or_typed_confirmation(self) -> None:
         self.assertFalse(hasattr(self.window, "clearance_check"))
@@ -128,6 +137,32 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.assertIn("腿3 关节2", self.window.limit_status_label.text())
         self.assertIn("第1侧", self.window.limit_status_label.text())
+
+    def test_connected_wifi_entry_uses_profile_companion_for_temperature(self) -> None:
+        class RecordingPool:
+            worker = None
+
+            def start(self, worker) -> None:
+                self.worker = worker
+
+        self.window.thread_pool = RecordingPool()
+        self.window.host_edit.setText("10.21.41.1")
+        self.window.compatibility_profile = SimpleNamespace(
+            identity_canonical_host="10.21.33.103",
+            identity_host="10.21.41.1",
+            companion_host="10.21.33.106",
+        )
+        with patch("ui.main_window.TemperatureStreamClient") as stream:
+            self.window._start_temperature_monitor()
+
+        kwargs = stream.call_args.kwargs
+        self.assertEqual(kwargs["identity_host"], "10.21.33.106")
+        self.assertEqual(kwargs["source_identity_host"], "10.21.33.103")
+        self.assertEqual(
+            kwargs["fallback_hosts"],
+            ("10.21.33.103", "10.21.41.1"),
+        )
+        self.assertIsNotNone(self.window.thread_pool.worker)
 
     def test_deliverable_has_no_camera_dependency(self) -> None:
         self.assertFalse(hasattr(self.window, "camera_button"))
@@ -210,15 +245,21 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(values["kd"], 20.0)
         self.assertEqual(values["swing_freq"], 0.10)
         self.assertEqual(values["motion_amplitude"], 0.250)
-        self.assertEqual(values["wheel_speed"], 2.0)
+        self.assertEqual(values["wheel_speed"], 0.10)
+        self.assertTrue(values["wheel_position_servo_enabled"])
         self.assertEqual(values["torque_limit"], 3.0)
+
+    def test_leg_speed_is_user_adjustable_down_to_one_hundredth_hz(self) -> None:
+        speed = self.window.parameter_dialog.freq_spin
+        self.assertEqual(speed.minimum(), 0.01)
+        self.assertEqual(speed.maximum(), 0.50)
+        speed.setValue(0.03)
+        self.assertEqual(self.window.parameter_dialog.values()["swing_freq"], 0.03)
 
     def test_parameters_and_selection_persist(self) -> None:
         self.window.run_count_spin.setValue(12)
-        self.window.motion_mode_combo.setCurrentIndex(
-            self.window.motion_mode_combo.findData("multi_leg")
-        )
-        self.window.leg_buttons[2].setChecked(True)
+        self.window.leg_buttons[1].click()
+        self.window.leg_buttons[2].click()
         self.window._save_settings()
         self.window.settings.sync()
 
@@ -228,17 +269,18 @@ class MotionSelectionUiTests(unittest.TestCase):
             settings=QSettings(str(self.settings_path), QSettings.IniFormat),
         )
         try:
-            self.assertEqual(restored.parameter_dialog.freq_spin.value(), 0.10)
+            self.assertEqual(restored.parameter_dialog.freq_spin.value(), 0.05)
             self.assertEqual(restored.parameter_dialog.amplitude_spin.value(), 0.250)
             self.assertEqual(restored.parameter_dialog.kp_spin.value(), 400.0)
             self.assertEqual(restored.parameter_dialog.kd_spin.value(), 20.0)
-            self.assertEqual(restored.parameter_dialog.wheel_speed_spin.value(), 2.0)
+            self.assertEqual(restored.parameter_dialog.wheel_speed_spin.value(), 0.10)
             self.assertEqual(restored.parameter_dialog.cycle_count_spin.value(), 12)
             self.assertEqual(restored.run_count_spin.value(), 12)
             self.assertEqual(restored.motion_mode_combo.currentData(), "multi_leg")
-            self.assertTrue(restored.leg_buttons[0].isChecked())
-            self.assertTrue(restored.leg_buttons[1].isChecked())
-            self.assertTrue(restored.leg_buttons[2].isChecked())
+            self.assertEqual(restored._selected_legs(), [1, 2, 3])
+            self.assertEqual(restored._selected_joints(), [1, 2, 3, 4])
+            self.assertIn("腿1、腿2、腿3", restored.motion_summary.text())
+            self.assertIn("每腿关节1～4", restored.motion_summary.text())
         finally:
             restored.close()
 

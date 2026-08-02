@@ -13,5 +13,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "" "%APP_PYTHON%" "%~dp0app.py"
-if errorlevel 1 pause
+"%APP_PYTHON%" "%~dp0app.py"
+set "APP_EXIT=%errorlevel%"
+if not "%APP_EXIT%"=="0" (
+    echo [ERROR] Swing Leg Console exited with code %APP_EXIT%.
+    pause
+)
+exit /b %APP_EXIT%

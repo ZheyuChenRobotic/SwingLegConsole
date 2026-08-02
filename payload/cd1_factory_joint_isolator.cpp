@@ -13,8 +13,11 @@
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +51,15 @@ constexpr std::size_t kFeedbackUnitOffset =
 constexpr std::size_t kMinimumFeedbackFrameSize =
     kFeedbackDataOffset + kFeedbackDataSize;
 constexpr double kPi = 3.14159265358979323846;
+constexpr std::size_t kSharedFeedbackFrameCapacity = 2048;
+constexpr const char* kSharedFeedbackPath =
+    "/dev/shm/cd1_joint_feedback_v1";
+constexpr const char* kExclusiveReadyPath =
+    "/tmp/cd1_factory_isolator.ready";
+constexpr const char* kExclusiveGoPath =
+    "/tmp/cd1_factory_isolator.go";
+constexpr const char* kHoldReferencePath =
+    "/dev/shm/cd1_motion_master_command_v1";
 
 #pragma pack(push, 1)
 struct JointUnit {
@@ -70,6 +82,14 @@ static_assert(
     kFeedbackUnitOffset + kUnitSize * kJointCount == kMinimumFeedbackFrameSize,
     "feedback joint packet layout mismatch");
 
+struct alignas(8) SharedFeedbackFrame {
+    std::uint64_t sequence;
+    std::uint64_t monotonic_nanoseconds;
+    std::uint32_t size;
+    std::uint32_t reserved;
+    std::array<std::uint8_t, kSharedFeedbackFrameCapacity> frame;
+};
+
 using SendTo = ssize_t (*)(
     int, const void*, std::size_t, int, const sockaddr*, socklen_t);
 using RecvFrom = ssize_t (*)(
@@ -80,10 +100,16 @@ std::array<std::atomic<float>, kJointCount> feedback_positions{};
 std::array<std::atomic<float>, kJointCount> feedback_velocities{};
 std::array<std::atomic<float>, kJointCount> feedback_torques{};
 std::array<std::atomic<std::uint64_t>, kJointCount> feedback_generations{};
+std::atomic<double> feedback_last_frame_at{-1.0};
 std::atomic<bool> feedback_listener_ready{false};
 std::once_flag feedback_listener_once;
 std::mutex feedback_mutex;
 std::mutex rewrite_mutex;
+constexpr std::array<std::uint16_t, 3> kInitializationControls{1U, 17U, 2U};
+std::array<std::array<std::uint8_t, kFrameSize>, 3>
+    cached_initialization_frames{};
+std::array<bool, 3> cached_initialization_valid{};
+bool exclusive_initialization_replayed{false};
 std::array<std::uint8_t, kMinimumFeedbackFrameSize> last_feedback_frame{};
 bool last_feedback_frame_valid{false};
 std::uint64_t duplicate_feedback_frames{0};
@@ -152,7 +178,8 @@ struct LimitState {
     bool command_position_ready{false};
     double command_position{0.0};
     double command_updated_at{-1.0};
-    std::array<double, 2> contact_targets{};
+    std::array<double, 2> contact_actual_positions{};
+    std::array<double, 2> contact_command_positions{};
     double return_target{0.0};
 };
 
@@ -180,6 +207,28 @@ struct J23LegRecoveryState {
     int trigger_joint{0};
     double triggered_at{-1.0};
     std::array<J23JointWatch, 2> joints{};
+};
+
+enum class TorqueGuardPhase {
+    monitoring,
+    backoff,
+    released,
+};
+
+struct TorqueGuardState {
+    TorqueGuardPhase phase{TorqueGuardPhase::monitoring};
+    std::size_t trigger_index{0};
+    double trigger_torque{0.0};
+    double triggered_at{-1.0};
+    std::array<std::uint64_t, kJointCount> last_feedback_generation{};
+    std::array<int, kJointCount> soft_samples{};
+    std::array<float, kJointCount> last_command_position{};
+    std::array<float, kJointCount> last_command_velocity{};
+    std::array<int, kJointCount> last_motion_direction{};
+    std::array<bool, kJointCount> command_ready{};
+    std::array<float, kJointCount> backoff_start_position{};
+    std::array<int, kJointCount> backoff_direction{};
+    bool calibrated_safe_boundary{false};
 };
 
 constexpr std::array<float, kJointCount> kCd1FactoryTorques{
@@ -261,13 +310,25 @@ bool is_selected(std::size_t index) {
 }
 
 int joint1_direction(std::size_t index) {
-    // Live CD1 verification: leg 2 is correct; legs 1, 3 and 4 are reversed.
-    static constexpr int kDirectionByLeg[kLegCount] = {-1, 1, -1, -1};
+    // The 2026-07-30 leg-3 combination repeatedly reached the negative-side
+    // mechanical stop.  Leg 3 must start in the positive direction; the
+    // torque guard below remains responsible for reversing at either stop.
+    static constexpr int kDirectionByLeg[kLegCount] = {-1, 1, 1, -1};
     const std::size_t leg = index / 4;
     return kDirectionByLeg[leg];
 }
 
 std::size_t primary_selected_index() {
+    const int requested_joint =
+        env_integer("CD1_TARGET_JOINT", 0, 0, 4);
+    if (requested_joint != 0) {
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (is_selected(index) &&
+                static_cast<int>(index % 4) + 1 == requested_joint) {
+                return index;
+            }
+        }
+    }
     for (std::size_t index = 0; index < kJointCount; ++index) {
         if (is_selected(index)) {
             return index;
@@ -281,6 +342,68 @@ double monotonic_seconds() {
     clock_gettime(CLOCK_MONOTONIC, &value);
     return static_cast<double>(value.tv_sec) +
            static_cast<double>(value.tv_nsec) / 1.0e9;
+}
+
+bool exclusive_control_gate_open() {
+    static const bool required =
+        env_integer("CD1_REQUIRE_EXCLUSIVE_GATE", 0, 0, 1) != 0;
+    static int state = 0;  // 0=unannounced, 1=open, -1=failed
+    if (!required) {
+        return true;
+    }
+    if (state != 0) {
+        return state > 0;
+    }
+
+    const int marker = ::open(
+        kExclusiveReadyPath,
+        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+        0600);
+    if (marker < 0) {
+        std::fprintf(
+            stderr,
+            "EXCLUSIVE_GATE_FAILED stage=ready_marker errno=%d\n",
+            errno);
+        std::fflush(stderr);
+        state = -1;
+        return false;
+    }
+    const char payload[] = "first_active_frame_blocked\n";
+    const ssize_t written = ::write(marker, payload, sizeof(payload) - 1);
+    ::close(marker);
+    if (written != static_cast<ssize_t>(sizeof(payload) - 1)) {
+        std::fprintf(
+            stderr,
+            "EXCLUSIVE_GATE_FAILED stage=ready_write errno=%d\n",
+            errno);
+        std::fflush(stderr);
+        state = -1;
+        return false;
+    }
+
+    std::fprintf(
+        stderr,
+        "EXCLUSIVE_GATE_WAITING first_active_frame=blocked\n");
+    std::fflush(stderr);
+    const double deadline = monotonic_seconds() + 12.0;
+    while (monotonic_seconds() < deadline) {
+        if (::access(kExclusiveGoPath, F_OK) == 0) {
+            std::fprintf(
+                stderr,
+                "EXCLUSIVE_GATE_OPEN first_active_frame=released\n");
+            std::fflush(stderr);
+            state = 1;
+            return true;
+        }
+        ::usleep(10000);
+    }
+    std::fprintf(
+        stderr,
+        "EXCLUSIVE_GATE_FAILED stage=exclusive_timeout "
+        "first_active_frame=passive\n");
+    std::fflush(stderr);
+    state = -1;
+    return false;
 }
 
 std::uint16_t byte_sum(const std::uint8_t* bytes, std::size_t size) {
@@ -510,6 +633,48 @@ bool is_joint_command(const std::uint8_t* frame, std::size_t size) {
            frame[20] == 0x80 && frame[21] == 0x01;
 }
 
+bool load_hold_reference(
+    std::array<JointUnit, kJointCount>& reference) {
+    const int descriptor =
+        ::open(kHoldReferencePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return false;
+    }
+    struct stat status {};
+    std::array<std::uint8_t, kFrameSize> frame{};
+    std::size_t offset = 0;
+    bool valid = ::fstat(descriptor, &status) == 0 &&
+        S_ISREG(status.st_mode) &&
+        status.st_size == static_cast<off_t>(frame.size());
+    while (valid && offset < frame.size()) {
+        const ssize_t received =
+            ::read(descriptor, frame.data() + offset, frame.size() - offset);
+        if (received <= 0) {
+            valid = false;
+            break;
+        }
+        offset += static_cast<std::size_t>(received);
+    }
+    ::close(descriptor);
+    if (!valid || offset != frame.size() ||
+        !is_joint_command(frame.data(), frame.size()) ||
+        read_u16(frame.data() + 22) !=
+            byte_sum(frame.data() + kUnitOffset, kUnitSize * kJointCount)) {
+        return false;
+    }
+    std::memcpy(
+        reference.data(),
+        frame.data() + kUnitOffset,
+        sizeof(reference));
+    for (const JointUnit& unit : reference) {
+        if (unit.marker != 0x79 || !std::isfinite(unit.position) ||
+            !std::isfinite(unit.velocity) || !std::isfinite(unit.torque)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void inspect_feedback(const std::uint8_t* frame, std::size_t size) {
     constexpr std::uint16_t kFeedbackCommand = 0x8921;
     if (size < kMinimumFeedbackFrameSize ||
@@ -533,21 +698,23 @@ void inspect_feedback(const std::uint8_t* frame, std::size_t size) {
         sizeof(units));
     const double now = monotonic_seconds();
     std::lock_guard<std::mutex> lock(feedback_mutex);
-    if (last_feedback_frame_valid &&
+    const bool duplicate_frame =
+        last_feedback_frame_valid &&
         std::equal(
             frame,
             frame + kMinimumFeedbackFrameSize,
-            last_feedback_frame.begin())) {
+            last_feedback_frame.begin());
+    if (duplicate_frame) {
         ++duplicate_feedback_frames;
-        return;
-    }
-    std::copy(
-        frame,
-        frame + kMinimumFeedbackFrameSize,
-        last_feedback_frame.begin());
-    last_feedback_frame_valid = true;
-    if (factory_feedback_state.active) {
-        ++factory_feedback_state.fresh_frames;
+    } else {
+        std::copy(
+            frame,
+            frame + kMinimumFeedbackFrameSize,
+            last_feedback_frame.begin());
+        last_feedback_frame_valid = true;
+        if (factory_feedback_state.active) {
+            ++factory_feedback_state.fresh_frames;
+        }
     }
 
     std::uint32_t valid_bits = 0;
@@ -565,7 +732,8 @@ void inspect_feedback(const std::uint8_t* frame, std::size_t size) {
             unit.torque, std::memory_order_relaxed);
         feedback_generations[index].fetch_add(1, std::memory_order_release);
         valid_bits |= 1U << index;
-        if (factory_feedback_state.active && is_selected(index)) {
+        if (!duplicate_frame &&
+            factory_feedback_state.active && is_selected(index)) {
             update_factory_joint_feedback(
                 factory_feedback_state.joints[index],
                 unit,
@@ -574,6 +742,9 @@ void inspect_feedback(const std::uint8_t* frame, std::size_t size) {
         }
     }
     feedback_valid_mask.fetch_or(valid_bits, std::memory_order_release);
+    if (valid_bits != 0) {
+        feedback_last_frame_at.store(now, std::memory_order_release);
+    }
 }
 
 void feedback_listener() {
@@ -603,21 +774,9 @@ void feedback_listener() {
         ::close(descriptor);
         return;
     }
-    sockaddr_ll binding{};
-    binding.sll_family = AF_PACKET;
-    binding.sll_protocol = htons(ETH_P_ALL);
-    binding.sll_ifindex = interface_index;
-    std::memcpy(binding.sll_addr, request.ifr_hwaddr.sa_data, ETH_ALEN);
-    if (::bind(
-            descriptor,
-            reinterpret_cast<const sockaddr*>(&binding),
-            sizeof(binding)) < 0) {
-        std::fprintf(
-            stderr, "ISOLATOR_FEEDBACK_LISTENER_ERROR stage=bind errno=%d\n",
-            errno);
-        ::close(descriptor);
-        return;
-    }
+    std::array<std::uint8_t, ETH_ALEN> source_mac{};
+    std::memcpy(
+        source_mac.data(), request.ifr_hwaddr.sa_data, source_mac.size());
     const int descriptor_flags = ::fcntl(descriptor, F_GETFL, 0);
     if (descriptor_flags < 0 ||
         ::fcntl(descriptor, F_SETFL, descriptor_flags | O_NONBLOCK) < 0) {
@@ -628,8 +787,16 @@ void feedback_listener() {
         return;
     }
     feedback_listener_ready.store(true, std::memory_order_release);
+    std::fprintf(
+        stderr,
+        "ISOLATOR_FEEDBACK_LISTENER_READY interface=eth1 index=%d "
+        "mode=unbound_vendor_flags\n",
+        interface_index);
+    std::fflush(stderr);
 
     std::array<std::uint8_t, 2048> buffer{};
+    double next_receive_error_log = 0.0;
+    bool feedback_stream_announced = false;
     while (true) {
         pollfd event{descriptor, POLLIN, 0};
         const int ready = ::poll(&event, 1, 50);
@@ -637,25 +804,167 @@ void feedback_listener() {
             continue;
         }
         sockaddr_ll address{};
+        address.sll_family = AF_PACKET;
+        address.sll_ifindex = interface_index;
+        std::memcpy(
+            address.sll_addr, source_mac.data(), source_mac.size());
         socklen_t address_size = sizeof(address);
+        constexpr int kVendorReceiveFlags =
+            static_cast<int>(0x80000000U);
         const ssize_t received = real_recvfrom()(
             descriptor,
             buffer.data(),
             buffer.size(),
-            static_cast<int>(0x80000000U),
+            kVendorReceiveFlags,
             reinterpret_cast<sockaddr*>(&address),
             &address_size);
-        if (received <= 0 ||
+        if (received < 0) {
+            const int receive_errno = errno;
+            const double now = monotonic_seconds();
+            if (receive_errno != EAGAIN && receive_errno != EWOULDBLOCK &&
+                now >= next_receive_error_log) {
+                std::fprintf(
+                    stderr,
+                    "ISOLATOR_FEEDBACK_LISTENER_ERROR stage=recvfrom errno=%d\n",
+                    receive_errno);
+                std::fflush(stderr);
+                next_receive_error_log = now + 1.0;
+            }
+            continue;
+        }
+        if (received == 0 ||
             static_cast<std::size_t>(received) > buffer.size()) {
             continue;
         }
         inspect_feedback(buffer.data(), static_cast<std::size_t>(received));
+        if (!feedback_stream_announced &&
+            feedback_valid_mask.load(std::memory_order_acquire) != 0) {
+            std::fprintf(
+                stderr,
+                "ISOLATOR_FEEDBACK_STREAM_ACTIVE valid=0x%04x\n",
+                static_cast<unsigned int>(
+                    feedback_valid_mask.load(std::memory_order_acquire)));
+            std::fflush(stderr);
+            feedback_stream_announced = true;
+        }
+    }
+}
+
+void shared_feedback_listener() {
+    double next_open_error_log = 0.0;
+    while (true) {
+        const int descriptor =
+            ::open(kSharedFeedbackPath, O_RDONLY | O_CLOEXEC);
+        if (descriptor < 0) {
+            const double now = monotonic_seconds();
+            if (now >= next_open_error_log) {
+                std::fprintf(
+                    stderr,
+                    "ISOLATOR_FEEDBACK_SHARED_WAIT path=%s errno=%d\n",
+                    kSharedFeedbackPath,
+                    errno);
+                std::fflush(stderr);
+                next_open_error_log = now + 5.0;
+            }
+            timespec pause{0, 100000000L};
+            ::nanosleep(&pause, nullptr);
+            continue;
+        }
+        struct stat metadata {};
+        if (::fstat(descriptor, &metadata) < 0 ||
+            metadata.st_size <
+                static_cast<off_t>(sizeof(SharedFeedbackFrame))) {
+            ::close(descriptor);
+            timespec pause{0, 100000000L};
+            ::nanosleep(&pause, nullptr);
+            continue;
+        }
+        void* mapping = ::mmap(
+            nullptr,
+            sizeof(SharedFeedbackFrame),
+            PROT_READ,
+            MAP_SHARED,
+            descriptor,
+            0);
+        if (mapping == MAP_FAILED) {
+            const int map_errno = errno;
+            ::close(descriptor);
+            std::fprintf(
+                stderr,
+                "ISOLATOR_FEEDBACK_SHARED_ERROR stage=mmap errno=%d\n",
+                map_errno);
+            std::fflush(stderr);
+            timespec pause{0, 100000000L};
+            ::nanosleep(&pause, nullptr);
+            continue;
+        }
+
+        const auto* shared =
+            static_cast<const SharedFeedbackFrame*>(mapping);
+        feedback_listener_ready.store(true, std::memory_order_release);
+        std::fprintf(
+            stderr,
+            "ISOLATOR_FEEDBACK_SHARED_READY path=%s\n",
+            kSharedFeedbackPath);
+        std::fflush(stderr);
+        std::uint64_t last_sequence = 0;
+        bool feedback_stream_announced = false;
+        std::array<std::uint8_t, kSharedFeedbackFrameCapacity> buffer{};
+        while (true) {
+            const std::uint64_t sequence_before =
+                __atomic_load_n(&shared->sequence, __ATOMIC_ACQUIRE);
+            if (sequence_before == 0U ||
+                (sequence_before & 1U) != 0U ||
+                sequence_before == last_sequence) {
+                timespec pause{0, 20000000L};
+                ::nanosleep(&pause, nullptr);
+                continue;
+            }
+            const std::uint64_t published_at =
+                shared->monotonic_nanoseconds;
+            const std::uint32_t size = shared->size;
+            if (size == 0U || size > buffer.size()) {
+                last_sequence = sequence_before;
+                continue;
+            }
+            std::memcpy(buffer.data(), shared->frame.data(), size);
+            const std::uint64_t sequence_after =
+                __atomic_load_n(&shared->sequence, __ATOMIC_ACQUIRE);
+            if (sequence_before != sequence_after ||
+                (sequence_after & 1U) != 0U) {
+                continue;
+            }
+            last_sequence = sequence_after;
+            const std::uint64_t now_nanoseconds = static_cast<std::uint64_t>(
+                monotonic_seconds() * 1000000000.0);
+            if (published_at == 0U ||
+                now_nanoseconds < published_at ||
+                now_nanoseconds - published_at > 500000000ULL) {
+                continue;
+            }
+            inspect_feedback(buffer.data(), static_cast<std::size_t>(size));
+            if (!feedback_stream_announced &&
+                feedback_valid_mask.load(std::memory_order_acquire) != 0) {
+                std::fprintf(
+                    stderr,
+                    "ISOLATOR_FEEDBACK_SHARED_ACTIVE valid=0x%04x\n",
+                    static_cast<unsigned int>(
+                        feedback_valid_mask.load(
+                            std::memory_order_acquire)));
+                std::fflush(stderr);
+                feedback_stream_announced = true;
+            }
+        }
     }
 }
 
 void start_feedback_listener() {
     std::call_once(feedback_listener_once, [] {
-        std::thread(feedback_listener).detach();
+        std::thread(shared_feedback_listener).detach();
+        if (env_integer(
+                "CD1_RAW_FEEDBACK_FALLBACK", 0, 0, 1) != 0) {
+            std::thread(feedback_listener).detach();
+        }
     });
 }
 
@@ -667,14 +976,67 @@ void make_passive(JointUnit& unit) {
     unit.control = 1;
 }
 
+bool frame_has_active_control(const std::uint8_t* frame) {
+    const auto* units =
+        reinterpret_cast<const JointUnit*>(frame + kUnitOffset);
+    for (std::size_t index = 0; index < kJointCount; ++index) {
+        if (units[index].control == 4 || units[index].control == 60) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void cache_initialization_frame(const std::uint8_t* frame) {
+    const auto* units =
+        reinterpret_cast<const JointUnit*>(frame + kUnitOffset);
+    const std::uint16_t control = units[0].control;
+    for (std::size_t index = 1; index < kJointCount; ++index) {
+        if (units[index].control != control) {
+            return;
+        }
+    }
+    const auto found = std::find(
+        kInitializationControls.begin(),
+        kInitializationControls.end(),
+        control);
+    if (found == kInitializationControls.end()) {
+        return;
+    }
+    const std::size_t slot = static_cast<std::size_t>(
+        found - kInitializationControls.begin());
+    if (cached_initialization_valid[slot]) {
+        return;
+    }
+    std::memcpy(
+        cached_initialization_frames[slot].data(),
+        frame,
+        kFrameSize);
+    cached_initialization_valid[slot] = true;
+    std::fprintf(
+        stderr,
+        "EXCLUSIVE_HANDSHAKE_CACHED control=%u slot=%zu\n",
+        static_cast<unsigned int>(control),
+        slot + 1);
+    std::fflush(stderr);
+}
+
 void rewrite_active_frame(std::uint8_t* frame) {
     static const std::size_t primary_index = primary_selected_index();
     static const int primary_leg = static_cast<int>(primary_index / 4) + 1;
     static const int primary_joint = static_cast<int>(primary_index % 4) + 1;
+    static std::array<JointUnit, kJointCount> hold_command_reference{};
+    static bool hold_command_reference_loaded = false;
     static const double test_seconds =
         env_number("CD1_TEST_SECONDS", 60.0, 2.0, 21600.0);
     static const double wheel_speed =
         env_number("CD1_WHEEL_SPEED", 1.0, 0.05, 3.0);
+    static const double body_torque_ff =
+        env_number("CD1_BODY_TORQUE_FF", 0.0, 0.0, 30.0);
+    static const bool preserve_unselected_control_codes =
+        env_integer("CD1_PRESERVE_UNSELECTED_CONTROL_CODES", 0, 0, 1) != 0;
+    static const bool hold_unselected_joints =
+        env_integer("CD1_HOLD_UNSELECTED_JOINTS", 0, 0, 1) != 0;
     static const bool wheel_alternate =
         env_integer("CD1_WHEEL_ALTERNATE", 1, 0, 1) != 0;
     static const bool limit_bounce =
@@ -685,6 +1047,10 @@ void rewrite_active_frame(std::uint8_t* frame) {
         env_integer("CD1_J1_ONE_SIDED", 0, 0, 1) != 0;
     static const bool observe_only =
         env_integer("CD1_OBSERVE_ONLY", 0, 0, 1) != 0;
+    static const bool treat_control60_as_active =
+        env_integer("CD1_TREAT_CONTROL60_AS_ACTIVE", 0, 0, 1) != 0;
+    static const bool bypass_vendor_gain_gate =
+        env_integer("CD1_BYPASS_VENDOR_GAIN_GATE", 0, 0, 1) != 0;
     static const bool use_factory_trajectory =
         env_integer("CD1_USE_FACTORY_TRAJECTORY", 0, 0, 1) != 0;
     static const bool use_vendor_home_sequence =
@@ -693,6 +1059,8 @@ void rewrite_active_frame(std::uint8_t* frame) {
         env_integer("CD1_VENDOR_HOME_REVERSE", 0, 0, 1) != 0;
     static const int companion_hold_joint =
         env_integer("CD1_HOLD_COMPANION_JOINT", 0, 0, 4);
+    static const bool hold_selected_leg_companions =
+        env_integer("CD1_HOLD_SELECTED_LEG_COMPANIONS", 0, 0, 1) != 0;
     static const bool use_factory_j23 =
         env_integer("CD1_USE_FACTORY_J23", 0, 0, 1) != 0;
     static const bool factory_j23_reverse =
@@ -735,8 +1103,91 @@ void rewrite_active_frame(std::uint8_t* frame) {
         env_number("CD1_POSITION_AMPLITUDE", 0.20, 0.002, 2.00);
     static const double center_shift =
         env_number("CD1_POSITION_CENTER_SHIFT", 0.0, -3.0, 3.0);
+    static const bool use_feedback_center =
+        env_integer("CD1_USE_FEEDBACK_CENTER", 0, 0, 1) != 0;
     static const double frequency =
-        env_number("CD1_POSITION_FREQUENCY", 0.15, 0.05, 0.50);
+        env_number("CD1_POSITION_FREQUENCY", 0.15, 0.005, 0.50);
+    static const double trajectory_blend_seconds =
+        env_number("CD1_TRAJECTORY_BLEND_SECONDS", 2.0, 0.0, 10.0);
+    static const double factory_j23_range_scale =
+        env_number("CD1_FACTORY_J23_RANGE_SCALE", 1.0, 0.05, 1.0);
+    static const bool torque_guard_enabled =
+        env_integer("CD1_TORQUE_GUARD", 0, 0, 1) != 0;
+    static const double torque_guard_arm_seconds =
+        env_number("CD1_TORQUE_GUARD_ARM_SECONDS", 0.10, 0.0, 5.0);
+    static const double torque_guard_soft_nm =
+        env_number("CD1_TORQUE_GUARD_SOFT_NM", 10.0, 1.0, 100.0);
+    static const double torque_guard_hard_nm =
+        env_number("CD1_TORQUE_GUARD_HARD_NM", 18.0, 1.0, 100.0);
+    static const int torque_guard_soft_samples =
+        env_integer("CD1_TORQUE_GUARD_SOFT_SAMPLES", 2, 1, 20);
+    static const double torque_guard_release_nm =
+        env_number("CD1_TORQUE_GUARD_RELEASE_NM", 5.0, 0.1, 50.0);
+    static const double torque_guard_backoff_speed =
+        env_number("CD1_TORQUE_GUARD_BACKOFF_SPEED", 0.12, 0.02, 0.50);
+    static const double torque_guard_backoff_distance =
+        env_number("CD1_TORQUE_GUARD_BACKOFF_DISTANCE", 0.10, 0.02, 0.30);
+    static const double torque_guard_backoff_timeout =
+        env_number("CD1_TORQUE_GUARD_BACKOFF_TIMEOUT", 1.50, 0.30, 3.0);
+    static const double torque_guard_feedback_timeout =
+        env_number("CD1_TORQUE_GUARD_FEEDBACK_TIMEOUT", 0.75, 0.20, 3.0);
+    static const double feedback_ready_timeout =
+        env_number("CD1_FEEDBACK_READY_TIMEOUT", 8.0, 2.0, 30.0);
+    static const bool calibrated_safe_ranges =
+        env_integer("CD1_CALIBRATED_SAFE_RANGES", 0, 0, 1) != 0;
+    static const std::array<double, 3> safe_actual_min{
+        env_number("CD1_J1_SAFE_ACTUAL_MIN", 0.0, -20.0, 20.0),
+        env_number("CD1_J2_SAFE_ACTUAL_MIN", 0.0, -20.0, 20.0),
+        env_number("CD1_J3_SAFE_ACTUAL_MIN", 0.0, -20.0, 20.0),
+    };
+    static const std::array<double, 3> safe_actual_max{
+        env_number("CD1_J1_SAFE_ACTUAL_MAX", 0.0, -20.0, 20.0),
+        env_number("CD1_J2_SAFE_ACTUAL_MAX", 0.0, -20.0, 20.0),
+        env_number("CD1_J3_SAFE_ACTUAL_MAX", 0.0, -20.0, 20.0),
+    };
+    static const std::array<double, 3> safe_command_min{
+        env_number("CD1_J1_SAFE_COMMAND_MIN", 0.0, -20.0, 20.0),
+        env_number("CD1_J2_SAFE_COMMAND_MIN", 0.0, -20.0, 20.0),
+        env_number("CD1_J3_SAFE_COMMAND_MIN", 0.0, -20.0, 20.0),
+    };
+    static const std::array<double, 3> safe_command_max{
+        env_number("CD1_J1_SAFE_COMMAND_MAX", 0.0, -20.0, 20.0),
+        env_number("CD1_J2_SAFE_COMMAND_MAX", 0.0, -20.0, 20.0),
+        env_number("CD1_J3_SAFE_COMMAND_MAX", 0.0, -20.0, 20.0),
+    };
+    static const bool calibrated_safe_ranges_valid = [] {
+        if (!calibrated_safe_ranges) {
+            return true;
+        }
+        if (selected_legs_mask() != (1 << 2) ||
+            selected_joints_mask() != 0x7) {
+            return false;
+        }
+        for (std::size_t joint = 0; joint < 3; ++joint) {
+            if (safe_actual_max[joint] - safe_actual_min[joint] < 0.04 ||
+                safe_command_max[joint] - safe_command_min[joint] < 0.04) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    static const bool limit_scan_selection_valid = [] {
+        if (!limit_bounce) {
+            return true;
+        }
+        const int legs = selected_legs_mask();
+        const int joints = selected_joints_mask();
+        const bool one_leg = legs > 0 && (legs & (legs - 1)) == 0;
+        const bool one_body_joint =
+            !hold_selected_leg_companions &&
+            (joints == 0x1 || joints == 0x2 || joints == 0x4);
+        const bool one_target_with_held_companion =
+            hold_selected_leg_companions &&
+            joints == 0x6 &&
+            (primary_joint == 2 || primary_joint == 3);
+        return one_leg &&
+            (one_body_joint || one_target_with_held_companion);
+    }();
     static const int body_kp =
         env_integer("CD1_BODY_KP", 180, 0, 1000);
     static const int body_kd =
@@ -745,8 +1196,68 @@ void rewrite_active_frame(std::uint8_t* frame) {
         env_integer("CD1_J23_KP", 140, 0, 1000);
     static const int joint23_kd =
         env_integer("CD1_J23_KD", 6, 0, 100);
+    static const double unselected_hold_max_excursion =
+        env_number(
+            "CD1_UNSELECTED_HOLD_MAX_EXCURSION", 0.010, 0.005, 0.100);
+    static const double unselected_hold_body_soft_nm =
+        env_number(
+            "CD1_UNSELECTED_HOLD_BODY_SOFT_NM", 18.0, 1.0, 100.0);
+    static const double unselected_hold_body_hard_nm =
+        env_number(
+            "CD1_UNSELECTED_HOLD_BODY_HARD_NM", 25.0, 1.0, 100.0);
+    static const double unselected_hold_wheel_soft_nm =
+        env_number(
+            "CD1_UNSELECTED_HOLD_WHEEL_SOFT_NM", 5.0, 0.1, 30.0);
+    static const double unselected_hold_wheel_hard_nm =
+        env_number(
+            "CD1_UNSELECTED_HOLD_WHEEL_HARD_NM", 8.0, 0.1, 30.0);
+    static const double unselected_hold_wheel_overspeed =
+        env_number(
+            "CD1_UNSELECTED_HOLD_WHEEL_OVERSPEED", 0.15, 0.05, 1.0);
     static const int wheel_kd =
         env_integer("CD1_WHEEL_KD", 100, 0, 1000);
+    static const bool wheel_sync =
+        env_integer("CD1_WHEEL_SYNC", 0, 0, 1) != 0;
+    static const std::array<int, kLegCount> wheel_kd_by_leg{
+        env_integer("CD1_WHEEL_KD_LEG1", wheel_kd, 0, 1000),
+        env_integer("CD1_WHEEL_KD_LEG2", wheel_kd, 0, 1000),
+        env_integer("CD1_WHEEL_KD_LEG3", wheel_kd, 0, 1000),
+        env_integer("CD1_WHEEL_KD_LEG4", wheel_kd, 0, 1000),
+    };
+    static const bool wheel_kd_ramp =
+        env_integer("CD1_WHEEL_KD_RAMP", 0, 0, 1) != 0;
+    static const int wheel_kd_ramp_start =
+        env_integer("CD1_WHEEL_KD_RAMP_START", 300, 0, 1000);
+    static const int wheel_kd_ramp_end =
+        env_integer("CD1_WHEEL_KD_RAMP_END", 60, 0, 1000);
+    static const bool wheel_speed_ramp =
+        env_integer("CD1_WHEEL_SPEED_RAMP", 0, 0, 1) != 0;
+    static const double wheel_speed_ramp_start =
+        env_number("CD1_WHEEL_SPEED_RAMP_START", 0.30, 0.05, 3.0);
+    static const double wheel_speed_ramp_end =
+        env_number("CD1_WHEEL_SPEED_RAMP_END", 0.06, 0.05, 3.0);
+    static const bool wheel_pulse =
+        env_integer("CD1_WHEEL_PULSE", 0, 0, 1) != 0;
+    static const double wheel_pulse_period =
+        env_number("CD1_WHEEL_PULSE_PERIOD", 0.50, 0.10, 2.0);
+    static const double wheel_pulse_duty =
+        env_number("CD1_WHEEL_PULSE_DUTY", 0.10, 0.02, 1.0);
+    static const bool wheel_position_servo =
+        env_integer("CD1_WHEEL_POSITION_SERVO", 0, 0, 1) != 0;
+    static const std::array<int, kLegCount> wheel_position_kp_by_leg{
+        env_integer("CD1_WHEEL_POSITION_KP_LEG1", 40, 0, 1000),
+        env_integer("CD1_WHEEL_POSITION_KP_LEG2", 40, 0, 1000),
+        env_integer("CD1_WHEEL_POSITION_KP_LEG3", 10, 0, 1000),
+        env_integer("CD1_WHEEL_POSITION_KP_LEG4", 10, 0, 1000),
+    };
+    static const int wheel_position_kd =
+        env_integer("CD1_WHEEL_POSITION_KD", 2, 0, 100);
+    static const double wheel_position_max_error =
+        env_number("CD1_WHEEL_POSITION_MAX_ERROR", 0.010, 0.002, 0.100);
+    static const double wheel_position_overspeed =
+        env_number("CD1_WHEEL_POSITION_OVERSPEED", 0.75, 0.10, 10.0);
+    static const double wheel_position_feedback_timeout =
+        env_number("CD1_WHEEL_POSITION_FEEDBACK_TIMEOUT", 0.25, 0.05, 2.0);
     static const bool j23_return_on_stall =
         env_integer("CD1_J23_RETURN_ON_STALL", 1, 0, 1) != 0;
     static const double j23_command_delta =
@@ -762,7 +1273,10 @@ void rewrite_active_frame(std::uint8_t* frame) {
     bool has_active_control = false;
     int reference_kp = 0;
     for (std::size_t index = 0; index < kJointCount; ++index) {
-        has_active_control = has_active_control || units[index].control == 4;
+        has_active_control =
+            has_active_control ||
+            units[index].control == 4 ||
+            (treat_control60_as_active && units[index].control == 60);
         if (index % 4 < 3) {
             reference_kp =
                 std::max(reference_kp, std::abs(static_cast<int>(units[index].kp)));
@@ -770,13 +1284,86 @@ void rewrite_active_frame(std::uint8_t* frame) {
     }
     // Start before the vendor's initialization frames are sent.  Those frames
     // enable the ECAN feedback stream used for limit contact sensing.
-    if (limit_bounce || use_factory_trajectory || use_factory_j23 ||
+    if (limit_bounce || use_feedback_center || torque_guard_enabled ||
+        hold_unselected_joints ||
+        wheel_position_servo ||
+        use_factory_trajectory ||
+        use_factory_j23 ||
         use_vendor_home_sequence || observe_only) {
         start_feedback_listener();
     }
     // Leave the vendor's three initialization frames (1, 17, 2) untouched.
     if (!has_active_control) {
         return;
+    }
+    if (!limit_scan_selection_valid) {
+        static bool invalid_limit_selection_announced = false;
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            make_passive(units[index]);
+        }
+        if (!invalid_limit_selection_announced) {
+            std::fprintf(
+                stderr,
+                "LIMIT_SCAN_SELECTION_INVALID legs_mask=%d joints_mask=%d "
+                "required=one_leg_one_moving_target "
+                "optional_held_companion=J2_J3 "
+                "action=passive_interrupt\n",
+                selected_legs_mask(),
+                selected_joints_mask());
+            std::fflush(stderr);
+            invalid_limit_selection_announced = true;
+            ::raise(SIGINT);
+        }
+        return;
+    }
+    if (!calibrated_safe_ranges_valid) {
+        static bool invalid_range_announced = false;
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            make_passive(units[index]);
+        }
+        if (!invalid_range_announced) {
+            std::fprintf(
+                stderr,
+                "CALIBRATED_SAFE_RANGE_INVALID legs_mask=%d joints_mask=%d "
+                "required_leg=3 required_joints_mask=0x7 "
+                "action=passive_interrupt\n",
+                selected_legs_mask(),
+                selected_joints_mask());
+            std::fflush(stderr);
+            invalid_range_announced = true;
+            ::raise(SIGINT);
+        }
+        return;
+    }
+    // On CD1 v2, motion_master and the vendor process must not emit active
+    // ECAN frames concurrently. Block the first active vendor frame until the
+    // external supervisor has stopped motion_master and verified robot_server.
+    if (!exclusive_control_gate_open()) {
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            make_passive(units[index]);
+        }
+        return;
+    }
+    if (hold_unselected_joints && !hold_command_reference_loaded) {
+        if (!load_hold_reference(hold_command_reference)) {
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            std::fprintf(
+                stderr,
+                "UNSELECTED_HOLD_REFERENCE_INVALID path=%s "
+                "action=passive_interrupt\n",
+                kHoldReferencePath);
+            std::fflush(stderr);
+            ::raise(SIGINT);
+            return;
+        }
+        hold_command_reference_loaded = true;
+        std::fprintf(
+            stderr,
+            "UNSELECTED_HOLD_REFERENCE_READY source=motion_master_raw "
+            "slots=16 persistent_robot_write=0\n");
+        std::fflush(stderr);
     }
 
     if (observe_only) {
@@ -1078,6 +1665,7 @@ void rewrite_active_frame(std::uint8_t* frame) {
     static std::array<float, kJointCount> centers{};
     static double center_wait_started = -1.0;
     static double next_feedback_wait_log = 0.0;
+    static bool feedback_ready_timeout_announced = false;
     static double motion_started = -1.0;
     static bool announced = false;
     static bool finished_announced = false;
@@ -1088,7 +1676,7 @@ void rewrite_active_frame(std::uint8_t* frame) {
         }
         std::uint32_t selected_bits = 0;
         for (std::size_t index = 0; index < kJointCount; ++index) {
-            if (is_selected(index)) {
+            if (hold_unselected_joints || is_selected(index)) {
                 selected_bits |= 1U << index;
             }
         }
@@ -1096,47 +1684,143 @@ void rewrite_active_frame(std::uint8_t* frame) {
             feedback_valid_mask.load(std::memory_order_acquire);
         const bool all_selected_feedback_ready =
             (valid_bits & selected_bits) == selected_bits;
-        if (!all_selected_feedback_ready &&
-            (limit_bounce || now - center_wait_started < 0.5)) {
+        const double last_feedback =
+            feedback_last_frame_at.load(std::memory_order_acquire);
+        const bool fresh_feedback =
+            last_feedback >= 0.0 &&
+            now - last_feedback <= torque_guard_feedback_timeout;
+        const bool feedback_required =
+            limit_bounce || use_feedback_center || torque_guard_enabled ||
+            hold_unselected_joints ||
+            wheel_position_servo;
+        if ((!all_selected_feedback_ready ||
+             (feedback_required && !fresh_feedback)) &&
+            (feedback_required || now - center_wait_started < 0.5)) {
             for (std::size_t index = 0; index < kJointCount; ++index) {
                 make_passive(units[index]);
             }
-            if (limit_bounce && now >= next_feedback_wait_log) {
+            if (feedback_required && now >= next_feedback_wait_log) {
                 std::fprintf(
                     stderr,
-                    "ISOLATOR_WAITING_FEEDBACK selected=0x%04x valid=0x%04x\n",
+                    "ISOLATOR_WAITING_FEEDBACK selected=0x%04x valid=0x%04x "
+                    "age=%.3f timeout=%.3f\n",
                     static_cast<unsigned int>(selected_bits),
-                    static_cast<unsigned int>(valid_bits));
+                    static_cast<unsigned int>(valid_bits),
+                    last_feedback < 0.0 ? -1.0 : now - last_feedback,
+                    torque_guard_feedback_timeout);
                 std::fflush(stderr);
-                next_feedback_wait_log = now + 1.0;
+                next_feedback_wait_log = now + 5.0;
+            }
+            if (feedback_required &&
+                now - center_wait_started >= feedback_ready_timeout &&
+                !feedback_ready_timeout_announced) {
+                feedback_ready_timeout_announced = true;
+                finished_announced = true;
+                std::fprintf(
+                    stderr,
+                    "ISOLATOR_FEEDBACK_READY_TIMEOUT selected=0x%04x "
+                    "valid=0x%04x waited=%.3f action=passive_interrupt\n",
+                    static_cast<unsigned int>(selected_bits),
+                    static_cast<unsigned int>(valid_bits),
+                    now - center_wait_started);
+                std::fflush(stderr);
+                ::raise(SIGINT);
             }
             return;
         }
         for (std::size_t index = 0; index < kJointCount; ++index) {
             // Commands and feedback use different calibrated coordinate
-            // conventions on CD1. Keep the proven vendor command center; the
-            // independent feedback listener is used only for contact sensing.
-            centers[index] = units[index].position;
+            // conventions on some CD1 builds, so the vendor center remains
+            // the default.  S10-26 leg-1 J2 was observed with a vendor center
+            // more than 1 rad away from fresh feedback, causing the drive to
+            // reject an otherwise valid position loop.  The opt-in feedback
+            // center fixes that one path without changing legacy profiles.
+            // A factory J2/J3 pair must keep its vendor command coordinates.
+            // J1 can still start at fresh feedback, avoiding the >1 radian
+            // startup mismatch observed on leg 3.
+            const bool selected_feedback_center =
+                (is_selected(index) &&
+                 ((use_feedback_center &&
+                   (!use_factory_j23 || index % 4 == 0)) ||
+                  (wheel_position_servo && index % 4 == 3))) ||
+                (hold_unselected_joints && !is_selected(index) &&
+                 index % 4 == 3);
+            centers[index] =
+                hold_unselected_joints
+                    ? hold_command_reference[index].position
+                    : (selected_feedback_center &&
+                               (valid_bits & (1U << index)) != 0
+                           ? feedback_positions[index].load(
+                                 std::memory_order_relaxed)
+                           : units[index].position);
         }
         centers_captured = true;
         std::fprintf(
             stderr,
             "ISOLATOR_ARMED legs_mask=%d joints_mask=%d "
             "primary=%d:%d center=%.6f feedback_mask=0x%04x "
-            "other_joints=passive\n",
+            "center_source=%s other_joints=%s\n",
             selected_legs_mask(),
             selected_joints_mask(),
             primary_leg,
             primary_joint,
             static_cast<double>(centers[primary_index]),
-            static_cast<unsigned int>(valid_bits));
+            static_cast<unsigned int>(valid_bits),
+            hold_unselected_joints
+                ? "motion_master_reference"
+                : (wheel_position_servo
+                ? "feedback_wheel"
+                : (use_feedback_center
+                       ? (use_factory_j23
+                              ? "feedback_j1_vendor_j23"
+                              : "feedback")
+                       : "vendor")),
+            hold_unselected_joints
+                ? "strict_position_hold"
+                : (preserve_unselected_control_codes
+                       ? "zero_gain_active"
+                       : "passive"));
+        if (calibrated_safe_ranges) {
+            for (std::size_t joint = 0; joint < 3; ++joint) {
+                std::fprintf(
+                    stderr,
+                    "CALIBRATED_SAFE_RANGE leg=3 joint=%zu "
+                    "actual=(%.6f,%.6f) command=(%.6f,%.6f)\n",
+                    joint + 1,
+                    safe_actual_min[joint],
+                    safe_actual_max[joint],
+                    safe_command_min[joint],
+                    safe_command_max[joint]);
+            }
+        }
         std::fflush(stderr);
     }
 
     std::array<JointUnit, kJointCount> vendor_units{};
     std::copy(units, units + kJointCount, vendor_units.begin());
+    static bool hold_feedback_centers_ready = false;
+    static std::array<float, kJointCount> hold_feedback_centers{};
+    if (hold_unselected_joints && !hold_feedback_centers_ready) {
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            hold_feedback_centers[index] =
+                feedback_positions[index].load(std::memory_order_relaxed);
+        }
+        hold_feedback_centers_ready = true;
+    }
     for (std::size_t index = 0; index < kJointCount; ++index) {
         make_passive(units[index]);
+        if (hold_unselected_joints && !is_selected(index)) {
+            units[index] = hold_command_reference[index];
+        } else if (
+            preserve_unselected_control_codes && !is_selected(index)) {
+            units[index] = vendor_units[index];
+            units[index].position = centers[index];
+            units[index].velocity = 0.0F;
+            units[index].torque = 0.0F;
+            units[index].kp = 0;
+            units[index].kd = 0;
+            units[index].control = index % 4 == 3 ? 60 : 4;
+        }
     }
 
     for (std::size_t index = 0; index < kJointCount; ++index) {
@@ -1152,7 +1836,7 @@ void rewrite_active_frame(std::uint8_t* frame) {
 
     // Use the vendor's body-joint gain ramp as the readiness gate.  This lets
     // the original program complete its countdown and safe takeover first.
-    if (reference_kp < 80) {
+    if (reference_kp < 80 && !bypass_vendor_gain_gate) {
         for (std::size_t index = 0; index < kJointCount; ++index) {
             if (is_selected(index) && index % 4 == 3) {
                 units[index].kp = 0;
@@ -1189,6 +1873,162 @@ void rewrite_active_frame(std::uint8_t* frame) {
     const double elapsed = limit_bounce
         ? now - limit_scan_started
         : ready_elapsed;
+    if (finished_announced) {
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            make_passive(units[index]);
+        }
+        return;
+    }
+    if (torque_guard_enabled) {
+        const double last_feedback =
+            feedback_last_frame_at.load(std::memory_order_acquire);
+        if (last_feedback < 0.0 ||
+            now - last_feedback > torque_guard_feedback_timeout) {
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            std::fprintf(
+                stderr,
+                "TORQUE_GUARD_FEEDBACK_LOST elapsed=%.3f age=%.3f "
+                "timeout=%.3f action=passive_end\n",
+                elapsed,
+                last_feedback < 0.0 ? -1.0 : now - last_feedback,
+                torque_guard_feedback_timeout);
+            std::fprintf(
+                stderr,
+                "ISOLATED_MOTION_END legs_mask=%d joints_mask=%d "
+                "elapsed=%.1f reason=feedback_lost\n",
+                selected_legs_mask(),
+                selected_joints_mask(),
+                elapsed);
+            std::fflush(stderr);
+            finished_announced = true;
+            return;
+        }
+    }
+    if (hold_unselected_joints) {
+        static std::array<std::uint64_t, kJointCount>
+            unselected_hold_generations{};
+        static std::array<int, kJointCount> unselected_hold_soft_samples{};
+        static double next_unselected_hold_log = 0.0;
+        std::size_t guard_index = kJointCount;
+        const char* guard_reason = nullptr;
+        double guard_value = 0.0;
+        double guard_limit = 0.0;
+        double maximum_excursion = 0.0;
+        double maximum_body_torque = 0.0;
+        double maximum_wheel_torque = 0.0;
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (is_selected(index)) {
+                continue;
+            }
+            const double actual_position = static_cast<double>(
+                feedback_positions[index].load(std::memory_order_relaxed));
+            const double actual_velocity = static_cast<double>(
+                feedback_velocities[index].load(std::memory_order_relaxed));
+            const double actual_torque = std::abs(static_cast<double>(
+                feedback_torques[index].load(std::memory_order_relaxed)));
+            const double excursion = std::abs(
+                actual_position -
+                static_cast<double>(hold_feedback_centers[index]));
+            maximum_excursion = std::max(maximum_excursion, excursion);
+            if (index % 4 == 3) {
+                maximum_wheel_torque =
+                    std::max(maximum_wheel_torque, actual_torque);
+            } else {
+                maximum_body_torque =
+                    std::max(maximum_body_torque, actual_torque);
+            }
+            if (excursion > unselected_hold_max_excursion) {
+                guard_index = index;
+                guard_reason = "position_excursion";
+                guard_value = excursion;
+                guard_limit = unselected_hold_max_excursion;
+                break;
+            }
+            if (index % 4 == 3 &&
+                std::abs(actual_velocity) >
+                    unselected_hold_wheel_overspeed) {
+                guard_index = index;
+                guard_reason = "wheel_overspeed";
+                guard_value = std::abs(actual_velocity);
+                guard_limit = unselected_hold_wheel_overspeed;
+                break;
+            }
+            const std::uint64_t generation =
+                feedback_generations[index].load(std::memory_order_acquire);
+            if (generation == unselected_hold_generations[index]) {
+                continue;
+            }
+            unselected_hold_generations[index] = generation;
+            const double soft_threshold =
+                index % 4 == 3
+                    ? unselected_hold_wheel_soft_nm
+                    : unselected_hold_body_soft_nm;
+            const double hard_threshold =
+                index % 4 == 3
+                    ? unselected_hold_wheel_hard_nm
+                    : unselected_hold_body_hard_nm;
+            unselected_hold_soft_samples[index] =
+                actual_torque >= soft_threshold
+                    ? unselected_hold_soft_samples[index] + 1
+                    : 0;
+            if (actual_torque >= hard_threshold ||
+                unselected_hold_soft_samples[index] >= 2) {
+                guard_index = index;
+                guard_reason =
+                    actual_torque >= hard_threshold
+                        ? "hard_torque"
+                        : "sustained_torque";
+                guard_value = actual_torque;
+                guard_limit =
+                    actual_torque >= hard_threshold
+                        ? hard_threshold
+                        : soft_threshold;
+                break;
+            }
+        }
+        if (now >= next_unselected_hold_log) {
+            std::fprintf(
+                stderr,
+                "UNSELECTED_HOLD_SAMPLE elapsed=%.3f "
+                "max_excursion=%.6f max_body_torque=%.6f "
+                "max_wheel_torque=%.6f\n",
+                elapsed,
+                maximum_excursion,
+                maximum_body_torque,
+                maximum_wheel_torque);
+            std::fflush(stderr);
+            next_unselected_hold_log = now + 0.25;
+        }
+        if (guard_index != kJointCount) {
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            std::fprintf(
+                stderr,
+                "UNSELECTED_HOLD_GUARD_TRIP leg=%zu joint=%zu "
+                "elapsed=%.3f reason=%s value=%.6f limit=%.6f "
+                "action=passive_interrupt\n",
+                guard_index / 4 + 1,
+                guard_index % 4 + 1,
+                elapsed,
+                guard_reason,
+                guard_value,
+                guard_limit);
+            std::fprintf(
+                stderr,
+                "ISOLATED_MOTION_END legs_mask=%d joints_mask=%d "
+                "elapsed=%.3f reason=unselected_hold_guard\n",
+                selected_legs_mask(),
+                selected_joints_mask(),
+                elapsed);
+            std::fflush(stderr);
+            finished_announced = true;
+            ::raise(SIGINT);
+            return;
+        }
+    }
     static std::array<LimitState, kJointCount> limit_states{};
     static bool limit_states_initialized = false;
     static std::array<J23LegRecoveryState, kLegCount> j23_recovery{};
@@ -1208,12 +2048,80 @@ void rewrite_active_frame(std::uint8_t* frame) {
         std::fprintf(
             stderr,
             "ISOLATED_MOTION_BEGIN legs_mask=%d joints_mask=%d seconds=%.1f "
-            "wheel_speed=%.3f position_amplitude=%.3f\n",
+            "wheel_speed=%.3f position_amplitude=%.3f frequency=%.3f "
+            "trajectory_blend_seconds=%.3f j23_range_scale=%.3f "
+            "torque_guard=%d torque_soft=%.3f torque_hard=%.3f\n",
             selected_legs_mask(),
             selected_joints_mask(),
             test_seconds,
             wheel_speed,
-            amplitude);
+            amplitude,
+            frequency,
+            trajectory_blend_seconds,
+            factory_j23_range_scale,
+            torque_guard_enabled ? 1 : 0,
+            torque_guard_soft_nm,
+            torque_guard_hard_nm);
+        if (wheel_sync && (selected_joints_mask() & (1 << 3)) != 0) {
+            std::fprintf(
+                stderr,
+                "WHEEL_SYNC_PROFILE target_speed=%.3f "
+                "kd_leg1=%d kd_leg2=%d kd_leg3=%d kd_leg4=%d "
+                "mode=same_speed_different_effort\n",
+                wheel_speed,
+                wheel_kd_by_leg[0],
+                wheel_kd_by_leg[1],
+                wheel_kd_by_leg[2],
+                wheel_kd_by_leg[3]);
+        }
+        if (wheel_kd_ramp && (selected_joints_mask() & (1 << 3)) != 0) {
+            std::fprintf(
+                stderr,
+                "WHEEL_KD_RAMP_BEGIN start=%d end=%d seconds=%.1f "
+                "target_speed=%.3f alternate=%d\n",
+                wheel_kd_ramp_start,
+                wheel_kd_ramp_end,
+                test_seconds,
+                wheel_speed,
+                wheel_alternate ? 1 : 0);
+        }
+        if (wheel_speed_ramp && (selected_joints_mask() & (1 << 3)) != 0) {
+            std::fprintf(
+                stderr,
+                "WHEEL_SPEED_RAMP_BEGIN start=%.3f end=%.3f seconds=%.1f "
+                "alternate=%d\n",
+                wheel_speed_ramp_start,
+                wheel_speed_ramp_end,
+                test_seconds,
+                wheel_alternate ? 1 : 0);
+        }
+        if (wheel_pulse && (selected_joints_mask() & (1 << 3)) != 0) {
+            std::fprintf(
+                stderr,
+                "WHEEL_PULSE_PROFILE period=%.3f duty=%.3f "
+                "on_seconds=%.3f target_speed=%.3f\n",
+                wheel_pulse_period,
+                wheel_pulse_duty,
+                wheel_pulse_period * wheel_pulse_duty,
+                wheel_speed);
+        }
+        if (wheel_position_servo &&
+            (selected_joints_mask() & (1 << 3)) != 0) {
+            std::fprintf(
+                stderr,
+                "WHEEL_POSITION_PROFILE target_speed=%.3f "
+                "kp_leg1=%d kp_leg2=%d kp_leg3=%d kp_leg4=%d kd=%d "
+                "max_error=%.4f overspeed=%.3f feedback_timeout=%.3f\n",
+                wheel_speed,
+                wheel_position_kp_by_leg[0],
+                wheel_position_kp_by_leg[1],
+                wheel_position_kp_by_leg[2],
+                wheel_position_kp_by_leg[3],
+                wheel_position_kd,
+                wheel_position_max_error,
+                wheel_position_overspeed,
+                wheel_position_feedback_timeout);
+        }
         std::fflush(stderr);
         announced = true;
     }
@@ -1222,13 +2130,6 @@ void rewrite_active_frame(std::uint8_t* frame) {
     // has found both ends and returned to the midpoint.  Do not leave a
     // concurrently selected wheel spinning until an arbitrary wall-clock
     // timeout after the limit work is already finished.
-    if (finished_announced) {
-        for (std::size_t index = 0; index < kJointCount; ++index) {
-            make_passive(units[index]);
-        }
-        return;
-    }
-
     if (elapsed >= test_seconds) {
         for (std::size_t index = 0; index < kJointCount; ++index) {
             make_passive(units[index]);
@@ -1246,6 +2147,252 @@ void rewrite_active_frame(std::uint8_t* frame) {
         return;
     }
 
+    const double wheel_kd_ramp_progress =
+        std::clamp(elapsed / test_seconds, 0.0, 1.0);
+    const int wheel_kd_ramp_value = static_cast<int>(std::lround(
+        static_cast<double>(wheel_kd_ramp_start) +
+        static_cast<double>(wheel_kd_ramp_end - wheel_kd_ramp_start) *
+            wheel_kd_ramp_progress));
+    const double wheel_speed_ramp_value =
+        wheel_speed_ramp_start +
+        (wheel_speed_ramp_end - wheel_speed_ramp_start) *
+            wheel_kd_ramp_progress;
+    static bool wheel_kd_ramp_reference_ready = false;
+    static std::array<float, kLegCount> wheel_kd_ramp_reference{};
+    static double next_wheel_kd_ramp_log = 0.0;
+    if (wheel_kd_ramp) {
+        if (!wheel_kd_ramp_reference_ready) {
+            for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+                const std::size_t wheel_index = leg * 4 + 3;
+                wheel_kd_ramp_reference[leg] = feedback_positions[wheel_index].load(
+                    std::memory_order_relaxed);
+            }
+            wheel_kd_ramp_reference_ready = true;
+        }
+        if (now >= next_wheel_kd_ramp_log) {
+            const std::uint32_t valid_mask =
+                feedback_valid_mask.load(std::memory_order_acquire);
+            for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+                const std::size_t wheel_index = leg * 4 + 3;
+                const float position = feedback_positions[wheel_index].load(
+                    std::memory_order_relaxed);
+                const float velocity = feedback_velocities[wheel_index].load(
+                    std::memory_order_relaxed);
+                const float torque = feedback_torques[wheel_index].load(
+                    std::memory_order_relaxed);
+                std::fprintf(
+                    stderr,
+                    "WHEEL_KD_RAMP_SAMPLE elapsed=%.3f kd=%d leg=%zu "
+                    "position=%.6f displacement=%.6f velocity=%.6f "
+                    "torque=%.6f feedback_valid=%d\n",
+                    elapsed,
+                    wheel_kd_ramp_value,
+                    leg + 1,
+                    static_cast<double>(position),
+                    static_cast<double>(
+                        position - wheel_kd_ramp_reference[leg]),
+                    static_cast<double>(velocity),
+                    static_cast<double>(torque),
+                    (valid_mask & (1U << wheel_index)) != 0 ? 1 : 0);
+            }
+            std::fflush(stderr);
+            next_wheel_kd_ramp_log = now + 0.5;
+        }
+    }
+    static double next_wheel_speed_ramp_log = 0.0;
+    if (wheel_speed_ramp && now >= next_wheel_speed_ramp_log) {
+        std::fprintf(
+            stderr,
+            "WHEEL_SPEED_RAMP_SAMPLE elapsed=%.3f target_speed=%.6f\n",
+            elapsed,
+            wheel_speed_ramp_value);
+        std::fflush(stderr);
+        next_wheel_speed_ramp_log = now + 0.5;
+    }
+
+    static bool wheel_position_initialized = false;
+    static std::array<double, kLegCount> wheel_position_targets{};
+    static double wheel_position_last_update = -1.0;
+    static double next_wheel_position_log = 0.0;
+    double wheel_position_dt = 0.0;
+    if (wheel_position_servo) {
+        const std::uint32_t valid_mask =
+            feedback_valid_mask.load(std::memory_order_acquire);
+        const double last_feedback =
+            feedback_last_frame_at.load(std::memory_order_acquire);
+        const bool feedback_fresh =
+            last_feedback >= 0.0 &&
+            now - last_feedback <= wheel_position_feedback_timeout;
+        std::size_t guard_index = kJointCount;
+        double guard_velocity = 0.0;
+        for (std::size_t index = 3; index < kJointCount; index += 4) {
+            if (!is_selected(index)) {
+                continue;
+            }
+            if ((valid_mask & (1U << index)) == 0 || !feedback_fresh) {
+                guard_index = index;
+                guard_velocity = std::numeric_limits<double>::quiet_NaN();
+                break;
+            }
+            const double actual_velocity = std::abs(static_cast<double>(
+                feedback_velocities[index].load(std::memory_order_relaxed)));
+            if (actual_velocity > wheel_position_overspeed) {
+                guard_index = index;
+                guard_velocity = actual_velocity;
+                break;
+            }
+        }
+        if (guard_index != kJointCount) {
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            if (std::isfinite(guard_velocity)) {
+                std::fprintf(
+                    stderr,
+                    "WHEEL_POSITION_GUARD_TRIP leg=%zu "
+                    "actual_velocity=%.6f limit=%.6f action=passive_end\n",
+                    guard_index / 4 + 1,
+                    guard_velocity,
+                    wheel_position_overspeed);
+            } else {
+                std::fprintf(
+                    stderr,
+                    "WHEEL_POSITION_GUARD_TRIP leg=%zu "
+                    "reason=feedback_missing_or_stale age=%.6f "
+                    "limit=%.6f action=passive_end\n",
+                    guard_index / 4 + 1,
+                    last_feedback < 0.0 ? -1.0 : now - last_feedback,
+                    wheel_position_feedback_timeout);
+            }
+            std::fprintf(
+                stderr,
+                "ISOLATED_MOTION_END legs_mask=%d joints_mask=%d "
+                "elapsed=%.3f reason=wheel_position_guard\n",
+                selected_legs_mask(),
+                selected_joints_mask(),
+                elapsed);
+            std::fflush(stderr);
+            finished_announced = true;
+            return;
+        }
+        if (!wheel_position_initialized) {
+            for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+                const std::size_t wheel_index = leg * 4 + 3;
+                wheel_position_targets[leg] = static_cast<double>(
+                    feedback_positions[wheel_index].load(
+                        std::memory_order_relaxed));
+            }
+            wheel_position_last_update = now;
+            wheel_position_initialized = true;
+        }
+        wheel_position_dt = std::clamp(
+            now - wheel_position_last_update, 0.0, 0.020);
+        wheel_position_last_update = now;
+    }
+
+    static TorqueGuardState torque_guard{};
+    if (torque_guard_enabled &&
+        torque_guard.phase == TorqueGuardPhase::monitoring &&
+        elapsed >= torque_guard_arm_seconds) {
+        const std::uint32_t valid_mask =
+            feedback_valid_mask.load(std::memory_order_acquire);
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (!is_selected(index) || index % 4 == 3 ||
+                (valid_mask & (1U << index)) == 0) {
+                continue;
+            }
+            const std::uint64_t generation =
+                feedback_generations[index].load(std::memory_order_acquire);
+            if (generation == torque_guard.last_feedback_generation[index]) {
+                continue;
+            }
+            torque_guard.last_feedback_generation[index] = generation;
+            const double torque = std::abs(static_cast<double>(
+                feedback_torques[index].load(std::memory_order_relaxed)));
+            torque_guard.soft_samples[index] =
+                torque >= torque_guard_soft_nm
+                    ? torque_guard.soft_samples[index] + 1
+                    : 0;
+            const bool hard_contact =
+                torque >= std::max(torque_guard_hard_nm, torque_guard_soft_nm);
+            const bool sustained_contact =
+                torque_guard.soft_samples[index] >= torque_guard_soft_samples;
+            if (!hard_contact && !sustained_contact) {
+                continue;
+            }
+
+            torque_guard.phase = TorqueGuardPhase::backoff;
+            torque_guard.trigger_index = index;
+            torque_guard.trigger_torque = torque;
+            torque_guard.triggered_at = now;
+            torque_guard.calibrated_safe_boundary = false;
+            for (std::size_t candidate = 0;
+                 candidate < kJointCount;
+                 ++candidate) {
+                if (!is_selected(candidate) || candidate % 4 == 3) {
+                    continue;
+                }
+                torque_guard.backoff_start_position[candidate] =
+                    torque_guard.command_ready[candidate]
+                        ? torque_guard.last_command_position[candidate]
+                        : centers[candidate];
+                double command_velocity = static_cast<double>(
+                    torque_guard.last_command_velocity[candidate]);
+                int motion_direction =
+                    torque_guard.last_motion_direction[candidate];
+                if (std::abs(command_velocity) < 0.0001) {
+                    command_velocity = static_cast<double>(
+                        vendor_units[candidate].velocity);
+                }
+                if (std::abs(command_velocity) < 0.0001) {
+                    command_velocity = static_cast<double>(
+                        feedback_velocities[candidate].load(
+                            std::memory_order_relaxed));
+                }
+                if (std::abs(command_velocity) >= 0.0001) {
+                    motion_direction = command_velocity > 0.0 ? 1 : -1;
+                }
+                torque_guard.backoff_direction[candidate] =
+                    motion_direction == 0 ? 0 : -motion_direction;
+            }
+            std::fprintf(
+                stderr,
+                "TORQUE_LIMIT_CONTACT leg=%zu joint=%zu elapsed=%.3f "
+                "torque=%.3f soft_threshold=%.3f hard_threshold=%.3f "
+                "soft_samples=%d reason=%s "
+                "action=same_cycle_reverse_backoff\n",
+                index / 4 + 1,
+                index % 4 + 1,
+                elapsed,
+                torque,
+                torque_guard_soft_nm,
+                torque_guard_hard_nm,
+                torque_guard.soft_samples[index],
+                hard_contact ? "hard_threshold" : "sustained_threshold");
+            for (std::size_t candidate = 0;
+                 candidate < kJointCount;
+                 ++candidate) {
+                if (!is_selected(candidate) || candidate % 4 == 3) {
+                    continue;
+                }
+                std::fprintf(
+                    stderr,
+                    "TORQUE_LIMIT_BACKOFF leg=%zu joint=%zu "
+                    "start=%.6f reverse_direction=%d speed=%.3f "
+                    "distance=%.3f\n",
+                    candidate / 4 + 1,
+                    candidate % 4 + 1,
+                    static_cast<double>(
+                        torque_guard.backoff_start_position[candidate]),
+                    torque_guard.backoff_direction[candidate],
+                    torque_guard_backoff_speed,
+                    torque_guard_backoff_distance);
+            }
+            std::fflush(stderr);
+            break;
+        }
+    }
+
     for (std::size_t index = 0; index < kJointCount; ++index) {
         if (!is_selected(index)) {
             continue;
@@ -1254,6 +2401,58 @@ void rewrite_active_frame(std::uint8_t* frame) {
         JointUnit& selected = units[index];
         const JointUnit& vendor_selected = vendor_units[index];
         const std::size_t leg = index / 4;
+        if (torque_guard_enabled &&
+            torque_guard.phase == TorqueGuardPhase::backoff) {
+            if (joint == 4) {
+                selected.position = centers[index];
+                selected.velocity = 0.0F;
+                selected.torque = 0.0F;
+                selected.kp = 0;
+                selected.kd = static_cast<std::int16_t>(wheel_kd);
+                selected.control = 60;
+            } else {
+                const double backoff_elapsed =
+                    std::max(0.0, now - torque_guard.triggered_at);
+                const double backoff_travel = std::min(
+                    torque_guard_backoff_distance,
+                    torque_guard_backoff_speed *
+                        std::max(0.005, backoff_elapsed));
+                const int reverse_direction =
+                    torque_guard.backoff_direction[index];
+                selected.position = static_cast<float>(
+                    static_cast<double>(
+                        torque_guard.backoff_start_position[index]) +
+                    static_cast<double>(reverse_direction) * backoff_travel);
+                selected.velocity = static_cast<float>(
+                    static_cast<double>(reverse_direction) *
+                    torque_guard_backoff_speed);
+                selected.torque = 0.0F;
+                const int backoff_kp = joint == 1 ? body_kp : joint23_kp;
+                const int backoff_kd = joint == 1 ? body_kd : joint23_kd;
+                selected.kp = std::max<std::int16_t>(
+                    vendor_selected.kp,
+                    static_cast<std::int16_t>(backoff_kp));
+                selected.kd = std::max<std::int16_t>(
+                    vendor_selected.kd,
+                    static_cast<std::int16_t>(backoff_kd));
+                selected.control = 4;
+            }
+            continue;
+        }
+        const bool is_coupled_companion =
+            (primary_joint == 2 && joint == 3) ||
+            (primary_joint == 3 && joint == 2);
+        if (hold_selected_leg_companions && is_coupled_companion) {
+            selected.position = centers[index];
+            selected.velocity = 0.0F;
+            selected.torque = 0.0F;
+            selected.kp = std::max<std::int16_t>(
+                vendor_selected.kp, static_cast<std::int16_t>(joint23_kp));
+            selected.kd = std::max<std::int16_t>(
+                vendor_selected.kd, static_cast<std::int16_t>(joint23_kd));
+            selected.control = 4;
+            continue;
+        }
         if (use_factory_j23 && j23_return_on_stall && joint != 4 &&
             joint != companion_hold_joint &&
             j23_recovery[leg].returning_to_center) {
@@ -1271,15 +2470,50 @@ void rewrite_active_frame(std::uint8_t* frame) {
         }
         if (joint == 4) {
             const double cycle = std::fmod(elapsed * frequency, 1.0);
-            selected.position = centers[index];
-            selected.velocity = static_cast<float>(
-                !wheel_alternate || cycle < 0.5
-                    ? wheel_speed
-                    : -wheel_speed);
-            selected.torque = 0.0F;
-            selected.kp = 0;
-            selected.kd = static_cast<std::int16_t>(wheel_kd);
-            selected.control = 60;
+            const int wheel_direction =
+                !wheel_alternate || cycle < 0.5 ? 1 : -1;
+            const bool wheel_pulse_on =
+                !wheel_pulse ||
+                std::fmod(elapsed, wheel_pulse_period) <
+                    wheel_pulse_period * wheel_pulse_duty;
+            const double current_wheel_speed =
+                wheel_speed_ramp ? wheel_speed_ramp_value : wheel_speed;
+            if (wheel_position_servo) {
+                const double actual_position = static_cast<double>(
+                    feedback_positions[index].load(std::memory_order_relaxed));
+                wheel_position_targets[leg] +=
+                    static_cast<double>(wheel_direction) *
+                    current_wheel_speed * wheel_position_dt;
+                wheel_position_targets[leg] = std::clamp(
+                    wheel_position_targets[leg],
+                    actual_position - wheel_position_max_error,
+                    actual_position + wheel_position_max_error);
+                selected.position =
+                    static_cast<float>(wheel_position_targets[leg]);
+                selected.velocity = 0.0F;
+                selected.torque = 0.0F;
+                selected.kp = static_cast<std::int16_t>(
+                    wheel_position_kp_by_leg[leg]);
+                selected.kd =
+                    static_cast<std::int16_t>(wheel_position_kd);
+                selected.control = 4;
+            } else {
+                selected.position = centers[index];
+                selected.velocity = static_cast<float>(
+                    !wheel_pulse_on
+                        ? 0.0
+                        : static_cast<double>(wheel_direction) *
+                              current_wheel_speed);
+                selected.torque = 0.0F;
+                selected.kp = 0;
+                selected.kd = static_cast<std::int16_t>(
+                    !wheel_pulse_on
+                        ? 0
+                        : (wheel_kd_ramp
+                               ? wheel_kd_ramp_value
+                               : (wheel_sync ? wheel_kd_by_leg[leg] : wheel_kd)));
+                selected.control = 60;
+            }
         } else if (limit_bounce) {
             LimitState& state = limit_states[index];
             const double actual_velocity = static_cast<double>(
@@ -1409,8 +2643,12 @@ void rewrite_active_frame(std::uint8_t* frame) {
                     }
                     if (state.contact_samples >= limit_contact_frames) {
                         const int contact_index = state.limit_hits;
-                        state.contact_targets[static_cast<std::size_t>(contact_index)] =
-                            state.command_position;
+                        state.contact_actual_positions[
+                            static_cast<std::size_t>(contact_index)] =
+                                actual_position;
+                        state.contact_command_positions[
+                            static_cast<std::size_t>(contact_index)] =
+                                state.command_position;
                         ++state.limit_hits;
                         state.phase_started = now;
                         std::fprintf(
@@ -1434,39 +2672,62 @@ void rewrite_active_frame(std::uint8_t* frame) {
                             torque_jump_threshold,
                             factory_torque,
                             state.direction);
-                        std::fflush(stderr);
                         if (state.limit_hits >= limit_max_hits) {
                             state.return_target = 0.5 * (
-                                state.contact_targets[0] +
-                                state.contact_targets[1]);
+                                state.contact_command_positions[0] +
+                                state.contact_command_positions[1]);
                             state.phase = LimitPhase::returning;
                             reset_limit_baseline(state);
+                            const double return_delta =
+                                state.return_target - state.command_position;
+                            const double return_step = std::min(
+                                std::abs(return_delta), command_step);
+                            const int return_direction =
+                                return_delta >= 0.0 ? 1 : -1;
+                            state.command_position +=
+                                static_cast<double>(return_direction) *
+                                return_step;
+                            selected.position = static_cast<float>(
+                                state.command_position);
+                            selected.velocity = static_cast<float>(
+                                static_cast<double>(return_direction) *
+                                commanded_speed);
                             std::fprintf(
                                 stderr,
                                 "LIMIT_SCAN_RETURN leg=%zu joint=%d hits=%d "
-                                "contact_targets=(%.5f,%.5f) "
-                                "return_target=%.5f action=midpoint\n",
+                                "contact_actual=(%.5f,%.5f) "
+                                "contact_commands=(%.5f,%.5f) "
+                                "return_target=%.5f "
+                                "action=same_cycle_return_to_midpoint\n",
                                 index / 4 + 1,
                                 joint,
                                 state.limit_hits,
-                                state.contact_targets[0],
-                                state.contact_targets[1],
+                                state.contact_actual_positions[0],
+                                state.contact_actual_positions[1],
+                                state.contact_command_positions[0],
+                                state.contact_command_positions[1],
                                 state.return_target);
-                            std::fflush(stderr);
                         } else {
                             state.direction = -state.direction;
                             state.phase = LimitPhase::backoff;
                             reset_limit_baseline(state);
+                            state.command_position +=
+                                command_step * state.direction;
+                            selected.position = static_cast<float>(
+                                state.command_position);
+                            selected.velocity = static_cast<float>(
+                                commanded_speed * state.direction);
                             std::fprintf(
                                 stderr,
                                 "LIMIT_REBOUND leg=%zu joint=%d hits=%d "
-                                "next_direction=%d\n",
+                                "next_direction=%d "
+                                "action=same_cycle_reverse_backoff\n",
                                 index / 4 + 1,
                                 joint,
                                 state.limit_hits,
                                 state.direction);
-                            std::fflush(stderr);
                         }
+                        std::fflush(stderr);
                     } else if (at_travel_cap) {
                         state.direction = -state.direction;
                         state.phase = LimitPhase::backoff;
@@ -1523,7 +2784,10 @@ void rewrite_active_frame(std::uint8_t* frame) {
                     direction * 2.0 * kPi * frequency * amplitude *
                     std::cos(phase));
             }
-            selected.torque = 0.0F;
+            const double torque_direction =
+                kCd1FactoryTorques[index] < 0.0F ? -1.0 : 1.0;
+            selected.torque = static_cast<float>(
+                torque_direction * body_torque_ff);
             selected.kp = std::max<std::int16_t>(
                 vendor_selected.kp, static_cast<std::int16_t>(body_kp));
             selected.kd = std::max<std::int16_t>(
@@ -1548,13 +2812,55 @@ void rewrite_active_frame(std::uint8_t* frame) {
                     selected.control = 4;
                     continue;
                 }
-                selected.position = vendor_selected.position;
-                selected.velocity = vendor_selected.velocity;
-                selected.torque = vendor_selected.torque;
+                float factory_position = vendor_selected.position;
+                float factory_velocity = vendor_selected.velocity;
+                float factory_torque = vendor_selected.torque;
                 if (factory_j23_reverse) {
-                    selected.position = -selected.position;
-                    selected.velocity = -selected.velocity;
-                    selected.torque = -selected.torque;
+                    factory_position = -factory_position;
+                    factory_velocity = -factory_velocity;
+                    factory_torque = -factory_torque;
+                }
+                // Scale both J2 and J3 around their captured vendor centers
+                // with the same factor.  This preserves their paired geometry
+                // while limiting travel; gains and sustained drive capability
+                // remain unchanged.
+                factory_position = static_cast<float>(
+                    static_cast<double>(centers[index]) +
+                    factory_j23_range_scale *
+                        static_cast<double>(
+                            factory_position - centers[index]));
+                factory_velocity = static_cast<float>(
+                    factory_j23_range_scale *
+                    static_cast<double>(factory_velocity));
+                if (trajectory_blend_seconds > 0.0 &&
+                    elapsed < trajectory_blend_seconds) {
+                    // Keep the final high-output gains, but join the vendor
+                    // J2/J3 trajectory from the already-held center without a
+                    // position, velocity, or feed-forward step.  The quintic
+                    // blend has zero first derivative at both ends.
+                    const double progress = std::clamp(
+                        elapsed / trajectory_blend_seconds, 0.0, 1.0);
+                    const double blend =
+                        progress * progress * progress *
+                        (progress * (progress * 6.0 - 15.0) + 10.0);
+                    const double blend_rate =
+                        30.0 * progress * progress *
+                        (progress - 1.0) * (progress - 1.0) /
+                        trajectory_blend_seconds;
+                    const double position_delta =
+                        static_cast<double>(factory_position - centers[index]);
+                    selected.position = static_cast<float>(
+                        static_cast<double>(centers[index]) +
+                        blend * position_delta);
+                    selected.velocity = static_cast<float>(
+                        blend * static_cast<double>(factory_velocity) +
+                        blend_rate * position_delta);
+                    selected.torque =
+                        static_cast<float>(blend * factory_torque);
+                } else {
+                    selected.position = factory_position;
+                    selected.velocity = factory_velocity;
+                    selected.torque = factory_torque;
                 }
                 if (j23_return_on_stall && (joint == 2 || joint == 3)) {
                     J23JointWatch& watch = j23_recovery[leg].joints[
@@ -1631,11 +2937,227 @@ void rewrite_active_frame(std::uint8_t* frame) {
         }
     }
 
+    static double next_safe_range_log = 0.0;
+    if (calibrated_safe_ranges) {
+        const std::uint32_t valid_mask =
+            feedback_valid_mask.load(std::memory_order_acquire);
+        std::size_t boundary_index = kJointCount;
+        double boundary_actual = 0.0;
+        double boundary_velocity = 0.0;
+        const char* boundary_side = "";
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (!is_selected(index) || index % 4 == 3) {
+                continue;
+            }
+            const std::size_t joint = index % 4;
+            const double requested =
+                static_cast<double>(units[index].position);
+            const double clamped = std::clamp(
+                requested,
+                safe_command_min[joint],
+                safe_command_max[joint]);
+            if (clamped != requested) {
+                units[index].position = static_cast<float>(clamped);
+                const bool pushes_below =
+                    requested < safe_command_min[joint] &&
+                    units[index].velocity < 0.0F;
+                const bool pushes_above =
+                    requested > safe_command_max[joint] &&
+                    units[index].velocity > 0.0F;
+                if (pushes_below || pushes_above) {
+                    units[index].velocity = 0.0F;
+                }
+                if (now >= next_safe_range_log) {
+                    std::fprintf(
+                        stderr,
+                        "CALIBRATED_COMMAND_CLAMP leg=%zu joint=%zu "
+                        "requested=%.6f clamped=%.6f safe=(%.6f,%.6f)\n",
+                        index / 4 + 1,
+                        joint + 1,
+                        requested,
+                        clamped,
+                        safe_command_min[joint],
+                        safe_command_max[joint]);
+                    next_safe_range_log = now + 0.25;
+                }
+            }
+            if ((valid_mask & (1U << index)) == 0) {
+                continue;
+            }
+            const double actual = static_cast<double>(
+                feedback_positions[index].load(std::memory_order_relaxed));
+            const double actual_velocity = static_cast<double>(
+                feedback_velocities[index].load(std::memory_order_relaxed));
+            const bool outward_low =
+                actual <= safe_actual_min[joint] && actual_velocity < 0.0;
+            const bool outward_high =
+                actual >= safe_actual_max[joint] && actual_velocity > 0.0;
+            if (boundary_index == kJointCount &&
+                (outward_low || outward_high)) {
+                boundary_index = index;
+                boundary_actual = actual;
+                boundary_velocity = actual_velocity;
+                boundary_side = outward_low ? "low" : "high";
+            }
+        }
+        if (boundary_index != kJointCount &&
+            torque_guard.phase == TorqueGuardPhase::monitoring) {
+            torque_guard.phase = TorqueGuardPhase::backoff;
+            torque_guard.trigger_index = boundary_index;
+            torque_guard.trigger_torque = std::abs(static_cast<double>(
+                feedback_torques[boundary_index].load(
+                    std::memory_order_relaxed)));
+            torque_guard.triggered_at = now;
+            torque_guard.calibrated_safe_boundary = true;
+            const double immediate_step = std::min(
+                torque_guard_backoff_distance,
+                torque_guard_backoff_speed * 0.005);
+            for (std::size_t candidate = 0;
+                 candidate < kJointCount;
+                 ++candidate) {
+                if (!is_selected(candidate) || candidate % 4 == 3) {
+                    continue;
+                }
+                torque_guard.backoff_start_position[candidate] =
+                    units[candidate].position;
+                double command_velocity =
+                    static_cast<double>(units[candidate].velocity);
+                if (std::abs(command_velocity) < 0.0001 &&
+                    candidate == boundary_index) {
+                    command_velocity = boundary_velocity;
+                }
+                const int motion_direction =
+                    command_velocity > 0.0001
+                        ? 1
+                        : (command_velocity < -0.0001 ? -1 : 0);
+                const int reverse_direction =
+                    motion_direction == 0 ? 0 : -motion_direction;
+                torque_guard.backoff_direction[candidate] =
+                    reverse_direction;
+                const std::size_t joint = candidate % 4;
+                units[candidate].position = static_cast<float>(std::clamp(
+                    static_cast<double>(
+                        torque_guard.backoff_start_position[candidate]) +
+                        static_cast<double>(reverse_direction) *
+                            immediate_step,
+                    safe_command_min[joint],
+                    safe_command_max[joint]));
+                units[candidate].velocity = static_cast<float>(
+                    static_cast<double>(reverse_direction) *
+                    torque_guard_backoff_speed);
+                units[candidate].torque = 0.0F;
+                const int backoff_kp =
+                    joint == 0 ? body_kp : joint23_kp;
+                const int backoff_kd =
+                    joint == 0 ? body_kd : joint23_kd;
+                units[candidate].kp = std::max<std::int16_t>(
+                    vendor_units[candidate].kp,
+                    static_cast<std::int16_t>(backoff_kp));
+                units[candidate].kd = std::max<std::int16_t>(
+                    vendor_units[candidate].kd,
+                    static_cast<std::int16_t>(backoff_kd));
+                units[candidate].control = 4;
+            }
+            std::fprintf(
+                stderr,
+                "CALIBRATED_SAFE_CONTACT leg=%zu joint=%zu side=%s "
+                "actual=%.6f actual_velocity=%.6f "
+                "safe=(%.6f,%.6f) "
+                "action=same_cycle_reverse_backoff\n",
+                boundary_index / 4 + 1,
+                boundary_index % 4 + 1,
+                boundary_side,
+                boundary_actual,
+                boundary_velocity,
+                safe_actual_min[boundary_index % 4],
+                safe_actual_max[boundary_index % 4]);
+            std::fflush(stderr);
+        }
+    }
+
+    if (torque_guard_enabled &&
+        torque_guard.phase == TorqueGuardPhase::monitoring) {
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (!is_selected(index) || index % 4 == 3) {
+                continue;
+            }
+            torque_guard.last_command_position[index] = units[index].position;
+            torque_guard.last_command_velocity[index] = units[index].velocity;
+            if (std::abs(static_cast<double>(units[index].velocity)) >= 0.0001) {
+                torque_guard.last_motion_direction[index] =
+                    units[index].velocity > 0.0F ? 1 : -1;
+            }
+            torque_guard.command_ready[index] = true;
+        }
+    } else if (
+        torque_guard_enabled &&
+        torque_guard.phase == TorqueGuardPhase::backoff) {
+        const double backoff_elapsed =
+            std::max(0.0, now - torque_guard.triggered_at);
+        const double full_backoff_seconds =
+            torque_guard_backoff_distance / torque_guard_backoff_speed;
+        bool torque_released = true;
+        for (std::size_t index = 0; index < kJointCount; ++index) {
+            if (!is_selected(index) || index % 4 == 3) {
+                continue;
+            }
+            const double torque = std::abs(static_cast<double>(
+                feedback_torques[index].load(std::memory_order_relaxed)));
+            if (torque > torque_guard_release_nm) {
+                torque_released = false;
+                break;
+            }
+        }
+        const bool completed_backoff =
+            backoff_elapsed >= full_backoff_seconds && torque_released;
+        const bool forced_passive =
+            backoff_elapsed >= torque_guard_backoff_timeout;
+        if (completed_backoff || forced_passive) {
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            torque_guard.phase = TorqueGuardPhase::released;
+            std::fprintf(
+                stderr,
+                "TORQUE_LIMIT_RELEASED leg=%zu joint=%zu elapsed=%.3f "
+                "trigger_torque=%.3f release_threshold=%.3f "
+                "trigger_source=%s reason=%s "
+                "action=passive_end\n",
+                torque_guard.trigger_index / 4 + 1,
+                torque_guard.trigger_index % 4 + 1,
+                elapsed,
+                torque_guard.trigger_torque,
+                torque_guard_release_nm,
+                torque_guard.calibrated_safe_boundary
+                    ? "calibrated_safe_boundary"
+                    : "torque",
+                completed_backoff ? "backoff_complete"
+                                  : "backoff_timeout");
+            std::fprintf(
+                stderr,
+                "ISOLATED_MOTION_END legs_mask=%d joints_mask=%d "
+                "elapsed=%.1f reason=torque_guard\n",
+                selected_legs_mask(),
+                selected_joints_mask(),
+                elapsed);
+            std::fflush(stderr);
+            finished_announced = true;
+        }
+    }
+
     if (limit_bounce) {
         bool has_body_joint = false;
         bool all_body_limits_complete = true;
         for (std::size_t index = 0; index < kJointCount; ++index) {
             if (!is_selected(index) || index % 4 == 3) {
+                continue;
+            }
+            const int joint = static_cast<int>(index % 4) + 1;
+            const bool is_held_coupled_companion =
+                hold_selected_leg_companions &&
+                ((primary_joint == 2 && joint == 3) ||
+                 (primary_joint == 3 && joint == 2));
+            if (is_held_coupled_companion) {
                 continue;
             }
             has_body_joint = true;
@@ -1658,6 +3180,39 @@ void rewrite_active_frame(std::uint8_t* frame) {
             finished_announced = true;
             return;
         }
+    }
+
+    if (wheel_position_servo && now >= next_wheel_position_log) {
+        const std::uint32_t valid_mask =
+            feedback_valid_mask.load(std::memory_order_acquire);
+        for (std::size_t leg = 0; leg < kLegCount; ++leg) {
+            const std::size_t index = leg * 4 + 3;
+            if (!is_selected(index)) {
+                continue;
+            }
+            std::fprintf(
+                stderr,
+                "WHEEL_POSITION_SAMPLE elapsed=%.3f leg=%zu "
+                "target=%.6f actual=%.6f velocity=%.6f torque=%.6f "
+                "kp=%d kd=%d feedback_valid=%d\n",
+                elapsed,
+                leg + 1,
+                wheel_position_targets[leg],
+                static_cast<double>(
+                    feedback_positions[index].load(
+                        std::memory_order_relaxed)),
+                static_cast<double>(
+                    feedback_velocities[index].load(
+                        std::memory_order_relaxed)),
+                static_cast<double>(
+                    feedback_torques[index].load(
+                        std::memory_order_relaxed)),
+                wheel_position_kp_by_leg[leg],
+                wheel_position_kd,
+                (valid_mask & (1U << index)) != 0 ? 1 : 0);
+        }
+        std::fflush(stderr);
+        next_wheel_position_log = now + 0.25;
     }
 
     static double next_feedback_log = 0.0;
@@ -1691,6 +3246,14 @@ void rewrite_active_frame(std::uint8_t* frame) {
 
 }  // namespace
 
+__attribute__((constructor)) void cd1_factory_isolator_loaded() {
+    std::fprintf(
+        stderr,
+        "ISOLATOR_LIBRARY_LOADED pid=%ld\n",
+        static_cast<long>(::getpid()));
+    std::fflush(stderr);
+}
+
 extern "C" ssize_t sendto(
     int socket,
     const void* buffer,
@@ -1698,6 +3261,21 @@ extern "C" ssize_t sendto(
     int flags,
     const sockaddr* destination,
     socklen_t destination_length) {
+    static std::atomic<bool> hook_announced{false};
+    if (!hook_announced.exchange(true, std::memory_order_acq_rel)) {
+        const auto* bytes = static_cast<const std::uint8_t*>(buffer);
+        std::fprintf(
+            stderr,
+            "ISOLATOR_SENDTO_HOOK pid=%ld first_size=%zu "
+            "header=%02x%02x%02x%02x\n",
+            static_cast<long>(::getpid()),
+            length,
+            length > 12 ? static_cast<unsigned int>(bytes[12]) : 0U,
+            length > 13 ? static_cast<unsigned int>(bytes[13]) : 0U,
+            length > 14 ? static_cast<unsigned int>(bytes[14]) : 0U,
+            length > 15 ? static_cast<unsigned int>(bytes[15]) : 0U);
+        std::fflush(stderr);
+    }
     SendTo function = real_sendto();
     if (function == nullptr) {
         return -1;
@@ -1725,9 +3303,85 @@ extern "C" ssize_t sendto(
 
     std::array<std::uint8_t, kFrameSize> rewritten{};
     std::memcpy(rewritten.data(), original, length);
+    const bool original_was_active = frame_has_active_control(original);
+    bool replay_initialization = false;
+    bool initialization_complete = false;
     {
         std::lock_guard<std::mutex> lock(rewrite_mutex);
+        if (!original_was_active) {
+            cache_initialization_frame(original);
+        }
         rewrite_active_frame(rewritten.data());
+        static const bool replay_after_gate =
+            env_integer(
+                "CD1_REPLAY_HANDSHAKE_AFTER_GATE", 0, 0, 1) != 0;
+        if (original_was_active && replay_after_gate &&
+            !exclusive_initialization_replayed &&
+            exclusive_control_gate_open()) {
+            replay_initialization = true;
+            initialization_complete = std::all_of(
+                cached_initialization_valid.begin(),
+                cached_initialization_valid.end(),
+                [](bool valid) { return valid; });
+            exclusive_initialization_replayed = true;
+        }
+    }
+    if (replay_initialization) {
+        if (!initialization_complete) {
+            auto* units = reinterpret_cast<JointUnit*>(
+                rewritten.data() + kUnitOffset);
+            for (std::size_t index = 0; index < kJointCount; ++index) {
+                make_passive(units[index]);
+            }
+            std::fprintf(
+                stderr,
+                "EXCLUSIVE_HANDSHAKE_REPLAY_FAILED "
+                "reason=missing_initialization_frame active_frame=passive\n");
+            std::fflush(stderr);
+        } else if (dry_run) {
+            std::fprintf(
+                stderr,
+                "EXCLUSIVE_HANDSHAKE_REPLAY_DRY_RUN controls=1,17,2\n");
+            std::fflush(stderr);
+        } else {
+            bool replay_ok = true;
+            for (std::size_t index = 0;
+                 index < cached_initialization_frames.size();
+                 ++index) {
+                const auto& initialization =
+                    cached_initialization_frames[index];
+                const ssize_t sent = function(
+                    socket,
+                    initialization.data(),
+                    initialization.size(),
+                    flags,
+                    destination,
+                    destination_length);
+                if (sent != static_cast<ssize_t>(initialization.size())) {
+                    replay_ok = false;
+                    break;
+                }
+                ::usleep(10000);
+            }
+            if (replay_ok) {
+                std::fprintf(
+                    stderr,
+                    "EXCLUSIVE_HANDSHAKE_REPLAY controls=1,17,2 "
+                    "after_motion_master_pause=1\n");
+            } else {
+                auto* units = reinterpret_cast<JointUnit*>(
+                    rewritten.data() + kUnitOffset);
+                for (std::size_t index = 0; index < kJointCount; ++index) {
+                    make_passive(units[index]);
+                }
+                std::fprintf(
+                    stderr,
+                    "EXCLUSIVE_HANDSHAKE_REPLAY_FAILED "
+                    "reason=sendto active_frame=passive errno=%d\n",
+                    errno);
+            }
+            std::fflush(stderr);
+        }
     }
     write_u16(
         rewritten.data() + 22,
@@ -1735,13 +3389,32 @@ extern "C" ssize_t sendto(
     if (dry_run) {
         return static_cast<ssize_t>(length);
     }
-    return function(
-        socket,
-        rewritten.data(),
-        length,
-        flags,
-        destination,
-        destination_length);
+    static const int active_command_burst =
+        env_integer("CD1_ACTIVE_COMMAND_BURST", 1, 1, 20);
+    const int burst_count = original_was_active ? active_command_burst : 1;
+    static std::atomic<bool> burst_announced{false};
+    if (burst_count > 1 &&
+        !burst_announced.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(
+            stderr,
+            "ISOLATOR_ACTIVE_COMMAND_BURST count=%d selected_only=1\n",
+            burst_count);
+        std::fflush(stderr);
+    }
+    ssize_t result = -1;
+    for (int burst = 0; burst < burst_count; ++burst) {
+        result = function(
+            socket,
+            rewritten.data(),
+            length,
+            flags,
+            destination,
+            destination_length);
+        if (result != static_cast<ssize_t>(length)) {
+            break;
+        }
+    }
+    return result;
 }
 
 extern "C" ssize_t recvfrom(
@@ -1751,6 +3424,15 @@ extern "C" ssize_t recvfrom(
     int flags,
     sockaddr* source,
     socklen_t* source_length) {
+    static std::atomic<bool> hook_announced{false};
+    if (!hook_announced.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(
+            stderr,
+            "ISOLATOR_RECVFROM_HOOK pid=%ld first_capacity=%zu\n",
+            static_cast<long>(::getpid()),
+            length);
+        std::fflush(stderr);
+    }
     RecvFrom function = real_recvfrom();
     if (function == nullptr) {
         return -1;

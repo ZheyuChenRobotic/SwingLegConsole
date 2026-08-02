@@ -1,0 +1,689 @@
+S10-26 关节测试记录
+日期：2026-07-29
+位置：C:\Users\01-05-0322\Desktop\关节\SwingLegConsole
+
+一、设备身份与连接拓扑
+
+1. 实物标识：S10 第 26 台。
+2. Wi-Fi：S10 PRO-026-5G。
+3. 默认设备入口：10.21.33.103。
+4. 设备软件平台：
+   bsp-cd1-v2-0 0.5.5-2606180722+083ed2-a86295
+   motion_master 0.4.1.1
+   运动策略日志显示 model=CD1、CD1_policy。
+5. 当前双节点分工：
+   10.21.33.103：设备主节点、motion_master、robot_server、ECAN eth1。
+   10.21.33.106：SDK/ROS2 关节控制与 /JOINTS_DATA 实时反馈节点。
+6. 103 和 106 均可 ping，SSH 22 端口均可达。
+
+二、只读反馈基线
+
+1. 106 的 /JOINTS_DATA 与 /JOINTS_DATA_10HZ 均有发布者。
+2. 已收到完整 16/16 路关节反馈。
+3. 16 路 status_word 均为 1。
+4. 首次基线温度：
+   电机约 31～35 摄氏度；
+   驱动器约 43～48 摄氏度。
+5. 结论：网络、SSH、ROS2 实时反馈与温度读取链路可用。
+
+三、腿1-J1 首轮隔离程序测试
+
+参数：
+leg=1、joint=1、8 秒、position_amplitude=0.25 rad、
+frequency=0.10 Hz、kp=400、kd=20。
+
+结果：
+1. 程序目标值持续变化，但实体反馈几乎不变。
+2. 腿1-J1 实测 range=0.000144 rad。
+3. torque_abs_max=0.023872 Nm。
+4. 用户现场确认没有发现任何关节跑通。
+5. 本轮不通过；不能把 ISOLATED_MOTION_BEGIN/END 记作实体成功。
+
+四、关节上电恢复
+
+1. 首次调用 /JOINTS/POWER command=1 返回 result=-1。
+2. 重启 103 的 motion_master 和 robot_server 后，两服务及 eth1 均恢复正常。
+3. 再次调用 /JOINTS/POWER command=1 返回 result=0。
+
+五、上电后的隔离程序复测
+
+参数与首轮相同。
+
+结果：
+1. 实体反馈仍几乎不变，腿1-J1 range=0.000116 rad。
+2. 隔离层内部 feedback_mask=0x0000。
+3. 用户未报告实体动作，按约定记为没有动作。
+4. 本轮不通过。
+
+六、原始 swing_leg_run 测试
+
+1. 在 103 上运行原始 swing_leg_run，enable_legs_mask=0x1。
+2. 程序正常进入“测试开始”，20 秒超时后停止。
+3. 用户确认腿1没有摆动、绷紧或轮子转动。
+4. 远端无 swing_leg_run 残留，motion_master 与 robot_server 均为 active。
+5. 本轮不通过。
+
+七、旧原包不动作的日志根因
+
+1. 旧原包直接争用 ECAN 时，motion_master 出现 16 路关节数据不更新。
+2. 安全控制进入：
+   驱动器状态异常；
+   关节数据异常；
+   target_mode=2（软急停）；
+   SDK 模式配置重置。
+3. 结论：当前 S10-26/CD1 v2 上不能让旧原包与 motion_master 并行争抢 ECAN。
+
+八、正式 SDK 链路测试
+
+1. 在 103 上运行 SDK 程序时，等待 /JOINTS_DATA 超时；程序在发运动前退出。
+2. 将 SDK 程序切到 106 后，成功收到 16 路反馈：
+   JOINT_POWER result=0；
+   SDK_ENTER result=200；
+   腿1-J1 目标和实际位置同步变化。
+3. 参数：
+   duration=8 秒；
+   amplitude=0.10 rad；
+   frequency=0.10 Hz；
+   kp=180；
+   kd=12；
+   torque_limit=5.0 Nm；
+   velocity_limit=0.80 rad/s；
+   temperature_limit=65 摄氏度。
+4. 数据结果：
+   腿1-J1 peak_to_peak=0.186427 rad（约 10.7 度）；
+   torque_abs_max=2.655829 Nm；
+   velocity_abs_max=0.280279 rad/s；
+   tracking_error_max=0.023959 rad；
+   MOTION_CONFIRMED_BY_FEEDBACK。
+5. 温度未触发 65 摄氏度保护。
+6. 用户随后明确确认“刚刚是成功了”“是跑通了”，现场视觉与反馈一致。
+7. 本项记为：S10-26 腿1-J1 正式 SDK 运动链路跑通。
+8. 检测到未选关节最大位移 0.172429 rad，当前单关节隔离仍需改进，
+   不能直接进入多关节协调验收。
+
+九、当前状态与下一步
+
+1. 103 的 motion_master 和 robot_server 已恢复 active。
+2. 当前没有 swing_leg_run 测试进程残留。
+3. 通信与正式 SDK 运动链路已由实时反馈和用户现场观察共同确认跑通。
+4. 下一步必须：
+   确认现场腿/关节映射；
+   限制未选关节位移；
+   再做明显的腿1-J1短动作；
+   随后按低速接近、阻力突增、速度下降、立即回退的规则寻找J1双侧限位；
+   J4是轮关节，不做机械限位搜索。
+
+十、单关节隔离复测：仅目标槽位 control_word=1
+
+时间：2026-07-29
+
+修改依据：
+1. 对照旧程序 payload/cd1_rewrite_one_wheel.txt。
+2. 旧程序先将 16 路设为 control_word=0、kp=0、kd=0，
+   仅将目标槽位改为 control_word=1。
+3. 当前程序此前把 16 路全部写成 control_word=1，并给未选躯干关节非零保持增益，
+   这是上一轮四条腿被一起主动接管的直接原因。
+
+第一次启动尝试：
+1. 电脑当时已离开 S10 PRO-026-5G，WLAN 2/3 均在 192.168.43.x。
+2. 10.21.33.106:22 不可连接，程序在 SSH 阶段退出。
+3. 本次没有进入 SDK，没有发运动命令，没有关节动作。
+
+恢复：
+1. 强制 WLAN 2 断开手机热点并连接 S10 PRO-026-5G。
+2. WLAN 2 恢复机器狗网络，10.21.33.103 和 10.21.33.106 的 SSH 均恢复。
+3. 只读反馈确认 16 路 status_word=1，电机约 32～37 摄氏度，
+   驱动约 44～50 摄氏度。
+
+实机参数：
+leg=1、joint=1、duration=6 秒、amplitude=0.08 rad、frequency=0.10 Hz、
+kp/kd=180/12、torque_limit=6 Nm、temperature_limit=65 摄氏度。
+仅腿1-J1使用 control_word=1；其余15路使用 control_word=0、kp/kd=0。
+
+程序反馈结果：
+1. JOINT_POWER result=0，SDK_ENTER result=200。
+2. SDK 进入阶段最大偏移 0.000310 rad，进入阶段平稳。
+3. 腿1-J1 peak_to_peak=0.118062 rad。
+4. 腿1-J1 torque_abs_max=1.693039 Nm。
+5. 腿1-J1 velocity_abs_max=0.104976 rad/s。
+6. 腿1-J1 tracking_error_max=0.008495 rad。
+7. 未选关节最大位移出现在腿2-J1，peak_to_peak=0.106331 rad。
+8. 温度未触发 65 摄氏度保护。
+9. 用户现场确认：仍然是4条腿一起动。
+
+结论与心得：
+1. 目标关节命令链路工作，但本轮单关节隔离失败。
+2. 当前官方 SDK 中，未选槽位 control_word=0 并不会保证实体保持不动；
+   未选关节可能继续由原控制器接管或被整机机械运动带动。
+3. 目标与最大未选关节位移接近，不能只凭目标反馈输出
+   MOTION_CONFIRMED_BY_FEEDBACK 就判定单关节成功。
+4. 下一轮让 16 路都由 SDK 接管，但其余15路显式保持各自进入 SDK 后的实时位置；
+   仅在腿1-J1目标上叠加运动，继续以现场视觉和反馈共同验收。
+
+十一、SDK后重采样并锁定15路：被进入阶段安全门拦截
+
+时间：2026-07-29
+
+计划参数：
+leg=1、joint=1、duration=4 秒、amplitude=0.06 rad、frequency=0.10 Hz；
+目标 kp/kd=180/12；
+其余躯干关节保持 kp/kd=120/8；
+未选轮关节低增益保持；
+16 路全部进行力矩、速度和温度监测。
+
+实际结果：
+1. JOINT_POWER result=0，SDK_ENTER result=200。
+2. 在目标 J1 运动阶段开始之前，SDK 进入保护检测到
+   腿3-J2 deviation=0.527121 rad，超过 0.020000 rad 安全门。
+3. 程序立即调用 SDK_EXIT 并退出，目标关节4秒摆动没有执行。
+4. SDK_EXIT result=-1，随后执行零增益清理；当前无测试进程残留。
+
+结论与心得：
+1. 本轮不是单关节成功或失败，而是“SDK进入阶段整机姿态变化”导致的前置失败。
+2. 当前单次脚本每次进入和退出 SDK，会触发底层整机策略/控制权切换，
+   这本身就可能造成四条腿动作。
+3. 不能继续用“每测试一个关节就重新进入一次 SDK”的方式验证单关节。
+4. 下一条路线应使用常驻控制器：只进入一次 SDK并持续保持16路当前位置，
+   在同一个进程内切换目标关节，最后统一退出；这样避免每轮反复触发整机姿态切换。
+
+十二、现场位移纠正：四条腿动作约1 rad
+
+用户现场明确指出：四条腿的动作不只是0.1 rad，每条腿可见动作约1 rad。
+
+数据复核：
+1. 先前报告的未选最大位移0.106331 rad，只统计了目标motion阶段，
+   没有覆盖SDK进入、退出和清理阶段，因此严重低估了整机动作。
+2. 对比相邻两轮启动前的16路基线：
+   腿3-J2从-2.601303 rad变为-4.232418 rad，变化约1.631115 rad；
+   腿3-J3从-2.676228 rad变为-4.253729 rad，变化约1.577501 rad；
+   腿1-J4从-0.085976 rad变为-0.938851 rad，变化约0.852875 rad。
+3. 上述跨轮数据与用户现场观察“四条腿约1 rad动作”一致。
+
+纠正结论：
+1. 当前SDK脚本确实触发了明显整机动作，不是轻微被动带动。
+2. 之前只报0.106331 rad属于统计窗口不完整，不能继续使用该数值描述整机幅度。
+3. 后续隔离判据必须覆盖完整生命周期：
+   进入SDK前基线、SDK进入、目标动作、回零、SDK退出、清理后稳定基线。
+4. 在弄清旧原厂隔离路径前，不再启动SDK实机动作。
+
+十三、旧成功程序复盘与当前适配结论
+
+旧成功程序的真实控制链：
+1. 控制入口是10.21.33.103；10.21.33.106只做16路反馈旁路观测。
+2. motion_master和robot_server先保持active，用于建立ECAN反馈与原厂初始化状态。
+3. 启动原厂swing_leg_run，并通过LD_PRELOAD拦截其sendto关节控制帧。
+4. 原厂1→17→2初始化帧原样放行。
+5. 检测到主动帧后复制原厂16槽数据，再逐槽改写：
+   未选15槽写为velocity=0、torque=0、kp=0、kd=0、control=1；
+   只有选中的腿/关节槽位保留或改写为主动控制。
+6. 旧程序中的ECAN control字段不能与ROS SDK control_word字段直接等同；
+   本日SDK脚本照搬数值属于错误路线。
+
+旧实机通过参数：
+1. J1：control=4、kp/kd=400/20、幅度0.25 rad、频率0.10 Hz，
+   用户现场确认侧摆成功。
+2. J2/J3：必须同腿联动，joints_mask=0x6，保留原厂Thigh+Calf轨迹；
+   不应强行只放行其中一个。
+3. J4：control=60、kp=0、kd=100、torque=0、速度+2/-2 rad/s，
+   每5秒换向；J4不做机械限位搜索。
+
+当前S10-26适配点：
+1. 本日已确认旧程序与当前motion_master同时发送时，会出现16路数据不更新、
+   关节数据异常、target_mode=2软急停和SDK模式复位。
+2. 因此不能原样复跑旧脚本，必须保留旧逐槽隔离，同时避免双控制源。
+3. 新增“第一帧主动控制闸门”：
+   原厂初始化完成后，第一帧主动ECAN帧先被阻塞；
+   监督器停止motion_master并验证其inactive；
+   同时验证robot_server仍active；
+   两项都通过后才释放目标槽位。
+4. 闸门失败时16槽全部改为被动，不允许进入动作。
+5. 测试结束必须恢复motion_master和robot_server为active。
+6. 新隔离库已在103上编译通过，原厂二进制SHA256仍为
+   53387918e6d32255f01239f9477fd98230cc6153c561f3cc79acb2079f64529d；
+   当前仅部署和编译，尚未用新闸门发出实机动作。
+
+十四、第一帧主动控制闸门纯模拟验证
+
+1. 在103上构造一帧408字节的假主动关节报文。
+2. 设置CD1_DRY_RUN=1，隔离库吞掉全部sendto报文，不向网络或ECAN发送。
+3. 设置CD1_REQUIRE_EXCLUSIVE_GATE=1；模拟监督器只创建放行标记，
+   不停止服务、不接管ECAN。
+4. 结果日志顺序：
+   EXCLUSIVE_GATE_WAITING first_active_frame=blocked；
+   EXCLUSIVE_GATE_OPEN first_active_frame=released；
+   DRY_SEND_RETURN 408；
+   DRY_GATE_EXIT=0。
+5. 结论：第一帧确实先阻塞后放行，纯模拟阶段没有运动命令和关节动作。
+
+十五、旧路径加独占闸门首轮实机：安全失败，无关节动作
+
+测试对象：
+腿1-J1，计划10秒、幅度0.08 rad、频率0.10 Hz、kp/kd=400/20；
+106全周期采集16路，躯干力矩上限6 Nm、轮关节3 Nm、温度65摄氏度。
+
+结果：
+1. 原厂程序完成5秒倒计时并到达第一帧主动控制。
+2. 隔离库输出EXCLUSIVE_GATE_WAITING，主动帧被阻塞。
+3. 后台监督器调用sudo -n systemctl stop motion_master时返回
+   “sudo: a password is required”，没有取得独占条件。
+4. 监督器没有创建放行标记；12秒后隔离库输出
+   EXCLUSIVE_GATE_FAILED stage=exclusive_timeout first_active_frame=passive。
+5. 目标J1动作没有开始，16槽保持被动；程序清理后
+   motion_master和robot_server均恢复active。
+
+106全周期数据：
+1. 采集208帧，16路最大位移均小于0.0005 rad；
+   最大值为腿2-J4 range=0.000475 rad。
+2. 腿1-J1 range=0.000137 rad，torque_abs_max=0.024239 Nm。
+3. 全部关节最大反馈力矩约0.025238 Nm。
+4. 最高电机温度37.61摄氏度，最高驱动温度50.15摄氏度。
+5. 没有出现四腿动作，没有触发力矩或温度保护。
+
+结论与修正：
+1. 闸门在监督器失败时能够阻止实机动作，安全策略有效。
+2. 失败原因是后台子进程没有继承sudo认证票据，不是关节或隔离槽位失败。
+3. 下一轮将整个监督和原厂启动脚本放入一次sudo授权的root shell，
+   使停止motion_master不再依赖后台sudo票据；其余参数不变。
+
+十六、root独占闸门复测：隔离成立，但目标关节未出力
+
+测试参数：
+腿1-J1、10秒、幅度0.08 rad、频率0.10 Hz、kp/kd=400/20；
+温度仅保留75摄氏度硬保护。
+
+执行结果：
+1. EXCLUSIVE_GATE_WAITING后，监督器成功停止motion_master。
+2. 验证motion_master=inactive、robot_server=active后输出
+   EXCLUSIVE_CONTROL_READY并释放第一主动帧。
+3. 隔离器输出：
+   ISOLATOR_ARMED legs_mask=1 joints_mask=1 other_joints=passive；
+   ISOLATED_MOTION_BEGIN/END完整。
+4. 目标命令在约0.530～0.610坐标范围内连续变化，
+   但反馈腿1-J1基本停在约0.983 rad。
+5. 测试结束后motion_master和robot_server均恢复active。
+
+106全周期反馈：
+1. 腿1-J1 range=0.000164 rad，torque_abs_max=0.025958 Nm。
+2. 16路最大range=0.000493 rad，未发生四腿动作。
+3. 全部反馈力矩处于很低水平，没有实际出力。
+
+结论：
+1. 单槽隔离和双控制源切换成功，但停止motion_master服务同时清除了
+   当前S10-26/CD1 v2需要的驱动运行态，目标关节未执行命令。
+2. 本轮不通过，不能因BEGIN/END或闸门成功记为单关节成功。
+3. 下一轮在第一主动帧前使用SIGSTOP暂停motion_master进程，
+   保留其上电、ECAN和进程状态，仅暂停其发包；
+   原厂单槽动作结束后使用SIGCONT恢复，避免stop/start清状态。
+
+十七、暂停motion_master运行态的单槽复测
+
+测试参数：
+腿1-J1、10秒、幅度0.08 rad、频率0.10 Hz、kp/kd=400/20。
+
+控制流程：
+1. 原厂初始化和5秒倒计时保持motion_master、robot_server为active。
+2. 第一主动帧被隔离闸门阻塞。
+3. 记录motion_master精确PID并发送SIGSTOP，验证进程状态为T。
+4. robot_server保持active后释放第一主动帧，只放行腿1-J1。
+5. 动作结束后发送SIGCONT恢复motion_master，两个服务保持active。
+
+数据：
+1. 103底层嗅探：
+   腿1-J1位置范围0.646785～0.953129 rad，跨度0.306344 rad；
+   torque_abs_max=1.479539 Nm；
+   其余15关节跨度约0.0001～0.0004 rad。
+2. 106 ROS全周期采集：
+   腿1-J1 range=0.000171 rad；
+   torque_abs_max=0.031573 Nm；
+   16路最大range=0.000530 rad。
+3. 两个反馈来源明显冲突。
+4. 用户未补充现场单关节确认，按约定记为未确认/未通过。
+
+判断：
+1. 103底层数据表明单槽隔离成立，只有目标槽出现大跨度和约1.48 Nm出力。
+2. 106 ROS数据未反映该动作，不能单凭103数据宣布实体通过。
+3. 1.48 Nm不是零出力，但低于此前SDK四腿动作的约1.69～2.66 Nm。
+4. 旧成功程序的正确做法仍是torque=0，由kp/kd=400/20位置环产生出力；
+   不应盲目增加直接torque。
+5. 下一轮将J1幅度提高到旧现场成功值0.25 rad，保持400/20。
+
+十八、接入正式主程序
+
+已修改controller/robot.py：
+1. 正式start_factory_motion启动前清理旧闸门文件。
+2. 第一主动帧启用CD1_REQUIRE_EXCLUSIVE_GATE=1。
+3. 自动定位motion_master PID、SIGSTOP暂停、验证T状态。
+4. robot_server保持active后才放行原厂单槽报文。
+5. 动作完成后SIGCONT恢复；异常和用户点击停止同样强制SIGCONT。
+6. 清理闸门文件并保留原有服务恢复逻辑。
+7. 正式日志改为：
+   “单槽控制循环完成；实体是否通过仍需连续反馈和现场确认”。
+
+验证：
+1. Python语法检查通过。
+2. 仓库unittest共57项，57/57通过。
+3. pytest未安装，未额外安装依赖；改用仓库现有unittest完成验证。
+
+十九、J1幅度提高到0.25 rad后的独占复测：实际出力仍接近零
+
+测试参数：
+腿1-J1、10秒、幅度0.25 rad、频率0.10 Hz、kp/kd=400/20；
+其余15槽保持被动；motion_master使用SIGSTOP/SIGCONT保留运行态；
+106采集完整16路反馈，103同时采集底层反馈。
+
+控制流程结果：
+1. 第一主动帧前成功输出EXCLUSIVE_GATE_WAITING。
+2. motion_master精确PID成功进入T状态，robot_server保持active。
+3. 输出EXCLUSIVE_GATE_OPEN和EXCLUSIVE_CONTROL_READY，动作结束后输出
+   EXCLUSIVE_CONTROL_RESTORED，motion_master恢复运行。
+4. 隔离器输出：
+   ISOLATOR_ARMED legs_mask=1 joints_mask=1 other_joints=passive；
+   ISOLATED_MOTION_BEGIN/END完整；
+   但本轮feedback_mask=0x0000。
+
+106 ROS完整生命周期数据：
+1. 共采集485帧。
+2. 腿1-J1 range=0.000171 rad。
+3. 腿1-J1 torque_abs_max=0.026864 Nm。
+4. 16路最大range=0.000438 rad，全部基本静止。
+
+103底层反馈数据：
+1. 共采集74帧。
+2. 腿1-J1 range=0.000137 rad。
+3. 腿1-J1 torque_abs_max=0.021855 Nm。
+
+结论：
+1. 两个反馈源在本轮一致表明目标关节没有实际运动。
+2. 实际扭矩只有约0.02至0.03 Nm；此前正式SDK可见运动时达到
+   2.655829 Nm，因此当前实际出力约低两个数量级。
+3. 幅度从0.08 rad提高到0.25 rad没有恢复出力，故障不是运动幅度太小，
+   也不是已经到达机械限位，而是独占后的驱动授权/初始化状态没有建立。
+4. 参数中的torque=0是原厂位置环用法，kp/kd=400/20本应根据位置误差产生扭矩；
+   当前低扭矩说明位置环命令没有真正被驱动器执行，不应盲目继续增加直接torque。
+5. 用户未报告本轮实体动作，按约定记为“没有动作”。
+6. 单关节尚未通过，当前不得开始机械限位搜索。
+7. 下一步按旧记录修正为：
+   取得反馈 -> 暂停motion_master -> 重新执行1->17->2初始化握手
+   -> 再释放第一主动单槽帧。
+
+二十、独占后重放1->17->2握手的短时实机复测
+
+测试参数：
+腿1-J1、6秒、幅度0.10 rad、频率0.10 Hz、kp/kd=400/20；
+其余15槽被动；106与103同时采集；温度硬上限75摄氏度。
+
+程序与控制链路：
+1. 隔离器成功缓存原厂三帧：
+   EXCLUSIVE_HANDSHAKE_CACHED control=1 slot=1；
+   EXCLUSIVE_HANDSHAKE_CACHED control=17 slot=2；
+   EXCLUSIVE_HANDSHAKE_CACHED control=2 slot=3。
+2. motion_master进入T暂停状态且robot_server保持active后，闸门开放。
+3. 隔离器确认在暂停后原样重发：
+   EXCLUSIVE_HANDSHAKE_REPLAY controls=1,17,2
+   after_motion_master_pause=1。
+4. 随后完成ISOLATED_MOTION_BEGIN/END，并在结束后SIGCONT恢复
+   motion_master；两项服务均恢复active。
+
+106 ROS完整生命周期数据：
+1. 共采集143帧。
+2. 腿1-J1 range=0.000137 rad。
+3. 腿1-J1 torque_abs_max=0.031259 Nm。
+4. 16路最大range=0.000347 rad，全部基本静止。
+
+103底层反馈数据：
+1. 共采集37帧。
+2. 腿1-J1 range=0.000116 rad。
+3. 腿1-J1 torque_abs_max=0.015496 Nm。
+
+结论：
+1. 暂停后的1->17->2重放已经实际执行成功，但目标关节仍没有出力。
+2. 因此“只是漏掉独占后的三帧握手”不是完整根因。
+3. 当前LD_PRELOAD路线保留原厂进程，却仍依赖motion_master维持的更高层
+   驱动运行态；暂停motion_master后，三帧握手不足以恢复位置环执行。
+4. 本轮用户未报告实体动作，按约定记为没有动作；单关节仍未通过。
+5. 下一步停止重复该路线，改用payload/cd1_cycle_controller.cpp：
+   先取得实时反馈，再真正停止motion_master，由直接控制器自行发送设备初始化、
+   1->17->2和连续单槽命令，验证完整重建ECAN控制链。
+
+二十一、旧直接控制器完整重建链路复测
+
+测试参数：
+腿1-J1、单次往返、软幅度边界正负0.08 rad、频率0.10 Hz、
+kp/kd=200/12、力矩上限6 Nm；其余15槽被动。
+
+测试前代码复核与修正：
+1. 旧控制器虽然解析frequency、kp、kd，但运动循环原来没有真正使用这些参数。
+2. 旧控制器原来没有在max_travel软边界触发换向，而是继续按硬编码1 rad/s
+   搜索，存在把短程测试变成限位搜索的风险。
+3. 已修正为按三角波速度4*amplitude*frequency生成目标，并在软边界换向；
+   已让命令行kp/kd真正写入目标槽位。
+4. Python语法、仓库57项unittest和ARM aarch64远端编译均通过。
+
+实机执行链路：
+1. 103取得初始ECAN反馈，腿1-J1中心为0.945507 rad。
+2. systemctl stop motion_master成功，返回码0。
+3. 停服务后由直接控制器重新发送control=1、17、2三帧。
+4. 仅选择腿1-J1，其余15槽保持被动。
+
+数据结果：
+1. 目标值从约0.945507变化到0.944548 rad，实际只变化约0.000137 rad。
+2. 103目标J1 torque_abs_max=0.007779 Nm。
+3. 103目标J1 velocity_abs_max=0.007452 rad/s。
+4. 106在停motion_master后没有收到可用/JOINTS_DATA，CAPTURE_FRAMES=0。
+5. 控制器随后进入等待反馈状态，外层时限到达后安全停止并恢复服务。
+6. motion_master和robot_server最终均恢复active。
+
+结论：
+1. 直接控制器的初始化与1->17->2不足以在当前S10-26上独立维持反馈链。
+2. motion_master不仅发送整机关节目标，还维持ECAN反馈或驱动心跳；
+   直接停止或SIGSTOP都会使低层链路失效，实际扭矩回落到近零。
+3. 用户未报告实体动作，按约定记为没有动作；单关节仍未通过。
+4. 下一步应抓取并识别motion_master维持链路的非关节心跳帧：
+   保留该心跳，屏蔽或改写它的16槽主动关节帧，再由单关节控制器接管目标槽。
+
+二十二、在motion_master自身进程内注入单槽隔离器
+
+路线目的：
+不停止、不暂停motion_master，由它继续维持ECAN心跳、反馈和驱动运行态；
+在它自己的发包出口改写0x8912关节帧，只让腿1-J1主动，其余15槽被动。
+
+只读抓包结论：
+1. 对正常motion_master附加两秒strace，只读观察sendto系统调用。
+2. 采样120帧，全部为408字节、命令0x8912的16关节帧。
+3. 空闲样本为16槽control=60、kp/kd=0，腿1-J1命令坐标0.610865。
+4. 说明motion_master本身确实持续维持关节发送链，理论上可在单一控制源内改写。
+
+第一次注入尝试：
+1. 通过/run/systemd/system/motion_master.service.d临时drop-in设置LD_PRELOAD和
+   单J1参数，系统显示环境变量已生效。
+2. 当时仅等待10秒，但原厂run.sh在启动真实motion_master前固定sleep 12，
+   因此实际子进程尚未启动就进入恢复流程。
+3. 106数据：腿1-J1 range=0.000130 rad，torque_abs_max=0.022239 Nm。
+4. 该轮没有发出隔离后的运动命令，不能用来判断注入算法。
+5. 临时drop-in已删除，Environment和DropInPaths恢复为空，两服务active。
+
+第二次完整等待尝试：
+1. 改为等待真实motion_master PID出现，并检查/proc/PID/maps。
+2. 已确认libcd1_factory_joint_isolator.so实际加载进motion_master子进程。
+3. 对照正常启动日志确认：真实子进程出现后约17至18秒才进入RUNNING；
+   本轮等待28秒，已覆盖初始化和计划的6秒运动窗口。
+4. 过滤版motion_master在16:57:00进入RUNNING，约6秒后按计划恢复正常服务。
+5. 但journal中没有ISOLATOR_ARMED、ISOLATED_MOTION_BEGIN或END，
+   说明动态库虽被加载，当前导出的sendto符号没有截获实际ECAN发送调用。
+6. 106实时采集超过1372帧时：
+   16路最大range=0.000530 rad；
+   16路最大torque_abs_max=0.029803 Nm；
+   未出现有效出力或实体运动。
+7. 本地脚本在打印设备日志中的Unicode勾号时触发GBK编码异常；
+   异常发生在远端28秒执行结束之后，finally恢复逻辑已运行，不影响远端恢复。
+8. 当前确认motion_master和robot_server均为active；
+   motion_master Environment为空、DropInPaths为空、正常子进程已重新进入RUNNING。
+
+结论：
+1. 本轮用户未报告实体动作，按约定记为没有动作；单关节仍未通过。
+2. 失败点不是扭矩参数，也不是等待时间，而是符号钩子位置：
+   strace能看到sendto系统调用，但LD_PRELOAD导出的sendto没有命中该调用路径。
+3. 下一步检查libecanmaster的动态符号和调用方式，确认它使用sendto、
+   __sendto、sendmsg还是直接syscall；将隔离器挂到实际调用点后再复测。
+
+二十三、motion_master注入诊断修正：file capabilities触发安全执行
+
+新增一次性诊断标记：
+1. ISOLATOR_LIBRARY_LOADED：动态库构造函数执行。
+2. ISOLATOR_SENDTO_HOOK：导出的sendto第一次实际被调用。
+3. ISOLATOR_RECVFROM_HOOK：导出的recvfrom第一次实际被调用。
+
+诊断结果：
+1. run.sh启动链中出现ISOLATOR_LIBRARY_LOADED，但PID属于run.sh/sleep等
+   前置进程。
+2. 真正motion_master启动并进入RUNNING后，仍没有SENDTO_HOOK和
+   RECVFROM_HOOK，journal也没有ARMED/BEGIN/END。
+3. readelf确认libecanmaster和motion_master引用sendto@GLIBC_2.17、
+   recvfrom@GLIBC_2.17；libecanmaster的SocketRaw路径通过PLT调用sendto。
+4. getcap确认：
+   /usr/bin/chrt具有cap_sys_nice=ep；
+   /usr/bin/taskset具有cap_sys_nice=ep；
+   原厂motion_master具有cap_net_admin、cap_net_raw、cap_sys_nice=ep。
+5. 带file capabilities的可执行文件进入动态链接器安全执行模式；
+   最终执行motion_master时LD_PRELOAD被清除，故隔离器不能截获实际发送。
+
+检查错误纠正：
+1. 上一节写到“/proc/PID/maps确认隔离库实际加载进motion_master”并不成立。
+2. 当时远端脚本执行grep后没有set -e，也没有显式检查grep返回码；
+   grep失败后仍继续echo FILTERED_LIBRARY_LOADED，造成了错误的成功标记。
+3. 新版改为if ! grep ...; then exit 31，库缺失时禁止继续测试。
+
+本轮数据：
+1. 106共采集357帧。
+2. 腿1-J1 range=0.000164 rad，torque_abs_max=0.027319 Nm。
+3. 16路最大range=0.000402 rad，全部基本静止。
+4. motion_master进入驱动状态异常和16路关节数据不更新，随后按finally恢复。
+5. 正常motion_master与robot_server均已恢复active，环境和drop-in为空。
+
+下一步：
+1. 在/run创建不带file capabilities的motion_master临时副本。
+2. systemd临时drop-in不再调用带capabilities的chrt/taskset/run.sh，
+   而是用CPUSchedulingPolicy、CPUSchedulingPriority、CPUAffinity和
+   AmbientCapabilities提供与原厂等价的实时调度及三项能力。
+3. 直接ExecStart临时副本，使LD_PRELOAD能够进入真正发包进程。
+4. 测试结束删除临时副本和drop-in，恢复原厂ExecStart。
+
+二十四、用户补充的MobaXterm原厂包静态对照
+
+用户提供：
+C:\Users\01-05-0322\Desktop\关节\swing-leg-test-260603\swing_leg_run
+C:\Users\01-05-0322\Desktop\关节\swing-leg-test-260603\swing_leg_run.ini
+
+对照结论：
+1. swing_leg_run为ARM64设备端程序，正常使用方式是通过MobaXterm/SFTP上传到
+   机器狗，再在SSH终端中执行；MobaXterm不是控制协议本身。
+2. 原始二进制SHA256为
+   53387918e6d32255f01239f9477fd98230cc6153c561f3cc79acb2079f64529d，
+   与当前一直部署和分析的原厂基线完全一致。
+3. 原始INI：
+   kp/kd=80/4；
+   swing_freq=0.5 Hz；
+   hipx_pos_list=0,-0.174,-0.174,0,0.124,0.124；
+   总位置列表跨度约0.298 rad；
+   enable_legs_mask=0x1。
+4. 当前payload/cd1_direct_test_config.txt与原始高速INI数值完全相同，
+   因此不能直接拿它做当前单关节首轮复测。
+5. 采用2026-07-22曾由用户现场确认成功的降速副本：
+   原厂二进制不改；
+   kp/kd=80/4；
+   swing_freq=0.1 Hz；
+   hipx_pos_list=0.173,0.183,0.173,0.163,0.173；
+   位置列表跨度0.020 rad；
+   enable_legs_mask=0x1。
+6. 该路线先验证原厂初始化和有效出力，不直接采用0.5 Hz高速轨迹；
+   若0.020 rad低速版能重新出力，再分级增加幅度。
+
+二十五、原厂低速路线的现场现象与主程序接入
+
+现场现象：
+1. 独立脚本首次运行原厂二进制和0.1 Hz、0.020 rad跨度配置时，
+   用户现场确认“单腿转动成功”。
+2. 该轮本地包装脚本超时，未取得完整反馈日志，因此只能确认单腿有可见动作，
+   不能据此确认“腿1-J1单关节”。
+3. 随后的受控主程序复测解释了该现象：腿掩码能限制为腿1，但腿内实际为
+   J2/J3联动，并不是J1单关节。
+
+主程序接入内容：
+1. 默认连接目标保持10.21.33.103。
+2. 主程序后端已改为直接运行原始swing_leg_run，不再默认使用本轮未出力的
+   LD_PRELOAD单槽隔离路线。
+3. 启动时由主程序写入低速INI，等待原程序打印“测试开始”，再停止
+   motion_master、保持robot_server active；动作结束后自动恢复两项服务。
+4. 每轮保留.factory_output.log和.factory_feedback.log，并把16关节range、
+   torque、velocity写入主程序日志。
+5. 原来的LD_PRELOAD隔离程序没有删除，完整架空保留在
+   RobotConnection._start_factory_motion_legacy_disabled()，主程序无调用入口。
+6. Python语法检查与58项unittest全部通过。
+
+二十六、主程序接入后的三轮受控实测
+
+第一轮：
+1. 腿1、UI选择J1、8秒、0.1 Hz、指令列表跨度0.020 rad。
+2. 原程序进入“测试开始”，motion_master停止，robot_server保持active，
+   动作后服务恢复。
+3. 腿1-J1 range=0.000075 rad，torque_abs_max=0.041263 Nm。
+4. 16路最大range=0.001527 rad，最大出现在腿1-J3。
+5. 判定：没有跑起来。
+
+第二轮：
+1. 腿1、UI选择J1、15秒、0.1 Hz、指令列表跨度0.020 rad。
+2. 腿1-J1 range=0.000116 rad，torque_abs_max=0.024137 Nm。
+3. 16路最大range=0.000274 rad，全部基本静止。
+4. 判定：没有跑起来；排除“8秒观察窗太短”这一单一原因。
+
+第三轮：
+1. 用户允许稍微加快；采用12秒、0.2 Hz、指令列表
+   0.173,0.233,0.173,0.113,0.173，跨度0.120 rad。
+2. 共取得94帧反馈。
+3. 腿1-J1：range=0.000562 rad，torque_abs_max=0.076538 Nm。
+4. 腿1-J2：range=0.063427 rad，torque_abs_max=0.259291 Nm。
+5. 腿1-J3：range=0.146070 rad，torque_abs_max=0.933913 Nm，
+   velocity_abs_max=1.965561 rad/s。
+6. 腿1-J4：range=0.000347 rad，torque_abs_max=0.005313 Nm。
+7. 其余三条腿最大range不超过0.000347 rad，基本静止。
+8. 判定：腿掩码0x1有效，确实只驱动腿1；但hipx_pos_list在当前反馈映射下
+   主要表现为腿1-J2/J3联动，目标J1没有运动。
+9. J3已经超过0.1 rad，属于可见动作；仍低于0.3 rad，并且关节不正确，
+   因此不能记为单关节跑通。
+10. 用户现场确认本轮“是有动作”，同时明确指出力度/扭矩太小；
+    因此本轮记录为“单腿内有可见联动，但出力不足且关节不正确”，不是成功。
+
+二十七、统一判定标准和下次继续顺序
+
+用户给出的位移判定标准：
+1. 关节实际range小于0.1 rad：明确记为“没有跑起来”。
+2. range达到0.1 rad但小于0.3 rad：已有可见动作，但仍“不算跑通”。
+3. range达到或超过0.3 rad：达到数据幅度标准；仍须现场确认腿号和关节号正确。
+4. 扭矩、速度作为诊断数据保留，但不能把0.3误写成扭矩阈值。
+
+当前状态：
+1. 10.21.33.103通信、原厂程序启动、动作定时、日志采集、停止和服务恢复
+   已接入主程序。
+2. 单腿选择已被数据验证；独立关节1至4尚未跑通。
+3. 当前主程序文字已改为“原厂低速单腿轨迹，独立关节映射待确认”，
+   不再把该路线误称为“J1已验证”。
+4. 本轮结束后swing_leg_run无残留进程，motion_master和robot_server均active，
+   正常motion_master子进程已恢复。
+
+下次继续顺序：
+1. 以第三轮为基准，同时抓取原厂程序发出的0x8912帧和16路反馈，
+   对比每个列表节点变化，确认命令槽位与反馈J1至J4的真实对应关系。
+2. 先把腿1-J1、J2、J3、J4逐一做到只有一个关节range超过0.1 rad，
+   再分级把正确关节幅度提高到0.3 rad。
+3. J2/J3若硬件协议要求联动，必须在界面明确标为联动模式，不能伪装单关节。
+4. J4轮关节单独使用control=60速度模式验证。
+5. 只有单关节选择和反馈均确认后，才开始寻找机械限位。
+6. kp/kd=80/4作为2026-07-29已测基线保留；用户明确指出该出力太小，
+   继续使用低扭矩重复测试比碰撞顾虑更浪费时间。
+7. 提高出力时仍保持单腿、单次短时动作、现场观察和立即停止能力；
+   数据目标为正确关节range至少0.1 rad，最终达到或超过0.3 rad。
+8. 主程序下一轮起始档已预置为kp/kd=200/10、0.2 Hz、位置列表
+   0.173,0.323,0.173,0.023,0.173，指令跨度0.300 rad。
+9. 第8项是下次实机起始配置，2026-07-29收工前没有执行，不得误记为已验证。
+10. 下次若目标关节仍低于0.1 rad，立即停止该组合并转向槽位/控制模式映射，
+    不再用同一小出力配置重复消耗时间。

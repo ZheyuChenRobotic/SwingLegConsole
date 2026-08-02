@@ -45,11 +45,29 @@ def main() -> int:
             "echo SDK_TYPES; "
             "for s in /SDK_MODE /MOTION_SDK_MODE; do "
             "printf '%s=' \"$s\"; ros2 service type \"$s\" 2>/dev/null || true; done; "
+            "echo MOTION_INTERFACES; "
+            "for t in drdds/msg/NavCmd drdds/msg/Steer; do "
+            "echo ===$t; ros2 interface show \"$t\" 2>/dev/null || true; done; "
+            "echo NAV_TOPIC_INFO; ros2 topic info -v /NAV_CMD 2>/dev/null || true; "
+            "echo ALL_MOTION_TOPICS; "
+            "ros2 topic list -t | grep -Eai 'motion|state|gait|nav|cmd' || true; "
+            "echo NAV_SAMPLE; timeout 4 ros2 topic echo /NAV_CMD --once "
+            "2>/dev/null || true; "
+            "echo MOTION_STATE_TYPES; "
+            "for t in drdds/msg/MotionState drdds/msg/MotionInfo "
+            "drdds/msg/MotionStatus drdds/msg/Gait; do "
+            "echo ===$t; ros2 interface show \"$t\" 2>/dev/null || true; done; "
+            "echo MOTION_STATE_SAMPLE; timeout 4 ros2 topic echo "
+            "/MOTION_STATE --once 2>/dev/null || true; "
+            "echo MOTION_INFO_SAMPLE; timeout 4 ros2 topic echo "
+            "/MOTION_INFO --once 2>/dev/null || true; "
             "echo JOINTSCMD; ros2 interface show drdds/msg/JointsCmd; "
             "echo JOINTCMDVALUE; ros2 interface show drdds/msg/JointCmdValue; "
             "echo TOPIC_INFO; ros2 topic info -v /JOINTS_CMD"
         )
-        code, output = robot._run("bash -lc " + shlex.quote(ros_script), timeout=35)
+        code, output = robot._run(
+            "bash -lc " + shlex.quote(ros_script), timeout=60
+        )
         print(f"ROS_GRAPH_EXIT={code}")
         print(output)
 
@@ -59,8 +77,9 @@ def main() -> int:
             "2>/dev/null || true; "
             "echo REFERENCES; "
             "grep -RInE --exclude='*.so*' "
-            "'SDK_MODE|MOTION_SDK_MODE|StartSdkControl|StopSdkControl|JOINTS_CMD' "
-            "/opt/robot/samples /opt/robot/share 2>/dev/null | head -240"
+            "'SDK_MODE|MOTION_SDK_MODE|StartSdkControl|StopSdkControl|"
+            "JOINTS_CMD|NAV_CMD|NavCmd' "
+            "/opt/robot/samples /opt/robot/share 2>/dev/null | head -500"
         )
         code, output = robot._run(sample_script, timeout=20)
         print(f"REFERENCE_EXIT={code}")

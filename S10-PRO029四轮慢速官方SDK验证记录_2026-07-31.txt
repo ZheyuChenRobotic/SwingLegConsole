@@ -1,0 +1,814 @@
+S10 PRO-029 四轮慢速官方 SDK 验证记录
+日期：2026-07-31
+
+一、设备与约束
+
+1. 电脑 WLAN2：10.21.41.20。
+2. WiFi 网关/身份入口：10.21.41.1。
+3. 内部控制主机：10.21.33.103。
+4. 官方 SDK 节点：10.21.33.106。
+5. 不再使用旧 swing_leg_run 独占总线；motion_master 必须保持在线。
+6. 所有源代码和记录只保存在电脑端。Python 源码只允许经 SSH stdin
+   在内存中执行，不上传、不编译、不修改机器狗持久文件。
+7. 运动前必须取得电脑端 Windows 命名互斥锁
+   Global\Codex_CD1_Official_SDK_Motion，并确认不存在其他单关节、
+   多关节或四轮 JOINTS_CMD 发送端。机器狗内不创建锁文件。
+
+二、此前“下发不了”的直接原因
+
+最初的内存四轮启动器错误地连接到 identity_host=10.21.33.103；
+官方 ROS 2 SDK 实际节点是 host=10.21.33.106。103 上收不到该路径所需
+的真实 /JOINTS_DATA 反馈，所以反馈安全门拒绝启动。该批测试没有进入
+有效的四轮闭环动作，不可登记为慢速成功或失败。
+
+三、电脑端修正
+
+1. 启动目标已经从 103 修正为 106。
+2. 新增严格只读阶段：只订阅 /JOINTS_DATA 和 /JOINTS_DATA_10HZ，
+   不创建 /JOINTS_CMD 发布器、不调用 /SDK_MODE、不调用关节上电服务。
+3. 只读阶段计划核对四个候选 J4 槽位 3、7、11、15 的 data_id、
+   status_word、位置、速度和力矩；单位按接口定义记录为 rad、rad/s、Nm。
+4. 运动阶段若以后恢复，SDK 接管前必须从实时反馈捕获全部 J1-J3 的当前位置，
+   并持续使用 P/D=400/20 保持；J4 不使用 1000/50。
+5. J4 初始参数保守为共同目标 0.10 rad/s、50Hz、目标领先量最大
+   0.003rad、轮速保护 0.30rad/s、P=20/20/5/5、D=2。
+6. 任一反馈陈旧、任一 J4 超速、任一 J1-J3 偏离捕获位置超过 0.03rad，
+   四轮动作立即终止并退出 SDK。
+7. 启动前增加 motion_master、robot_server、eth1、CPU 负载、
+   编译器进程、运动发送进程、/JOINTS_CMD 发布者数量检查。
+
+四、10:37 四关节一起动作事件
+
+现场现象：原本声称测试单关节，但四个 J4 一起转动。
+
+动作归属：经任务间确认，该动作来自“多关节任务”的整机 SDK 接管，
+不是本四轮慢速任务。本四轮任务在本事件前后均未调用 /SDK_MODE，
+也未发布 /JOINTS_CMD；当时只进行了电脑端源码修改和离线语法检查。
+
+多关节任务随后提供的精确信息：动作约发生在 10:37；其固定 16 槽命令
+选中数组 index 8（当时假定为腿3-J1），J1-J3 使用位置保持，四个 J4
+被设为零增益，但实体四个 J4 仍一起发生变化。该发送端已经暂停后续
+实机指令。由此更倾向于整机 SDK 接管时的未选中 J4 处理或槽位语义问题，
+而不是本轮 0.10rad/s 四轮控制参数导致。
+
+安全判定：该现象证明当前“官方 SDK 单槽等于实体单关节”的映射结论
+尚不可信。在厂家单槽隔离路线于新狗上验证以前，不允许本任务启动
+四轮运动或 SDK_MODE。后续只做离线检查，不能把软件槽位 3/7/11/15
+直接当作已验证的四个实体 J4。
+
+五、当前结果
+
+电脑端两个 Python 文件已通过 py_compile，git diff --check 未发现新增
+空白错误。实机慢速结果仍为“未验证”，不能宣称四轮同速成功。
+下一次恢复运动的必要条件是：厂家确认新狗的单槽到实体关节映射、
+共享锁空闲、其他发送端为零，并先完成零命令的只读反馈核对。
+
+六、跨页面共享规则
+
+从本节起，每一轮无论结果为成功、保护退出、启动拒绝、未进入动作，
+还是现场没有观察到动作，都必须把同一份结果同步到轮子、单关节和
+多关节相关页面。共享内容至少包括：测试时间、发送端归属、目标槽位、
+速度和增益、是否调用SDK_MODE、程序反馈结论、用户现场结论、停止原因、
+是否存在残留进程以及共享运动锁是否已经释放。
+
+本轮已共享状态：轮子任务尚未发送实机指令；未调用SDK_MODE、未发布
+JOINTS_CMD、未占共享运动锁；正在等待CPU/关节反馈恢复和厂家单槽映射
+验证。该状态已经同步给单关节页面和多关节页面。
+
+七、10:37事件统一复盘与轮子保持修正
+
+腿3任务认领的完整记录如下：其候选命令槽为index=8，原意是腿3-J1；
+J1-J3按实时位置保持，四个J4使用零增益。目标+0.002rad尚未开始，
+在全局SDK接管阶段腿3-J1扭矩已经达到26.791Nm并触发硬保护；四个J4
+位移约为0.774/0.681/0.766/0.821rad。SDK退出和补发command=0均返回-1，
+结束后已确认没有残留发送进程。
+
+通讯随后曾短暂出现零反馈和POWER=-1，目前共享检查显示已经恢复：
+103核心服务active、eth1持续收包；106反馈为16/16 status=1。
+
+离线定位结论：
+1. 反馈消息中的data_id会变化和重复，不能用来反推固定命令槽位；
+   命令帧仍按固定数组槽使用data_id=index。
+2. 全局SDK接管时，J4零增益不是静止，而是自由滚动。任何未开始运动
+   或正在退出的J4都不能再写control=0、P=0、D=0来表示保持。
+3. 电脑端四轮控制器已改为：SDK接管前捕获四个J4实时位置，等待阶段
+   全部使用control=1、P/D=8/0.8低增益位置保持；正式四轮斜坡开始后，
+   才切换到逐轮P=20/20/5/5、D=2。
+4. 此修正尚未经过实机复测；在厂家单槽隔离验证完成和SDK退出可靠性
+   恢复以前，运动入口保持锁死，不能登记为问题已解决。
+5. 共享锁已由机器狗/tmp运行锁改成电脑端Windows命名互斥锁；四轮启动器
+   的move入口默认拒绝，只允许零命令只读阶段。这样既避免跨页面并发，
+   又不在机器狗文件系统创建任何运行锁文件。
+
+八、103/106双节点只读验证
+
+第一次只读启动已连接106并看见/JOINTS_CMD图，但误在106检查103所属的
+motion_master、robot_server和eth1，因此被预检拒绝。该轮在订阅和发送前
+退出，零次发布、零次SDK调用。结论是电脑端预检节点分工错误，不是106
+无法连接或无法看见ROS图。
+
+修正为103检查核心服务、eth1和系统资源，106检查ROS图、SDK进程和反馈后，
+第二次只读验证通过：
+- 103：motion_master=active、robot_server=active、eth1=UP/LOWER_UP；
+- 103负载3.94/8核，106负载2.90/8核；
+- /JOINTS_CMD图为Publisher count=1、Subscription count=1；
+- 候选腿1-J4槽3：status=1，position=-0.814051rad，
+  velocity=-0.025539rad/s，torque=-0.000542Nm；
+- 候选腿2-J4槽7：status=1，position=+0.691935rad，
+  velocity=-0.002443rad/s，torque=+0.001007Nm；
+- 候选腿3-J4槽11：status=1，position=+0.948183rad，
+  velocity=-0.017758rad/s，torque=+0.001066Nm；
+- 候选腿4-J4槽15：status=1，position=-0.974461rad，
+  velocity=+0.043485rad/s，torque=-0.001292Nm。
+
+四个槽的reported_data_id均为3583，说明该字段在本帧重复，不能作为命令槽
+映射依据。只读程序明确输出command_topics_published=0、sdk_calls=0、
+robot_files_changed=0；本轮没有给轮子下发动作。
+
+判定：106连接、ROS图和16关节反馈读取成功；四轮慢速运动仍未验证。
+在move入口解锁前，必须先解决SDK接管期间的可靠保持和SDK退出返回-1问题。
+
+九、约11:30四轮再次一起转动的归属
+
+动作由腿3任务的“零偏移SDK接管保持”验证造成并由该任务认领；
+本轮轮子页面未发送运动指令。腿3任务的预检当时未发现其他发送端，
+腿3-J1基线为-0.905658rad/-0.000074Nm，POWER返回0，SDK_ENTER返回100。
+
+该任务已经使用data_id=index，并尝试让四个J4按接管前实时位置以
+P/D=8/0.8保持。但在HOLD_ONLY_BEGIN尚未到达、腿3目标脉冲尚未发出时，
+现场已经观察到四个轮子一起转；同时腿3-J1扭矩13.182757Nm触发8Nm
+软保护。SDK_EXIT和补发command=0均返回-1。该任务说明进程随后自行结束，
+未终止其他程序，结束后无残留发送端且16/16 status=1。
+
+新结论：现场已经否定“官方全局SDK接管时，给J4实时位置和低增益保持
+即可保证轮子不动”的假设。轮子任务不得继续采用该假设，也不能因为
+只读反馈正常就解锁官方SDK全局运动入口。
+
+十、失败轮后的共享清理确认
+
+腿3任务已将其所有SDK_MODE和JOINTS_CMD入口在电脑端源码中固定锁死，
+一次性运动授权已经删除；直接运行只会输出MOTION_REFUSED。最终只读检查
+为NO_RESIDUAL_SENDERS，未发现python stdin、ros2 topic pub、swing_leg_run、
+AutoSetHome2或cd1 controller发送进程。
+
+该任务没有终止其他程序，约11:30的失败轮由其自身保护触发后自然结束。
+轮子任务的官方SDK move入口同样继续保持默认拒绝。后续只允许离线分析和
+零命令只读检查，必须等待统一书面解除后才可恢复任何实机运动。
+
+十一、官方高层运动接口只读定位
+
+为避免再次使用会全局接管16槽的/SDK_MODE和/JOINTS_CMD，电脑端新增了
+厂家高层运动接口调查，只读确认/MOTION_SDK_MODE、/NAV_CMD、/GAIT和
+/MOTION_INFO存在。反汇编和符号信息显示/MOTION_SDK_MODE的正数命令用于
+进入高层SDK控制，非正数用于退出；/NAV_CMD提供x/y/yaw速度，/GAIT提供
+步态编号。该调查没有修改机器狗持久文件。
+
+但在103和106上调用/MOTION_SDK_MODE均超时。服务能够被ROS图发现，不代表
+服务端实际响应。两轮零速度准备阶段的身体关节最大变化分别约0.000247rad
+和0.000247rad，四个J4最大范围均不超过0.000530rad；没有达到实体运动阈值，
+不能登记为四轮慢速成功。退出请求返回-1在该高层服务协议中属于预期值，
+但入口超时意味着没有取得控制权。
+
+十二、2026-07-31中午topic-probe准备结果
+
+电脑端增加topic-probe实验入口：不调用/MOTION_SDK_MODE，不发布/SDK_MODE
+或/JOINTS_CMD，仅计划以/GAIT=0x1001和最大x_vel=0.002m/s发送2秒高层
+短脉冲。程序内判定条件为：
+1. 12个J1-J3相对基线最大变化不得超过0.03rad；
+2. 四个候选J4都必须超过0.002rad实体位移，否则记为PSEUDO_MOTION；
+3. 身体扭矩上限8Nm、轮扭矩上限5Nm、轮速上限0.30rad/s；
+4. 任一反馈超过0.20秒未更新立即保护退出。
+
+第一次启动在发送前被资源预检拒绝：103一分钟负载9.28/8核之前的一轮
+为8.91/8核。该轮command_topics_published=0、sdk_calls=0、实体动作=0。
+随后资源门改为同时要求CPU空闲率不低于25%、可用内存不少于2GB，并保留
+负载不超过核数两倍的上限；不再只用滞后的一分钟负载判定。
+
+第二次预检资源正常：103负载9.28/8核、CPU空闲58%、可用内存13266MB；
+106负载2.02/8核、CPU空闲88%、可用内存13544MB。核心服务、eth1和ROS图
+均正常，未发现冲突发送端。但控制节点15秒保护修改前的5秒等待窗口内，
+JOINTS_DATA和MOTION_INFO均为零帧，因此在发布任何GAIT/NAV_CMD前退出。
+该轮仍为command_topics_published=0、sdk_calls=0、实体动作=0。
+
+十三、CompatibilityProfile统一闭锁结论
+
+统一兼容层随后确认当前设备为S10 PRO-029，最近两轮只读反馈均为
+silent_no_frames，sleep_state=sleeping_or_feedback_silent；同时029尚无
+厂家ECAN逐槽隔离实机验证。当前电脑端统一结果为：
+- factory_ecan_isolator=blocked；
+- official_global_sdk=unsupported_for_isolated_joint；
+- selected_motion_route=none；
+- motion_allowed=0。
+
+因此topic-probe目前不得越过统一闭锁盲发。只有106先重新取得新鲜16/16、
+status_word=1反馈，并且为029四轮高层运动实验建立明确的独立受保护路线，
+才允许继续2秒探针。没有反馈或只出现多关节串动时必须登记为失败，不能把
+程序运行、ROS图存在、服务可发现或轮子自由滚动冒充稳定转速成功。
+
+十四、12:27以后反馈恢复及轮子页面复核
+
+103日志给出的故障链为：
+- 12:19:52出现大量Data frame_id error，随后关节数据30ms/50ms未更新；
+- motion_master转入Joint Damping，robot_server记录0x8007驱动状态错误和
+  0x8017关节数据更新错误；
+- 12:25和12:26两次服务初始化后仍重复出现16关节不更新；
+- 12:27:09底层重新收到joint0..15全16槽、status=0x0001的数据，并记录
+  “Status Error Recovered, Back to Normal Operation”。
+
+根任务随后共享恢复方式：/JOINTS/POWER command=1，返回result=0；反馈恢复为
+16/16、status_word=1。轮子页面没有调用该服务，也没有停止、kill或重启其他
+页面程序。
+
+轮子页面独立只读复测先因另一个兼容性只读采样进程仍在运行而预检拒绝；
+未终止该进程，等待其自然结束后复测成功：
+- 103 CPU空闲86%、可用内存13222MB；
+- 106 CPU空闲93%、可用内存13556MB；
+- motion_state=0、gait=0、运动速度为0；
+- 腿1-J4槽3：position=-0.813923，velocity=+0.015698rad/s；
+- 腿2-J4槽7：position=+0.691825，velocity=+0.010892rad/s；
+- 腿3-J4槽11：position=+0.948018，velocity=+0.006378rad/s；
+- 腿4-J4槽15：position=-0.974589，velocity=+0.021536rad/s。
+
+该轮明确输出command_topics_published=0、sdk_calls=0、
+robot_files_changed=0；没有实体动作、没有残留发送端。共享实机锁当时尚未
+解除，因此电脑端topic-probe入口再次固定为默认拒绝，理由为
+shared_motion_lock_not_released。反馈恢复只证明可以重新监测，不等于已经
+获得运动授权，也不等于四轮稳定低速已经成功。
+
+十五、反馈恢复后的10秒独立稳定窗口
+
+在根页面明确反馈已恢复、轮子可继续只读/离线后，轮子页面执行10秒双频
+只读监测。该轮仍未发布任何命令，结果如下：
+- 103：load1=4.37/8核、CPU空闲82%、可用内存13202MB；
+- 106：load1=1.09/8核、CPU空闲94%、可用内存13540MB；
+- /JOINTS_DATA：10.003秒收到2001帧，平均200.035Hz，
+  最大间隔0.024759秒，按5ms周期估算间隔缺口11；
+- /JOINTS_DATA_10HZ：收到100帧，平均9.997Hz，
+  最大间隔0.101743秒，估算丢帧0；
+- 最新关节状态为16/16 status_word=1；
+- motion_state=0、gait=0、运动速度为0；
+- POWER状态未再次调用服务，仅根据此前command=1 result=0和本轮
+  16/16 status=1推断驱动已上电。
+
+该轮command_topics_published=0、sdk_calls=0、robot_files_changed=0，
+没有实体动作、没有残留发送端；电脑端共享运动锁在进程结束后已释放。
+结论：反馈监测已稳定，0.20秒在线保护阈值有充足余量；腿3等其他页面可在
+各自安全路线和共享锁约束下继续。该结论不解除official_global_sdk禁令。
+
+轮子下一候选仍是高层/GAIT+/NAV_CMD的2秒topic-probe，参数为
+gait=0x1001、max_x_vel=0.002m/s、目标轮速观察值0.10rad/s。该路线不调用
+/SDK_MODE和/JOINTS_CMD，但尚未完成实体防伪验证，因此在根页面明确同意
+该实验窗口之前保持默认拒绝；不能用“共享锁空闲”代替路线安全验证。
+
+十六、唯一一轮受保护GAIT+NAV_CMD实体探针
+
+根页面书面批准且仅批准一轮高层四轮路线探针。轮子页面先声明归属和窗口，
+取得电脑端Global\Codex_CD1_Official_SDK_Motion互斥锁，复查103/106均无
+其他发送端后开始。路线和参数为：
+- /GAIT=0x1001、/NAV_CMD x_vel闭环爬升，硬限0.002m/s；
+- 持续2.0秒、发布20Hz、轮速观察目标0.10rad/s；
+- 不调用/MOTION_SDK_MODE、/SDK_MODE、/JOINTS_CMD；
+- J1-J3相对起点门限0.010rad，body/J4扭矩门限8/5Nm，
+  J4速度门限0.30rad/s，反馈新鲜门限0.20秒；
+- 四个J4都必须超过0.002rad位移才排除无动作伪运行。
+
+预检资源正常：103 CPU空闲81%、可用内存13202MB；106 CPU空闲97%、
+可用内存13539MB；服务和eth1正常，无冲突发送端。程序实际发布
+GAIT=58次、NAV_CMD=58次。运动窗口内motion_state始终为0，gait反馈始终
+为0，说明高层命令未被motion_master接受为当前运动目标。
+
+16轴实际反馈（range rad / torque_abs_max Nm / velocity_abs_max rad/s）：
+- 腿1：J1 0.000082/0.019430/0.025502；
+        J2 0.000076/0.015103/0.010290；
+        J3 0.000069/0.021759/0.016892；
+        J4 0.000310/0.004624/0.047912。
+- 腿2：J1 0.000103/0.014569/0.014135；
+        J2 0.000055/0.012760/0.007985；
+        J3 0.000068/0.016599/0.012214；
+        J4 0.000183/0.006598/0.055356。
+- 腿3：J1 0.000103/0.010968/0.013036；
+        J2 0.000089/0.014949/0.011760；
+        J3 0.000055/0.013047/0.014379；
+        J4 0.000073/0.007154/0.016992。
+- 腿4：J1 0.000089/0.006111/0.013354；
+        J2 0.000048/0.010602/0.005267；
+        J3 0.000055/0.013472/0.013454；
+        J4 0.000274/0.002963/0.033955。
+
+防伪结论：
+1. 12个J1-J3最大范围0.000103rad，未出现多关节误动作；
+2. 四个J4范围仅0.000310/0.000183/0.000073/0.000274rad，
+   全部低于0.002rad阈值；
+3. 程序输出PSEUDO_MOTION reason=insufficient_four_wheel_travel；
+4. 本轮是“命令已发布但高层路线未生效”，正式判定失败，不能登记为
+   四轮慢速、稳定转速或任一单轮/单关节成功；
+5. 没有飞轮、超扭矩或身体关节串动。
+
+异常退出路径实际补发零命令0.5秒；批准条件要求0.6秒并确认速度回零，
+因此本轮不能登记STOP确认通过。发现后未自动重试运动，电脑端已把
+topic-probe恢复为默认硬锁，并把后续异常清理改为至少0.6秒零命令和输出
+停止速度。
+
+随后执行纯只读清理复核：103 CPU空闲79%、106空闲94%；没有残留发送端；
+motion_state=0、gait=0、运动速度为0；四个J4当前瞬时速度分别为
+0.023646/0.011871/0.001098/0.001919rad/s，均低于0.05rad/s停止门限。
+10秒窗口为200.931Hz/10.196Hz、16/16 status=1。电脑端共享运动锁已释放，
+机器狗持久文件未改变。已恢复，其他页面可继续按共享锁规则申请窗口。
+
+十七、NAV_CMD未生效的只读根因
+
+失败轮结束后继续只读反汇编motion_master，构造器rodata明确列出实际输入：
+- /MOTION_STATE；
+- /GAIT；
+- /STEER；
+- /REAL_STEER；
+- /SDK_MODE。
+
+DdsInterface构造器为/STEER和/REAL_STEER分别创建drdds/msg/Steer订阅通道。
+HandlerSteer读取Steer.x/y/yaw后直接调用
+ThreadSafeUserCommandWrapper::UpdateVelocity(x,y,yaw,true)；
+HandlerVel同样调用UpdateVelocity，但最后参数为false。/GAIT绑定HandlerGait。
+
+构造器没有把/NAV_CMD绑定到上述速度处理器。由此可解释第十六节现象：
+轮子页面的/NAV_CMD消息虽然发布成功，但motion_state和gait均不变化，
+四个J4只有噪声级位移。失败原因是选错高层输入话题，不是速度0.002m/s
+太低，也不能通过提高速度修复。
+
+下一候选路线应为/GAIT+/STEER，而不是/GAIT+/NAV_CMD；仍不得调用
+/SDK_MODE、/MOTION_SDK_MODE或/JOINTS_CMD。但/STEER路线尚未实机验证，
+在获得新的书面批准和共享运动锁前只允许电脑端编码、离线测试和只读映射。
+
+十八、唯一一轮GAIT+STEER受保护实体探针
+
+根页面书面批准且仅批准一轮/GAIT+/STEER防伪探针。腿3页面确认不抢占，
+根页面人工保证不并发其remote锁窗口。轮子页面取得电脑端共享锁后再次
+确认无发送端，再创建发布端但保持实际发布计数为0。
+
+发布前门禁全部通过：
+- /GAIT真实订阅端2个，/STEER真实订阅端2个；
+- 2.001秒内/JOINTS_DATA收到401帧，200.403Hz，
+  最大间隔0.010274秒；
+- /JOINTS_DATA_10HZ收到20帧，9.995Hz，
+  最大间隔0.101732秒；
+- 16/16 status_word=1；
+- 此时gait_publish_count=0、steer_publish_count=0；
+- 103 CPU空闲79%、可用内存13201MB；
+- 106 CPU空闲93%、可用内存13541MB。
+
+实体窗口参数：gait=0x1001、Steer.x闭环爬升、硬限0.002m/s、2秒、20Hz，
+轮速观察目标0.10rad/s；body位移/扭矩、J4扭矩/速度、反馈新鲜度门限仍为
+0.010rad、8Nm、5Nm、0.30rad/s和0.20秒。
+
+实际发布计数：
+- /GAIT=60；
+- /STEER=60；
+- /MOTION_SDK_MODE调用=0；
+- /SDK_MODE发布/调用=0；
+- /JOINTS_CMD发布=0；
+- /NAV_CMD发布=0。
+
+运动窗口内motion_state始终为0，gait反馈始终为0。16轴最终范围、
+峰值扭矩和峰值速度如下（range rad / Nm / rad/s）：
+- 腿1：J1 0.000110/0.018341/0.011969；
+        J2 0.000082/0.012780/0.007907；
+        J3 0.000103/0.019070/0.014856；
+        J4 0.000292/0.003817/0.054273。
+- 腿2：J1 0.000082/0.018709/0.013085；
+        J2 0.000082/0.012615/0.006989；
+        J3 0.000055/0.021420/0.008743；
+        J4 0.000183/0.010627/0.025993。
+- 腿3：J1 0.000116/0.012035/0.013917；
+        J2 0.000144/0.019423/0.014104；
+        J3 0.000082/0.010702/0.012124；
+        J4 0.000109/0.008892/0.017545。
+- 腿4：J1 0.000082/0.007638/0.015747；
+        J2 0.000062/0.015413/0.007876；
+        J3 0.000096/0.009427/0.011197；
+        J4 0.000256/0.004273/0.035295。
+
+防伪结论：
+1. 四个J4范围0.000292/0.000183/0.000109/0.000256rad，
+   全部低于0.002rad实体运动门限；
+2. 程序输出PSEUDO_MOTION reason=insufficient_four_wheel_travel；
+3. 12个J1-J3最大范围0.000144rad，没有多关节误动作；
+4. 峰值扭矩和轮速均远低于保护门，没有飞轮；
+5. /STEER虽然有真实订阅端并被成功发布，当前状态0下仍未形成有效运动。
+   该路线正式登记为失败，不能提高速度继续试，也不能接入主程序冒充成功。
+
+退出阶段按修正后的异常清理路径发布至少0.6秒零Steer，最终四轮瞬时速度
+为0.0046/0.0055/0.0076/0.0003rad/s，均低于0.05rad/s停止门限，
+本轮停止确认通过。随后103和106快速残留检查均为SENDERS空；电脑端共享锁
+已释放，机器狗持久文件未改变。已恢复，下一窗口交还根任务进行零运动SHM
+修复复测，之后预留腿3 J1。轮子页面不自动重试，也不再申请插入新的实机轮。
+
+十九、STEER被忽略的状态机根因与厂家轮式模式
+
+第十八节之后只读反汇编DdsInterface::HandlerState及其rodata。/MOTION_STATE
+消息会直接调用UpdateTargetMode，状态名称与数值映射为：
+- 0：空闲；
+- 1：站立；
+- 2：软急停；
+- 3：开机阻尼；
+- 4/5：趴下相关状态；
+- 0x10（16）：小车移动；
+- 0x11（17）：RL控制；
+- 0x12（18）：关节测试；
+- 0x64（100）：SDK控制；
+- 另有自动标零和未知状态名称，尚未用于轮子任务。
+
+由此可知，第十八节虽然/STEER有两个真实订阅端，HandlerSteer也把速度写入
+UserCommand，但motion_state始终为0（空闲），状态机不会执行小车轮式速度。
+因此GAIT+STEER在state0下无动作是预期结果。
+
+厂家高层四轮候选链应进一步精确为：
+/MOTION_STATE state=0x10（小车移动） -> /GAIT -> /STEER。
+它不需要进入state=0x64的SDK控制，也不需要/SDK_MODE或/JOINTS_CMD。
+
+该链目前仅为只读映射结论，尚未验证进入0x10时的身体姿态过渡、四J4方向、
+轮速单位、退出到安全状态的顺序和停止可靠性。按页面协调顺序，轮子页面
+在根任务SHM零运动复测和腿3下一真实窗口前，不申请或插入state0x10实机轮；
+也不能因状态名明确就提前接入主程序或宣称稳定轮速已完成。
+
+二十、旧全局SDK调试入口彻底锁死
+
+离线复查发现，电脑端高层轮子启动器虽然已经锁死move和topic-probe，
+但历史遗留的zero-hold参数仍可能进入/MOTION_SDK_MODE。该入口没有在本轮
+运行，也没有造成实体动作；不过官方全局SDK已经实证会接管16槽并导致
+四个J4误动作，因此不能继续把“零速度”当成安全保持。
+
+电脑端现已增加LIVE_ZERO_HOLD_ENABLED=False，并使zero-hold直接输出：
+MOTION_LAYER_ZERO_HOLD_REFUSED
+reason=official_global_sdk_unsafe_on_s10_pro029。
+move拒绝原因也改为no_verified_motion_route，避免再暗示只要zero-hold通过
+就能恢复旧SDK路线。当前启动器的所有实机阶段均默认拒绝，仅read-only可用。
+state16候选将来必须走独立的/MOTION_STATE→/GAIT→/STEER高层路径，绝不复用
+/MOTION_SDK_MODE、/SDK_MODE或/JOINTS_CMD。
+
+本节只修改电脑端文件，没有连接机器狗、没有取得共享运动锁、没有发布任何
+运动话题，也没有修改机器狗文件。py_compile、6项轮子专项测试和
+git diff --check均通过。当前下一真实窗口已按约定交给腿3 J1；轮子页面保持
+零实机、零锁申请，不会自动开启state16探针。
+
+二十一、轮子控制器移除全局SDK执行能力
+
+第二十节先在启动器层锁死zero-hold后，继续进行结构性收口：如果只依靠启动器
+拒绝，仍存在绕过启动器、直接把payload源码经SSH stdin执行的误用可能。
+因此电脑端payload/cd1_motion_layer_wheel_controller.py已经删除：
+- /MOTION_SDK_MODE客户端及ros2 CLI回退；
+- StdSrvInt32服务类型；
+- call_motion_sdk、SDK进入/退出和external-service交接代码；
+- zero-hold控制分支。
+
+配套启动器也删除了服务调用、外部SDK交接和相关参数透传。启动器仍保留
+zero-hold这个历史参数名，仅用于在本机入口立即给出明确拒绝；payload本身
+已不接受该stage。由此即使绕过启动器直接执行payload，也不存在进入全局SDK
+的代码路径。结果报告仍固定输出motion_sdk_call_count=0、
+sdk_mode_publish_count=0、joints_cmd_publish_count=0，供每轮审计。
+
+专项断言同步改为验证上述危险字符串和调用函数在controller/launcher中均
+不存在，并以MOTION_LAYER_HIGH_LEVEL_ONLY作为高层路线标记。最终结果：
+- py_compile通过；
+- 轮子专项6/6通过；
+- 完整回归141/141通过；
+- git diff --check无新增空白错误（仅报告工作区其他既有文件的换行提示）。
+
+本节仍为纯电脑端修改：没有连接机器狗、没有占运动锁、没有发布命令、
+没有修改机器狗持久文件。state16路线仍处于unverified并保持硬锁。
+
+二十二、state16轮式策略证据与第一轮cart-probe准备
+
+只读接口检查确认drdds/msg/MotionState结构为：
+- header；
+- data.state:int32。
+本次STATE_NOW等待超时，说明/MOTION_STATE本身是命令输入而不是持续状态反馈；
+实际状态确认继续使用/MOTION_INFO中的motion_state，不把命令发布成功冒充
+状态切换成功。
+
+进一步只读反汇编得到两项关键修正：
+1. gait=0x1001的名称明确为“基础-平地”，属于腿式步态，不是轮式步态；
+2. CD1运行策略库libCD1RunPolicy.so中存在CD1CargoPolicy、wheel_idx、
+   CD1ModelInference::switchToCargo()，且updateFunctionGroup确实有调用
+   switchToCargo的分支，说明“小车移动”状态存在对应的CD1轮式/载货策略，
+   并非只有DDS状态名称。
+
+因此state16候选链由原先的
+/MOTION_STATE 0x10 -> /GAIT 0x1001 -> /STEER
+修正为
+/MOTION_STATE 0x10 -> /STEER。
+cart-probe和后续move在state16下不创建、不发布/GAIT，审计要求
+gait_publish_count=0；历史state0探针才保留/GAIT发布能力。
+
+电脑端新增且默认硬锁的cart-probe保护流程为：
+- 起始/MOTION_INFO必须为state0；
+- /MOTION_STATE和/STEER必须各有真实订阅端，发布前仍为0条命令；
+- 先以零STEER进入state16，最多等待1.50秒；
+- state16确认后继续零速稳定0.50秒，期间J1-J3相对起点不得超过0.010rad，
+  身体/J4扭矩不得超过8/5Nm，J4速度不得超过0.10rad/s；
+- 只有进入和稳定均确认后，才允许极小STEER闭环；
+- 运动期间state16若丢失立即失败；
+- 正常或异常均先发至少0.60秒零STEER，再把/MOTION_STATE恢复到进入前的
+  state0，并要求在1.50秒内从/MOTION_INFO确认；
+- 完整输出16轴range、峰值扭矩、峰值速度、四轮停止速度、三类禁用接口
+  计数和state发布计数；
+- /MOTION_SDK_MODE、/SDK_MODE、/JOINTS_CMD仍不存在执行路径。
+
+LIVE_CART_PROBE_ENABLED当前仍为False，拒绝理由为
+state16_entry_exit_not_yet_live_validated；本节没有取得运动锁、没有发布命令、
+没有修改机器狗文件。py_compile、轮子专项6/6、当前完整回归147/147、
+git diff --check均通过。下一步仅申请一轮书面批准的2秒探针，不自动重试，
+不在成功前接入主程序。
+
+二十三、第一轮state16实控申请暂缓
+
+轮子页面已向根页面提交唯一一轮cart-probe书面申请，包含state0起点、
+state16零速进入、16轴防伪、0.001m/s输入硬限、0.05rad/s目标轮速、
+零速停止和恢复state0等完整保护。根页面已收到方案，但本次窗口暂不批准：
+当前唯一实机窗口继续预留给腿3 J1 gain-gate bypass诊断。理由是state16属于
+整车模式切换，风险和影响面高于单腿小幅诊断，不应插入既定顺序。
+
+该结果登记为“调度暂缓”，不是路线失败，也不是实机预检失败；本轮
+cart-probe命令没有开始，/MOTION_STATE、/STEER、/GAIT、SDK和JOINTS命令
+均发布0次。LIVE_CART_PROBE保持False，轮子没有取得共享运动锁、没有连接
+机器狗执行动作、没有残留发送端、没有修改机器狗文件。待腿3本轮自然结束、
+清理并共享锁释放后，轮子再按当时反馈和锁状态重新申请，不自动抢占。
+
+二十四、停止与状态恢复改为进程级硬验收
+
+等待腿3窗口期间继续离线审计发现：旧release流程即使输出
+CART_MODE_EXIT_UNVERIFIED或反馈陈旧，也可能只打印日志而不改变进程返回码。
+这会让上层把“动作阶段完成、但停止/退出未确认”误记为成功。
+
+电脑端现已改为：
+- release返回布尔验收结果；
+- 零STEER后若反馈陈旧、四轮任一速度仍高于0.05rad/s或发送异常，
+  release_ok=False；
+- state16恢复到进入前state0若未由/MOTION_INFO确认，
+  release_ok=False；
+- 最终输出MOTION_LAYER_RELEASE_RESULT ok=0/1；
+- 即使动作阶段此前通过，只要release_ok=False，进程仍强制非零退出。
+
+因此未来只有“有效四轮运动、目标速度/同步/稳定性通过、零速确认通过、
+状态恢复确认通过”全部成立，程序才可能返回成功。离线修改后py_compile、
+轮子专项6/6、完整回归147/147和git diff --check通过。本节仍为0远端、
+0锁、0发布、机器狗文件0修改；cart-probe继续硬锁等待调度。
+
+二十五、state16第一轮cart-probe实机失败
+
+根页面在确认腿3上一轮结束、10Hz约10.001、16/16、发送端为空、PC/103锁
+释放后，书面批准且仅批准一轮state16 cart-probe。轮子页面临时解锁该入口，
+取得Global共享锁并在锁内重新完成资源、发送端、图和反馈预检。
+
+发布前预检：
+- 103：motion_master/robot_server active，eth1 LOWER_UP，CPU idle 83%，
+  available 13197MB；
+- 106：CPU idle 91%，available 13486MB；
+- POSSIBLE_SENDERS和SDK_POSSIBLE_SENDERS均为空；
+- /MOTION_STATE订阅端2，/STEER订阅端2；
+- 2.005秒内快速反馈400帧=199.523Hz，max gap 27.250ms；
+- 慢速反馈23帧=11.473Hz，max gap 133.065ms；
+- 16/16 status_word=1；
+- 发布前state/gait/steer计数均为0。
+
+本轮目标参数：
+- 起点state0；
+- 零STEER进入state16，timeout 1.50秒，确认后计划settle 0.50秒；
+- 只有进入确认后才允许2秒/20Hz、目标J4 0.05rad/s、
+  Steer.x硬限0.001m/s；
+- GAIT、MOTION_SDK、SDK_MODE、JOINTS_CMD、NAV均必须为0。
+
+实际结果：
+- /MOTION_STATE state16发布43次；
+- /STEER只发布零命令63次；
+- /GAIT发布0次；
+- motion_sdk/SDK_MODE/JOINTS_CMD/NAV均0次；
+- /MOTION_INFO中的实际motion_state始终为0；
+- 程序输出CART_MODE_ENTRY_UNCONFIRMED target=16 actual=0；
+- 目标轮速阶段没有开始，不能登记为低速轮动或部分成功。
+
+16轴结果（range rad / torque_abs_max Nm / velocity_abs_max rad/s）：
+- 腿1：J1 0.000116/0.019613/0.020887；
+        J2 0.000062/0.014301/0.009847；
+        J3 0.000089/0.026826/0.008371；
+        J4 0.000310/0.005329/0.044459。
+- 腿2：J1 0.000116/0.015752/0.023123；
+        J2 0.000075/0.010128/0.011642；
+        J3 0.000055/0.019210/0.009779；
+        J4 0.000201/0.006722/0.031178。
+- 腿3：J1 0.000123/0.010660/0.019940；
+        J2 0.000096/0.016689/0.013633；
+        J3 0.000075/0.011289/0.012921；
+        J4 0.000073/0.005638/0.015419。
+- 腿4：J1 0.000096/0.008218/0.010002；
+        J2 0.000062/0.015803/0.008108；
+        J3 0.000110/0.010460/0.016474；
+        J4 0.000274/0.002834/0.037367。
+
+防伪判定：
+- body最大range 0.000123rad，无多关节误动作；
+- 四J4 range仅0.000310/0.000201/0.000073/0.000274rad，均为噪声级；
+- 没有飞轮、超扭矩或实体有效位移；
+- 本轮正式结论为failed_state_entry_unconfirmed，而不是速度太低。
+
+清理与恢复：
+- 异常路径零STEER后四J4速度0.0167/0.0173/0.0154/0.0051rad/s，
+  均低于0.05rad/s；
+- 状态恢复确认state0，release_ok=1；
+- 入口立即重新设为LIVE_CART_PROBE=False；
+- 随后10秒只读复核：state0/gait0/速度命令0，200.042Hz、
+  10.197Hz、16/16 status=1，发送端为空；
+- Global共享锁已经释放，机器狗持久文件0修改。
+
+事后只读日志给出新证据：motion_master在13:30:17记录
+target_mode:16 [小车移动]，随后1秒内重复23次；13:30:19记录恢复
+target_mode:0 [空闲]。因此DDS消息和HandlerState路径确实收到目标16，
+失败点在“目标状态16没有成为实际current state”，不是发布器、订阅图或
+字段格式错误。下一轮必须定位状态迁移条件，不能靠提高STEER速度解决。
+
+二十六、Cargo真实入口映射与第二轮零速状态机探针准备
+
+第一轮失败后继续对029现有motion_master和CD1运行策略库只读反汇编，
+没有发布运动命令。得到以下硬证据：
+
+1. QwStateMachine::GetStateControllerPtr只存在current state
+   0、1、2、4、5、17和100的控制器，不存在current state16控制器。
+   因此第一轮直接发布目标16不会成功，延长时间或提高STEER都不能修复。
+2. libCD1RunPolicy.so构造函数在rodata 0x26f28处建立20组
+   RobotGaitType→FunctionGroup静态映射；其中0x5004映射到FunctionGroup=11。
+3. updateFunctionGroup的FunctionGroup跳转表中，index 11唯一调用
+   CD1ModelInference::switchToCargo()。因此0x5004就是Cargo轮式策略选择码。
+4. motion_master的HandlerGait把0x5004显示为“智能-小车”，与上述策略
+   映射互相印证；0x1001则明确是“基础-平地”腿式步态，轮子路线不再使用。
+5. 现有历史日志给出厂家正常状态序列：
+   state0发布state1后进入StandUp，立即把目标改为state17；
+   约3秒后StandUp自动进入current state17（RLControl）。
+6. 历史日志同时确认正常退出序列：RLControl收到目标state4且速度命令
+   连续归零300ms后进入LieDown，约4秒完成后自动回到state0。
+
+由此，029高层轮式候选精确修正为：
+state0 → state1（正常站立）→ target state17（RLControl）
+→ gait 0x5004（智能-小车/Cargo）→ STEER；
+退出为零STEER≥0.60秒 → target state4 → LieDown → state0。
+
+电脑端已经新增两个默认硬锁入口：
+- cargo-entry-probe：只验证零STEER进入RL/Cargo并正常回到state0，
+  active_wheel_command_count必须为0；
+- cargo-probe：只有上一入口完整通过后，才允许2秒极低速闭环。
+
+新探针在站立/趴下过渡期允许厂家预期的J1-J3位移，但仍实时限制：
+16/16 status、反馈新鲜度0.20秒、body/J4扭矩8/5Nm、
+过渡期body最大相对位移1.80rad、body速度2.0rad/s、
+J4速度0.10rad/s。进入state17且gait=0x5004、零速稳定0.50秒后，
+立即重新建立12个body轴基线；真正轮速阶段仍执行body相对偏移0.010rad、
+J4 0.30rad/s和四J4实体位移防伪。无论进入、运动或保护失败，
+release均先零STEER，再持续请求state4并用MotionInfo确认回到state0；
+未确认则release_ok=False和非零退出。
+
+本节只修改电脑端payload、launcher、inspector和专项断言；两个新实机入口
+仍为False。py_compile、轮子专项6/6、上述文件git diff --check均通过。
+本节机器狗持久文件0修改、运动命令0发布、未占Global锁、无残留发送端。
+下一轮先申请cargo-entry-probe零速状态机验证，不能跳过它直接转轮。
+随后完整离线回归152/152通过。
+
+二十七、机器狗重启前收口
+
+根页面已书面批准一轮cargo-entry零速状态机验证，但用户随后明确要求
+机器狗先重启。本轮在重启通知前尚未启动，入口仍保持
+LIVE_CARGO_ENTRY_PROBE_ENABLED=False，因此：
+- /MOTION_STATE、/GAIT、/STEER实际发布均为0；
+- active_wheel_command_count=0；
+- PC Global mutex未占用；
+- 103 /run/lock/cd1-motion.lock运行时flock未取得；
+- 无轮子发送进程，无需强停或kill任何页面程序；
+- 机器狗持久文件0修改。
+
+轮子页面已分别向根页面和腿3页面共享“本轮未启动、已恢复、可重启”，
+没有只发暂停而遗漏恢复。重启后不直接复用重启前授权，必须重新确认
+103/106服务、关节上电与16/16 status、/JOINTS_DATA约200Hz、
+/JOINTS_DATA_10HZ约10Hz、无冲突发送端和PC+103双锁，再等待明确恢复后
+执行cargo-entry零速状态机验证。
+
+二十八、重启后Cargo零速入口实机失败与路线否定
+
+机器狗重启并恢复连接后，根页面重新签发且仅签发一轮
+cargo-entry-probe零速状态机授权。轮子页面取得PC Global mutex和
+103 /run/lock/cd1-motion.lock运行时flock，在双锁内重新完成资源、
+发送端、DDS图和反馈预检：
+- motion_master、robot_server均为active，eth1为UP/LOWER_UP；
+- 103 CPU idle 83%，available 13576MB；
+- 106 CPU idle 94%，available 13697MB；
+- /JOINTS_DATA约200.254Hz，max gap 0.029145秒；
+- /JOINTS_DATA_10HZ约9.988Hz，max gap 0.106650秒；
+- 16/16 status_word=1，POSSIBLE_SENDERS为空。
+
+本轮唯一命令序列为state0→target1→target17→GAIT 0x5004，
+STEER全程严格为零；没有进入任何主动轮速阶段。实际发布计数：
+- /MOTION_STATE 139次；
+- /GAIT 0x5004 159次；
+- 零/STEER 159次；
+- active_wheel_command_count=0；
+- /MOTION_SDK_MODE、/SDK_MODE、/JOINTS_CMD、/NAV_CMD均0次；
+- 机器狗持久文件0修改。
+
+状态切换过程中，body速度达到2.2150rad/s，超过2.0rad/s保护门，
+程序立即进入既定退出流程。16轴结果表明这不是轮子低速或单槽动作，
+而是整机站立/Cargo姿态变换：
+- body最大range=2.908517rad；
+- body最大torque_abs_max=51.897812Nm；
+- 四个J4 range=1.534638/1.454725/1.488655/1.499448rad；
+- 四个J4 velocity_abs_max=
+  0.959420/0.799317/0.829158/0.783715rad/s。
+
+用户现场明确确认“所有关节都动了”，轮子页面认领本轮发送。
+因此本轮正式判定为failed_whole_body_cargo_transition；它不能登记为
+轮子低速、轮子稳定、单轮、单腿或部分成功。state0→1→17→Cargo
+属于整车姿态/策略切换，已经被实机证实不适合作为“只动J4”的入口，
+后续不得重试，也不得通过放宽body门限或提高速度继续使用。
+
+退出阶段最终报告current state=0，但当时四个J4速度仍为
+0.6412/0.6134/0.6549/0.6630rad/s，高于0.05rad/s停止门，
+因此release_ok=0，进程非零退出，未把“回到state0”冒充完整安全释放。
+随后独立执行零发布只读复核：
+- motion_state=0、gait=0、velocity命令=(0,0,0)；
+- 四个J4瞬时速度=
+  +0.013165/-0.016841/+0.004891/+0.018632rad/s；
+- /JOINTS_DATA约200.115Hz，/JOINTS_DATA_10HZ约9.996Hz；
+- 16/16 status_word=1，POSSIBLE_SENDERS为空。
+
+LIVE_CARGO_ENTRY_PROBE_ENABLED已立即锁回False；本轮未重试，
+103运行时flock和PC Global mutex均已释放，无残留发送端。
+已向根、腿3和兼容页面成对共享“已恢复，可继续”。
+
+二十九、历史只动目标关节路线复核
+
+重新对照代码、旧TXT和历史现场记录，真正实现只动指定腿/槽位的案例
+不是ROS整车状态机，而是：
+1. 103原厂swing_leg_run完成机型识别、ECAN初始化和控制会话；
+2. LD_PRELOAD隔离器在原厂0x8912命令帧发送前逐帧改写16槽；
+3. CD1_LEGS_MASK选择目标腿，CD1_JOINTS_MASK选择目标关节；
+4. 只有选中槽进入主动控制，其余槽保持被动或按机械耦合需要保持；
+5. 外部16轴反馈和现场观察共同判定是否存在伪动作。
+
+历史硬证据包括：
+- 腿1-J1 range=0.935146rad，其他15槽最大约0.020818rad，
+  用户现场确认目标单关节活动通过；
+- 腿2-J4使用control=60、Kp=0、Kd=100、速度正负2rad/s，
+  用户现场确认正反转；
+- 四轮旧测试使用legs_mask=0xF、joints_mask=0x8，
+  J1-J3不参与，证明J4槽位能够被单独选择。
+
+但是旧工具live_factory_isolated_joint_v090.py会上传并在机器狗上编译，
+不符合当前“全部编码只在电脑、机器狗文件只读不改”的硬要求。
+029下一安全候选必须改为：只校验并调用机器狗现有固定目录中的
+swing_leg_run、INI和隔离器，通过电脑端SSH环境变量选择单个J4，
+不上传、不编译、不替换任何狗内文件。先用一个J4做极短低速防伪，
+只有16轴证明J1-J3不动且目标J4真实动作后，才扩展为四J4，
+再进行不同阻力下的实际速度标定与闭环同步。
+
+三十、029现有厂家逐槽J4只读启动器与零命令预检
+
+电脑端新增tools/live_existing_factory_wheel_no_deploy.py，并在
+tools/live_existing_factory_no_deploy.py中以显式allow_wheel能力增加
+J4专用构造分支。默认腿部入口仍拒绝J4，只有新轮子启动器可以显式开启；
+新入口自身的LIVE_WHEEL_MOVE_ENABLED仍固定为False。
+
+该入口固定满足：
+- 不上传、不编译、不替换、不编辑机器狗持久文件；
+- 只调用/home/user/swing-leg-test中已有的swing_leg_run、
+  swing_leg_run.ini、libcd1_factory_joint_isolator.so和
+  cd1_feedback_sniffer；
+- 每次运行前后校验四个现有文件SHA256；
+- 只允许target_joint=4、joints_mask=0x8；
+- 单轮防伪阶段只允许一个legs_mask；
+- 不存在/MOTION_SDK_MODE、/SDK_MODE、/JOINTS_CMD、
+  /MOTION_STATE、/GAIT、/STEER或/NAV_CMD执行路径；
+- 使用PC Global mutex和103现有user属主运行锁的只读open+flock；
+- 未选15槽由隔离器改为passive，不使用零增益主动码冒充保持；
+- J4使用control=4反馈位置斜坡，不再把旧control=60的velocity字段
+  当成真实轮速；
+- 初始目标0.05rad/s、Kp/Kd=10/1、位置误差上限0.005rad；
+- 反馈超过0.20秒或J4实际速度超过0.15rad/s立即全被动；
+- 现有raw sniffer必须输出16轴range、峰值扭矩和峰值速度；
+- 单轮验收要求目标J4 range至少0.020rad、12个J1-J3各不超过
+  0.010rad、其余J4各不超过0.010rad。
+
+第一次零命令预检因发送端grep把自身bash命令行中的检查表达式匹配为
+发送端而拒绝；清理、16/16和双锁均正常，运动发布为0。该误判已改成
+逐个检查/proc/PID/comm和cmdline，只把真实swing_leg_run、
+AutoSetHome2、cd1_*controller、ros2 topic pub和python3 -u -
+登记为发送端，不再匹配预检自身。
+
+修复后同一零命令预检实机通过：
+- 103 CPU idle 86%，available 13559MB；
+- 四个现有文件hash 4/4精确匹配；
+- J4位置伺服、超速保护、保护日志和位置采样能力4/4存在；
+- /JOINTS_DATA_10HZ取得16/16 status_word=1；
+- 发送端为空，103 flock可取得；
+- 目标配置为腿1-J4、legs_mask=0x1、joints_mask=0x8、
+  0.05rad/s、Kp/Kd=10/1、max_error=0.005rad、overspeed=0.15rad/s；
+- command_count=0，robot_files_changed=0；
+- 后验服务active、运行时文件clean、发送端为空、103 flock释放、
+  16/16反馈继续正常。
+
+py_compile和轮子/无部署/运动层共37项专项测试通过。轮子页面已向根页面
+申请下一唯一单轮实体窗口；若其他腿任务正在占锁，等待其自然结束，
+不停止、kill或重启其他页面。
