@@ -51,6 +51,7 @@ from controller.robot import (
     RobotConnection,
     RobotError,
 )
+from controller.reference_runtime import DebugTraceRecorder, ReferenceRuntimeError
 from controller.temperature import (
     TemperatureSnapshot,
     TemperatureStreamClient,
@@ -1534,6 +1535,33 @@ class MainWindow(QMainWindow):
         params = self._parameters()
         legs = self._selected_legs()
         joints = self._selected_joints()
+        # PC-local planning deliberately happens before any remote operation.
+        # It records the exact reference-package identity and the requested
+        # fatigue segmentation without sending a command or changing the dog.
+        try:
+            fatigue_plan = self.robot.build_reference_fatigue_plan(
+                self.archive_path,
+                legs,
+                joints,
+                params,
+            )
+            trace = DebugTraceRecorder(
+                self.data_dir / "debug" / "fatigue", fatigue_plan.run_id
+            )
+            trace_path = trace.record(
+                "plan.created",
+                plan=fatigue_plan.to_dict(),
+                connection_host=self.robot.host_label,
+                action="no_remote_command_sent_by_planner",
+            )
+        except ReferenceRuntimeError as exc:
+            QMessageBox.warning(self, "疲劳计划未通过", str(exc))
+            return
+        self._append_local_log(
+            "Debug",
+            f"local fatigue plan={trace_path.name}; segments={fatigue_plan.segment_count}; "
+            f"estimated_minutes={fatigue_plan.estimated_seconds / 60:.1f}; planner_sent=0",
+        )
         self._append_local_log(
             "操作", "正在启动J1及J2/J3成对组合保护控制…"
         )

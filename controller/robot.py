@@ -30,6 +30,7 @@ from .compatibility import (
     parse_node_probe,
     unavailable_node,
 )
+from .reference_runtime import FatiguePlan, create_fatigue_plan
 
 
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
@@ -577,6 +578,35 @@ class RobotConnection:
         with self._lock:
             rows = [line for seq, line in self._logs if seq > sequence]
             return self._log_sequence, rows
+
+    def build_reference_fatigue_plan(
+        self,
+        archive_path: Path,
+        legs: list[int] | tuple[int, ...],
+        joints: list[int] | tuple[int, ...],
+        parameters: dict[str, Any],
+    ) -> FatiguePlan:
+        """Build a local fatigue schedule without touching the robot.
+
+        The schedule is anchored to the original vendor archive and inherits
+        the current CompatibilityProfile gate.  It does not deploy, modify, or
+        invoke the reference executable; a later executor must still complete
+        its own fresh compatibility and feedback checks.
+        """
+        profile = self._compatibility_profile
+        return create_fatigue_plan(
+            archive_path,
+            legs=legs,
+            joints=joints,
+            cycle_count=parameters.get("cycle_count", 1),
+            cycle_seconds=parameters.get("motion_seconds", 8.0),
+            segment_cycles=parameters.get("fatigue_segment_cycles", 20),
+            pause_seconds=parameters.get("fatigue_pause_seconds", 5.0),
+            maximum_hours=parameters.get("fatigue_maximum_hours", 8.0),
+            temperature_limit_celsius=parameters.get("temperature_limit", 65.0),
+            route_motion_allowed=bool(profile and profile.motion_allowed),
+            route_name=profile.selected_motion_route if profile else "none",
+        )
 
     def _probe_server_key(self, host: str, port: int, timeout: float = 8.0) -> paramiko.PKey:
         sock = socket.create_connection((host, port), timeout=timeout)
