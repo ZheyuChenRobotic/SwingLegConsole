@@ -10,11 +10,16 @@ from controller.reference_runtime import (
     DebugTraceRecorder,
     FatigueCheckpoint,
     FatigueSession,
+    LimitObservation,
     ReferenceRuntimeError,
+    SegmentResult,
+    create_limit_probe_plan,
     create_fatigue_plan,
+    evaluate_limit_observation,
     evaluate_checkpoint,
     inspect_reference_package,
     parse_auto_zero_log,
+    run_fatigue_session,
 )
 
 
@@ -140,6 +145,83 @@ class ReferenceRuntimeTests(unittest.TestCase):
             )
         )
         self.assertIn("temperature_limit_exceeded", session.stop_reason)
+
+    def test_runner_uses_adapter_only_and_records_two_clean_segments(self) -> None:
+        plan = create_fatigue_plan(
+            ARCHIVE,
+            legs=[1],
+            joints=[1],
+            cycle_count=3,
+            cycle_seconds=10,
+            segment_cycles=2,
+            route_motion_allowed=True,
+            route_name="verified_vendor_route",
+        )
+        starts: list[tuple[int, int]] = []
+        stops: list[str] = []
+
+        def await_segment(index: int, count: int) -> SegmentResult:
+            return SegmentResult(
+                completed_cycles=count,
+                checkpoint=FatigueCheckpoint(index, count, True, 16, 40.0, True, "none"),
+                cleanup_confirmed=True,
+                output_summary="adapter-clean",
+            )
+
+        session = run_fatigue_session(
+            plan,
+            start_segment=lambda index, count: starts.append((index, count)),
+            await_segment=await_segment,
+            emergency_stop=stops.append,
+        )
+        self.assertEqual(starts, [(1, 2), (2, 1)])
+        self.assertEqual(session.state, "complete")
+        self.assertEqual(stops, [])
+
+    def test_runner_stops_when_adapter_cannot_confirm_cleanup(self) -> None:
+        plan = create_fatigue_plan(
+            ARCHIVE,
+            legs=[1],
+            joints=[1],
+            cycle_count=1,
+            cycle_seconds=10,
+            route_motion_allowed=True,
+            route_name="verified_vendor_route",
+        )
+        stopped: list[str] = []
+        session = run_fatigue_session(
+            plan,
+            start_segment=lambda _index, _count: None,
+            await_segment=lambda index, count: SegmentResult(
+                count,
+                FatigueCheckpoint(index, count, True, 16, 40.0, True, "none"),
+                False,
+            ),
+            emergency_stop=stopped.append,
+        )
+        self.assertEqual(session.state, "aborted")
+        self.assertEqual(stopped, ["segment_cleanup_unconfirmed"])
+
+    def test_limit_probe_uses_contact_evidence_and_never_zeroes(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1],
+            joints=[1],
+            approach_speed=0.05,
+            maximum_travel=0.5,
+            torque_confirm_nm=2.0,
+            stall_speed=0.02,
+            tracking_error=0.01,
+            backoff_distance=0.04,
+            feedback_timeout_seconds=0.75,
+            route_motion_allowed=False,
+        )
+        self.assertFalse(plan.execution_allowed)
+        observation = LimitObservation(1, 1, 0.1, 0.4, 0.01, 2.1, 0.02)
+        self.assertEqual(
+            evaluate_limit_observation(plan, observation),
+            "limit_contact_confirmed_backoff_required",
+        )
+        self.assertFalse(plan.auto_zero_policy.automatic_limit_zeroing)
 
     def test_debug_trace_redacts_and_stays_on_pc(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

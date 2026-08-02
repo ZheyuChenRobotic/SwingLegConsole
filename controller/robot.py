@@ -30,7 +30,12 @@ from .compatibility import (
     parse_node_probe,
     unavailable_node,
 )
-from .reference_runtime import FatiguePlan, create_fatigue_plan
+from .reference_runtime import (
+    FatiguePlan,
+    LimitProbePlan,
+    create_fatigue_plan,
+    create_limit_probe_plan,
+)
 
 
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
@@ -617,6 +622,33 @@ class RobotConnection:
             pause_seconds=parameters.get("fatigue_pause_seconds", 5.0),
             maximum_hours=parameters.get("fatigue_maximum_hours", 8.0),
             temperature_limit_celsius=parameters.get("temperature_limit", 65.0),
+            route_motion_allowed=bool(profile and profile.motion_allowed),
+            route_name=profile.selected_motion_route if profile else "none",
+        )
+
+    def build_reference_limit_probe_plan(
+        self,
+        legs: list[int] | tuple[int, ...],
+        joints: list[int] | tuple[int, ...],
+        parameters: dict[str, Any],
+    ) -> LimitProbePlan:
+        """Build the PC-only approach/confirm/backoff contract for a route adapter."""
+        profile = self._compatibility_profile
+        selected_joints = {int(joint) for joint in joints}
+        torque_limit = parameters.get(
+            "wheel_torque_limit" if selected_joints == {4} else "torque_limit",
+            2.0 if selected_joints == {4} else 3.0,
+        )
+        return create_limit_probe_plan(
+            legs=legs,
+            joints=joints,
+            approach_speed=parameters.get("limit_speed", 0.05),
+            maximum_travel=parameters.get("limit_max_travel", parameters.get("motion_amplitude", 0.25)),
+            torque_confirm_nm=torque_limit,
+            stall_speed=parameters.get("stall_velocity", parameters.get("velocity_limit", 0.03)),
+            tracking_error=parameters.get("tracking_error", 0.01),
+            backoff_distance=parameters.get("position_margin", 0.015),
+            feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
         )

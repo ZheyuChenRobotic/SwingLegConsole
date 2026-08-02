@@ -1545,12 +1545,18 @@ class MainWindow(QMainWindow):
                 joints,
                 params,
             )
+            limit_plan = self.robot.build_reference_limit_probe_plan(
+                legs,
+                joints,
+                params,
+            )
             trace = DebugTraceRecorder(
                 self.data_dir / "debug" / "fatigue", fatigue_plan.run_id
             )
             trace_path = trace.record(
                 "plan.created",
                 plan=fatigue_plan.to_dict(),
+                limit_probe_plan=limit_plan.to_dict(),
                 connection_host=self.robot.host_label,
                 action="no_remote_command_sent_by_planner",
             )

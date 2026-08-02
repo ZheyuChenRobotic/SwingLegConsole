@@ -13,11 +13,10 @@ import json
 import math
 import re
 import time
-import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from .archive import ArchiveError, inspect_archive
@@ -165,6 +164,206 @@ class FatigueCheckpoint:
     route_still_allowed: bool
     residual_sender_state: str
     note: str = ""
+
+
+@dataclass(frozen=True)
+class SegmentResult:
+    """The sole input a hardware-specific segment adapter returns to the PC."""
+
+    completed_cycles: int
+    checkpoint: FatigueCheckpoint
+    cleanup_confirmed: bool
+    output_summary: str = ""
+
+
+def run_fatigue_session(
+    plan: FatiguePlan,
+    *,
+    start_segment: Callable[[int, int], None],
+    await_segment: Callable[[int, int], SegmentResult],
+    emergency_stop: Callable[[str], None],
+    trace: "DebugTraceRecorder | None" = None,
+    pause: Callable[[float], None] | None = None,
+) -> FatigueSession:
+    """Run a verified adapter through the PC-side segmented safety contract.
+
+    This generic runner deliberately does not know SSH, ROS, ECAN, or a
+    package-specific command line.  A route adapter must supply its own start,
+    observation and cleanup implementation.  The runner owns the sequencing
+    and error contract so every route receives the same fail-closed long-run
+    behavior and structured diagnostics.
+    """
+    session = FatigueSession(plan)
+    session.arm()
+    if trace is not None:
+        trace.record("session.armed", plan=plan.to_dict())
+    while True:
+        segment_cycles = session.begin_segment()
+        if segment_cycles == 0:
+            break
+        index = session.current_segment
+        if trace is not None:
+            trace.record(
+                "segment.start_requested",
+                segment_index=index,
+                requested_cycles=segment_cycles,
+                completed_cycles=session.completed_cycles,
+            )
+        try:
+            start_segment(index, segment_cycles)
+            result = await_segment(index, segment_cycles)
+        except Exception as exc:
+            reason = f"adapter_exception={exc.__class__.__name__}"
+            try:
+                emergency_stop(reason)
+            finally:
+                session.abort(reason)
+            if trace is not None:
+                trace.record("session.aborted", reason=reason)
+            return session
+        if not result.cleanup_confirmed:
+            reason = "segment_cleanup_unconfirmed"
+            try:
+                emergency_stop(reason)
+            finally:
+                session.abort(reason)
+            if trace is not None:
+                trace.record(
+                    "segment.cleanup_failed",
+                    segment_index=index,
+                    output_summary=result.output_summary,
+                )
+            return session
+        healthy = session.finish_segment(result.completed_cycles, result.checkpoint)
+        if trace is not None:
+            trace.record(
+                "segment.finished",
+                segment_index=index,
+                completed_cycles=result.completed_cycles,
+                session_state=session.state,
+                stop_reason=session.stop_reason,
+                checkpoint=asdict(result.checkpoint),
+                output_summary=result.output_summary,
+            )
+        if not healthy:
+            try:
+                emergency_stop(session.stop_reason)
+            finally:
+                if trace is not None:
+                    trace.record("session.blocked", reason=session.stop_reason)
+            return session
+        if session.state == "complete":
+            if trace is not None:
+                trace.record("session.complete", completed_cycles=session.completed_cycles)
+            return session
+        if plan.pause_seconds and pause is not None:
+            if trace is not None:
+                trace.record("segment.pause", seconds=plan.pause_seconds)
+            pause(plan.pause_seconds)
+
+
+@dataclass(frozen=True)
+class LimitProbePlan:
+    """A per-selected-joint approach/confirm/backoff/return contract.
+
+    This is derived from the useful state-machine shape of the vendor homing
+    logs.  It is not AutoSetHome2, does not zero a joint, and does not create a
+    remote command.
+    """
+
+    selection: MotionSelection
+    approach_speed: float
+    maximum_travel: float
+    torque_confirm_nm: float
+    stall_speed: float
+    tracking_error: float
+    backoff_distance: float
+    feedback_timeout_seconds: float
+    execution_allowed: bool
+    blocked_reason: str
+    auto_zero_policy: AutoZeroPolicy = field(default_factory=AutoZeroPolicy)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class LimitObservation:
+    leg: int
+    joint: int
+    feedback_age_seconds: float
+    position: float
+    velocity: float
+    torque: float
+    tracking_error: float
+
+
+def create_limit_probe_plan(
+    *,
+    legs: Any,
+    joints: Any,
+    approach_speed: Any,
+    maximum_travel: Any,
+    torque_confirm_nm: Any,
+    stall_speed: Any,
+    tracking_error: Any,
+    backoff_distance: Any,
+    feedback_timeout_seconds: Any,
+    route_motion_allowed: bool = False,
+    route_name: str = "none",
+) -> LimitProbePlan:
+    selection = MotionSelection(
+        legs=_normalise_ids(legs, name="legs"),
+        joints=_normalise_ids(joints, name="joints"),
+    )
+    try:
+        values = {
+            "approach_speed": float(approach_speed),
+            "maximum_travel": float(maximum_travel),
+            "torque_confirm_nm": float(torque_confirm_nm),
+            "stall_speed": float(stall_speed),
+            "tracking_error": float(tracking_error),
+            "backoff_distance": float(backoff_distance),
+            "feedback_timeout_seconds": float(feedback_timeout_seconds),
+        }
+    except (TypeError, ValueError) as exc:
+        raise ReferenceRuntimeError("limit probe values must be numeric") from exc
+    bounds = {
+        "approach_speed": (0.001, 0.25),
+        "maximum_travel": (0.005, 2.5),
+        "torque_confirm_nm": (0.05, 30.0),
+        "stall_speed": (0.001, 0.25),
+        "tracking_error": (0.001, 0.30),
+        "backoff_distance": (0.002, 0.20),
+        "feedback_timeout_seconds": (0.10, 5.0),
+    }
+    for key, value in values.items():
+        lower, upper = bounds[key]
+        if not math.isfinite(value) or not lower <= value <= upper:
+            raise ReferenceRuntimeError(f"{key} must be between {lower:g} and {upper:g}")
+    if values["backoff_distance"] >= values["maximum_travel"]:
+        raise ReferenceRuntimeError("backoff_distance must be smaller than maximum_travel")
+    allowed = bool(route_motion_allowed) and route_name not in {"", "none"}
+    return LimitProbePlan(
+        selection=selection,
+        execution_allowed=allowed,
+        blocked_reason="" if allowed else f"verified isolated limit route required; route={route_name or 'none'}",
+        **values,
+    )
+
+
+def evaluate_limit_observation(plan: LimitProbePlan, observation: LimitObservation) -> str:
+    """Classify an adapter observation without treating it as a zero event."""
+    if (observation.leg not in plan.selection.legs or observation.joint not in plan.selection.joints):
+        return "unselected_joint_feedback"
+    if not math.isfinite(observation.feedback_age_seconds) or observation.feedback_age_seconds > plan.feedback_timeout_seconds:
+        return "feedback_stale"
+    values = (observation.position, observation.velocity, observation.torque, observation.tracking_error)
+    if not all(math.isfinite(value) for value in values):
+        return "feedback_non_finite"
+    if abs(observation.torque) >= plan.torque_confirm_nm and abs(observation.velocity) <= plan.stall_speed and abs(observation.tracking_error) >= plan.tracking_error:
+        return "limit_contact_confirmed_backoff_required"
+    return "approach_continue"
 
 
 @dataclass
