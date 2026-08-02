@@ -134,6 +134,72 @@ class MotionSelection:
 
 
 @dataclass(frozen=True)
+class WheelLowSpeedPlan:
+    """PC-side contract for the J4 feedback-clamped position-ramp route."""
+
+    legs: tuple[int, ...]
+    target_speed_rad_s: float
+    acceleration_rad_s2: float
+    maximum_position_lead_rad: float
+    feedback_timeout_seconds: float
+    execution_allowed: bool
+    blocked_reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def create_wheel_low_speed_plan(
+    *,
+    legs: Any,
+    target_speed_rad_s: Any,
+    acceleration_rad_s2: Any = 0.03,
+    maximum_position_lead_rad: Any = 0.05,
+    feedback_timeout_seconds: Any = 0.75,
+    route_motion_allowed: bool = False,
+    route_name: str = "none",
+    wheel_route_verified: bool = False,
+) -> WheelLowSpeedPlan:
+    """Validate a human-selected low J4 speed without producing a command."""
+    selected_legs = _normalise_ids(legs, name="legs")
+    try:
+        speed = float(target_speed_rad_s)
+        acceleration = float(acceleration_rad_s2)
+        lead = float(maximum_position_lead_rad)
+        timeout = float(feedback_timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ReferenceRuntimeError("wheel low-speed values must be numeric") from exc
+    limits = (
+        ("target_speed_rad_s", speed, 0.01, 0.25),
+        ("acceleration_rad_s2", acceleration, 0.005, 0.20),
+        ("maximum_position_lead_rad", lead, 0.005, 0.10),
+        ("feedback_timeout_seconds", timeout, 0.10, 5.0),
+    )
+    for name, value, lower, upper in limits:
+        if not math.isfinite(value) or not lower <= value <= upper:
+            raise ReferenceRuntimeError(f"{name} must be between {lower:g} and {upper:g}")
+    allowed = (
+        bool(route_motion_allowed)
+        and route_name not in {"", "none"}
+        and bool(wheel_route_verified)
+    )
+    reason = ""
+    if not allowed:
+        reason = f"verified low-speed J4 route required; route={route_name or 'none'}"
+        if route_motion_allowed and not wheel_route_verified:
+            reason += "; wheel route has not been live-verified"
+    return WheelLowSpeedPlan(
+        legs=selected_legs,
+        target_speed_rad_s=speed,
+        acceleration_rad_s2=acceleration,
+        maximum_position_lead_rad=lead,
+        feedback_timeout_seconds=timeout,
+        execution_allowed=allowed,
+        blocked_reason=reason,
+    )
+
+
+@dataclass(frozen=True)
 class FatiguePlan:
     run_id: str
     selection: MotionSelection
@@ -285,6 +351,9 @@ class LimitProbePlan:
     tracking_error: float
     backoff_distance: float
     feedback_timeout_seconds: float
+    contact_confirmation_samples: int
+    emergency_torque_nm: float
+    maximum_reverse_cycles: int
     execution_allowed: bool
     blocked_reason: str
     auto_zero_policy: AutoZeroPolicy = field(default_factory=AutoZeroPolicy)
@@ -304,6 +373,172 @@ class LimitObservation:
     tracking_error: float
 
 
+@dataclass(frozen=True)
+class LimitAction:
+    """One PC-side decision for a selected joint; never a transport command.
+
+    A confirmed contact does not mean "stop forever".  A verified hardware
+    adapter must first reverse by ``backoff_distance`` and may then continue
+    its exploration in the new direction.  Stale feedback, excessive torque,
+    or a failed backoff are the deliberately smaller set of hard-stop cases.
+    """
+
+    kind: str
+    leg: int
+    joint: int
+    reason: str
+    reverse_distance: float = 0.0
+    next_direction: int = 0
+    continue_after_backoff: bool = False
+
+
+@dataclass
+class _LimitAxisState:
+    direction: int = 1
+    candidate_samples: int = 0
+    reverse_cycles: int = 0
+    awaiting_backoff_confirmation: bool = False
+    blocked: bool = False
+
+
+class LimitExplorationSession:
+    """Per-axis torque-resistance confirmer for J1/J2/J3 exploration.
+
+    This PC-only state machine deliberately requires *several* matching
+    samples: elevated torque, a nearly stalled joint, and meaningful tracking
+    error.  That reduces false positives from a transient torque spike while
+    still detecting a physical limit or an obstacle.  It is agnostic to the
+    source of resistance: both are handled by a bounded reverse/backoff and
+    an optional continued search in the opposite direction.
+    """
+
+    def __init__(
+        self,
+        plan: LimitProbePlan,
+        *,
+        start_positions: Mapping[tuple[int, int], float],
+        trace: "DebugTraceRecorder | None" = None,
+    ) -> None:
+        if not plan.execution_allowed:
+            raise ReferenceRuntimeError(plan.blocked_reason or "limit route is not allowed")
+        self.plan = plan
+        self.start_positions = {
+            (int(leg), int(joint)): float(position)
+            for (leg, joint), position in start_positions.items()
+        }
+        expected = {
+            (leg, joint) for leg in plan.selection.legs for joint in plan.selection.joints
+        }
+        if set(self.start_positions) != expected or not all(
+            math.isfinite(position) for position in self.start_positions.values()
+        ):
+            raise ReferenceRuntimeError("fresh finite start position is required for every selected axis")
+        self.trace = trace
+        self._axes = {axis: _LimitAxisState() for axis in expected}
+
+    def observe(self, observation: LimitObservation) -> LimitAction:
+        """Classify one feedback sample and retain independent axis state."""
+        if self.trace is not None:
+            self.trace.record(
+                "limit.observation",
+                leg=observation.leg,
+                joint=observation.joint,
+                feedback_age_seconds=observation.feedback_age_seconds,
+                position=observation.position,
+                velocity=observation.velocity,
+                torque=observation.torque,
+                tracking_error=observation.tracking_error,
+            )
+        basic = evaluate_limit_observation(self.plan, observation)
+        axis = (observation.leg, observation.joint)
+        if axis not in self._axes:
+            return self._stop(observation, "unselected_joint_feedback")
+        state = self._axes[axis]
+        if state.blocked:
+            return self._stop(observation, "axis_already_blocked")
+        if state.awaiting_backoff_confirmation:
+            state.blocked = True
+            return self._stop(observation, "backoff_confirmation_missing")
+        if basic in {"feedback_stale", "feedback_non_finite", "unselected_joint_feedback"}:
+            state.blocked = True
+            return self._stop(observation, basic)
+        if abs(observation.torque) >= self.plan.emergency_torque_nm:
+            state.blocked = True
+            return self._stop(observation, "emergency_torque_exceeded")
+        if basic != "limit_contact_confirmed_backoff_required":
+            state.candidate_samples = 0
+            return self._record(
+                LimitAction("approach_continue", *axis, reason="resistance_not_confirmed", next_direction=state.direction)
+            )
+        state.candidate_samples += 1
+        if state.candidate_samples < self.plan.contact_confirmation_samples:
+            return self._record(
+                LimitAction(
+                    "contact_candidate_continue_slowly",
+                    *axis,
+                    reason=f"multi_signal_candidate sample={state.candidate_samples}/{self.plan.contact_confirmation_samples}",
+                    next_direction=state.direction,
+                )
+            )
+        state.candidate_samples = 0
+        state.reverse_cycles += 1
+        if state.reverse_cycles > self.plan.maximum_reverse_cycles:
+            state.blocked = True
+            return self._stop(observation, "maximum_reverse_cycles_exceeded")
+        travel = abs(observation.position - self.start_positions[axis])
+        classification = "limit_contact" if travel >= self.plan.maximum_travel - self.plan.backoff_distance else "obstacle_resistance"
+        state.direction *= -1
+        state.awaiting_backoff_confirmation = True
+        return self._record(
+            LimitAction(
+                "backoff_reverse_continue",
+                *axis,
+                reason=classification,
+                reverse_distance=self.plan.backoff_distance,
+                next_direction=state.direction,
+                continue_after_backoff=True,
+            )
+        )
+
+    def confirm_backoff(self, leg: int, joint: int, *, cleared: bool) -> LimitAction:
+        """Require the adapter to prove the reverse move cleared resistance."""
+        axis = (int(leg), int(joint))
+        state = self._axes.get(axis)
+        if state is None:
+            raise ReferenceRuntimeError("cannot confirm backoff for an unselected axis")
+        if not state.awaiting_backoff_confirmation:
+            raise ReferenceRuntimeError("no backoff is awaiting confirmation")
+        state.awaiting_backoff_confirmation = False
+        if self.trace is not None:
+            self.trace.record(
+                "limit.backoff_confirmation",
+                leg=axis[0],
+                joint=axis[1],
+                cleared=bool(cleared),
+                reverse_cycles=state.reverse_cycles,
+            )
+        if not cleared:
+            state.blocked = True
+            return self._record(LimitAction("emergency_hold", *axis, reason="backoff_not_cleared"))
+        return self._record(
+            LimitAction(
+                "reverse_continue",
+                *axis,
+                reason="backoff_cleared",
+                next_direction=state.direction,
+                continue_after_backoff=True,
+            )
+        )
+
+    def _stop(self, observation: LimitObservation, reason: str) -> LimitAction:
+        return self._record(LimitAction("emergency_hold", observation.leg, observation.joint, reason=reason))
+
+    def _record(self, action: LimitAction) -> LimitAction:
+        if self.trace is not None:
+            self.trace.record("limit.action", action=asdict(action))
+        return action
+
+
 def create_limit_probe_plan(
     *,
     legs: Any,
@@ -315,6 +550,9 @@ def create_limit_probe_plan(
     tracking_error: Any,
     backoff_distance: Any,
     feedback_timeout_seconds: Any,
+    contact_confirmation_samples: Any = 3,
+    emergency_torque_nm: Any | None = None,
+    maximum_reverse_cycles: Any = 12,
     route_motion_allowed: bool = False,
     route_name: str = "none",
     limit_route_verified: bool = False,
@@ -350,6 +588,22 @@ def create_limit_probe_plan(
             raise ReferenceRuntimeError(f"{key} must be between {lower:g} and {upper:g}")
     if values["backoff_distance"] >= values["maximum_travel"]:
         raise ReferenceRuntimeError("backoff_distance must be smaller than maximum_travel")
+    try:
+        confirmation_samples = int(contact_confirmation_samples)
+        reverse_cycles = int(maximum_reverse_cycles)
+        emergency_torque = (
+            float(emergency_torque_nm)
+            if emergency_torque_nm is not None
+            else values["torque_confirm_nm"] * 1.5
+        )
+    except (TypeError, ValueError) as exc:
+        raise ReferenceRuntimeError("limit resistance values must be numeric") from exc
+    if not 2 <= confirmation_samples <= 10:
+        raise ReferenceRuntimeError("contact_confirmation_samples must be between 2 and 10")
+    if not 1 <= reverse_cycles <= 100:
+        raise ReferenceRuntimeError("maximum_reverse_cycles must be between 1 and 100")
+    if not math.isfinite(emergency_torque) or not values["torque_confirm_nm"] < emergency_torque <= 40.0:
+        raise ReferenceRuntimeError("emergency_torque_nm must exceed torque_confirm_nm and be at most 40")
     allowed = (
         bool(route_motion_allowed)
         and route_name not in {"", "none"}
@@ -370,6 +624,9 @@ def create_limit_probe_plan(
                 )
             )
         ),
+        contact_confirmation_samples=confirmation_samples,
+        emergency_torque_nm=emergency_torque,
+        maximum_reverse_cycles=reverse_cycles,
         **values,
     )
 

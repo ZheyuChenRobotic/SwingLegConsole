@@ -296,7 +296,7 @@ class MotionParameterDialog(QDialog):
         self.cycle_count_spin = QSpinBox()
         self.cycle_count_spin.setRange(1, 1000)
         self.cycle_count_spin.setValue(1)
-        self.wheel_speed_spin = self._spin(0.10, 0.05, 2, 0.05, 3.0)
+        self.wheel_speed_spin = self._spin(0.05, 0.01, 2, 0.01, 0.25)
         self.torque_limit_spin = self._spin(3.00, 0.10, 2, 0.05, 20.0)
         self.wheel_torque_limit_spin = self._spin(2.00, 0.10, 2, 0.05, 20.0)
         self.velocity_limit_spin = self._spin(0.03, 0.01, 2, 0.01, 1.0)
@@ -727,16 +727,30 @@ class MainWindow(QMainWindow):
         self.run_count_spin.setRange(1, 1000)
         self.run_count_spin.setValue(1)
         self.run_count_spin.setMinimumWidth(80)
+        # Visible J4 speed is a PC-side plan setting.  Its value is mirrored
+        # to the hidden parameter dialog; no existing telemetry UI is changed.
+        self.wheel_speed_control_spin = QDoubleSpinBox()
+        self.wheel_speed_control_spin.setRange(0.01, 0.25)
+        self.wheel_speed_control_spin.setDecimals(2)
+        self.wheel_speed_control_spin.setSingleStep(0.01)
+        self.wheel_speed_control_spin.setValue(0.05)
+        self.wheel_speed_control_spin.setSuffix(" rad/s")
+        self.wheel_speed_control_spin.setToolTip(
+            "J4 planned low speed; a verified feedback-clamped route is still required."
+        )
         self.parameter_button = QPushButton("设置摆动参数")
         self.parameter_button.clicked.connect(self._open_motion_parameters)
         parameter_row.addWidget(self.parameter_summary, 1)
         parameter_row.addWidget(QLabel("循环次数"))
         parameter_row.addWidget(self.run_count_spin)
+        parameter_row.addWidget(QLabel("J4 low speed"))
+        parameter_row.addWidget(self.wheel_speed_control_spin)
         layout.addLayout(parameter_row)
 
         self.parameter_dialog = MotionParameterDialog(self)
         self.parameter_button.setVisible(False)
         self.run_count_spin.valueChanged.connect(self._run_count_changed)
+        self.wheel_speed_control_spin.valueChanged.connect(self._wheel_speed_changed)
 
         for button in self.joint_buttons + self.leg_buttons:
             button.toggled.connect(self._motion_selection_changed)
@@ -752,6 +766,9 @@ class MainWindow(QMainWindow):
     def _open_motion_parameters(self) -> None:
         before = self.parameter_dialog.values()
         if self.parameter_dialog.exec_() == QDialog.Accepted:
+            self.wheel_speed_control_spin.blockSignals(True)
+            self.wheel_speed_control_spin.setValue(self.parameter_dialog.wheel_speed_spin.value())
+            self.wheel_speed_control_spin.blockSignals(False)
             self._save_settings()
             self._refresh_motion_summary()
             self._update_controls()
@@ -760,6 +777,13 @@ class MainWindow(QMainWindow):
 
     def _run_count_changed(self, value: int) -> None:
         self.parameter_dialog.cycle_count_spin.setValue(value)
+        self._save_settings()
+        self._refresh_motion_summary()
+        self._update_controls()
+
+    def _wheel_speed_changed(self, value: float) -> None:
+        """Keep the visible J4 plan speed and hidden parameter model identical."""
+        self.parameter_dialog.wheel_speed_spin.setValue(value)
         self._save_settings()
         self._refresh_motion_summary()
         self._update_controls()
@@ -863,7 +887,8 @@ class MainWindow(QMainWindow):
         self.motion_summary.setText(f"当前选择：{selection_text}")
 
         self.parameter_summary.setText(
-            "腿部速度可调0.01～0.50 Hz · J1反馈起点 · J2/J3成对轨迹 · 扭矩触限反转"
+            f"J4 low speed={self.wheel_speed_control_spin.value():.2f} rad/s (plan only) · "
+            "J1/J2/J3 torque+stall+tracking confirmation · contact backs off and reverses"
         )
 
     def _build_preflight_card(self) -> QFrame:
@@ -1167,10 +1192,15 @@ class MainWindow(QMainWindow):
             "motion/factory_cycle_count", 1, type=int
         )
         defaults["cycle_count"] = max(1, min(1000, saved_count))
+        saved_wheel_speed = self.settings.value("motion/wheel_speed", 0.05, type=float)
+        defaults["wheel_speed"] = max(0.01, min(0.25, float(saved_wheel_speed)))
         self.parameter_dialog.restore(defaults)
         self.run_count_spin.blockSignals(True)
         self.run_count_spin.setValue(int(defaults["cycle_count"]))
         self.run_count_spin.blockSignals(False)
+        self.wheel_speed_control_spin.blockSignals(True)
+        self.wheel_speed_control_spin.setValue(float(defaults["wheel_speed"]))
+        self.wheel_speed_control_spin.blockSignals(False)
         saved_legs = {
             int(value)
             for value in self.settings.value("motion/factory_legs", "1", type=str).split(",")
@@ -1199,6 +1229,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("connection/key_path", self.key_edit.text().strip())
         self.settings.setValue("connection/auth", self.auth_combo.currentData())
         self.settings.setValue("motion/factory_cycle_count", self.run_count_spin.value())
+        self.settings.setValue("motion/wheel_speed", self.wheel_speed_control_spin.value())
         self.settings.setValue("motion/factory_mode", self.motion_mode_combo.currentData())
         self.settings.setValue("motion/factory_legs", ",".join(map(str, self._selected_legs())))
         self.settings.setValue("motion/factory_joints", ",".join(map(str, self._selected_joints())))
@@ -1435,6 +1466,7 @@ class MainWindow(QMainWindow):
     def _parameters(self) -> dict[str, Any]:
         values = self.parameter_dialog.values()
         values["cycle_count"] = self.run_count_spin.value()
+        values["wheel_speed"] = self.wheel_speed_control_spin.value()
         if self._selected_legs() == [3] and self._selected_joints() == [1, 2, 3]:
             profile_path = calibration_path(self.data_dir)
             if profile_path.is_file():
@@ -1545,10 +1577,16 @@ class MainWindow(QMainWindow):
                 joints,
                 params,
             )
-            limit_plan = self.robot.build_reference_limit_probe_plan(
-                legs,
-                joints,
-                params,
+            body_joints = [joint for joint in joints if joint in (1, 2, 3)]
+            limit_plan = (
+                self.robot.build_reference_limit_probe_plan(legs, body_joints, params)
+                if body_joints
+                else None
+            )
+            wheel_plan = (
+                self.robot.build_reference_wheel_low_speed_plan(legs, params)
+                if 4 in joints
+                else None
             )
             trace = DebugTraceRecorder(
                 self.data_dir / "debug" / "fatigue", fatigue_plan.run_id
@@ -1556,7 +1594,8 @@ class MainWindow(QMainWindow):
             trace_path = trace.record(
                 "plan.created",
                 plan=fatigue_plan.to_dict(),
-                limit_probe_plan=limit_plan.to_dict(),
+                limit_probe_plan=limit_plan.to_dict() if limit_plan else None,
+                wheel_low_speed_plan=wheel_plan.to_dict() if wheel_plan else None,
                 connection_host=self.robot.host_label,
                 action="no_remote_command_sent_by_planner",
             )
@@ -1573,7 +1612,11 @@ class MainWindow(QMainWindow):
         # absent until an isolated live validation has been recorded.
         blocked = [
             reason
-            for reason in (fatigue_plan.blocked_reason, limit_plan.blocked_reason)
+            for reason in (
+                fatigue_plan.blocked_reason,
+                limit_plan.blocked_reason if limit_plan else "",
+                wheel_plan.blocked_reason if wheel_plan else "",
+            )
             if reason
         ]
         if blocked:

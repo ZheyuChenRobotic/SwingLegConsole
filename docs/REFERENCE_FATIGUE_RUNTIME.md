@@ -55,6 +55,35 @@ The plan emits `limit_contact_confirmed_backoff_required`, never a zeroing
 result. As with fatigue, an adapter must hold a verified isolated route before
 it can execute the plan.
 
+`LimitExplorationSession` makes the contact rule stateful for J1/J2/J3 and for
+multiple selected legs.  Every axis keeps its own approach direction and
+confirmation count.  A physical limit and an earlier obstacle are deliberately
+handled in the same conservative sequence:
+
+1. require several consecutive samples with torque resistance, low velocity,
+   and tracking error;
+2. reverse by the bounded backoff distance;
+3. require the adapter to confirm that resistance cleared;
+4. continue in the new direction, rather than treating ordinary contact as an
+   end-of-test condition.
+
+Torque is therefore the principal resistance signal, but never the sole
+signal.  Stale/non-finite feedback, an emergency-torque threshold, a missing
+backoff confirmation, a failed backoff, or too many reverse cycles is a hard
+hold condition.  This keeps obstacle response reversible while preserving a
+small, auditable emergency-stop set.  The session never writes a zero, changes
+calibration, or commands a route by itself.
+
+## J4 low-speed plan
+
+The main window exposes a `J4 low speed` setting from 0.01 to 0.25 rad/s.  It
+is mirrored to the existing PC-side parameter model and creates a
+`WheelLowSpeedPlan` with bounded acceleration, position lead, and feedback
+timeout.  This is a human-selected planning speed, not a bypass around route
+verification.  It stays locked until a dedicated feedback-clamped J4 route has
+its own live verification record.  The existing connection, temperature,
+torque, and angle displays are intentionally not changed.
+
 ## AutoSetHome2
 
 AutoSetHome2 is recorded as a whole-robot calibration policy only.  The
@@ -75,3 +104,9 @@ selection, compatibility status, segmentation, checkpoint outcome, cleanup
 state and stop reason.  Keys matching password, passphrase, token, secret or
 private-key are redacted.  The trace is PC-local and is never copied to the
 robot.
+
+The limit state machine additionally writes `limit.action` records whenever a
+candidate, reverse/backoff, resume, or hard hold is selected.  A future route
+adapter must add its raw feedback samples, command acknowledgement, and
+backoff-clear evidence to the same PC-local trace before it may be treated as
+an executable route.

@@ -274,8 +274,19 @@ class MotionSelectionUiTests(unittest.TestCase):
         speed.setValue(0.03)
         self.assertEqual(self.window.parameter_dialog.values()["swing_freq"], 0.03)
 
+    def test_visible_j4_low_speed_control_is_bounded_and_mirrored_to_planner(self) -> None:
+        speed = self.window.wheel_speed_control_spin
+        self.assertFalse(speed.isHidden())
+        self.assertEqual(speed.minimum(), 0.01)
+        self.assertEqual(speed.maximum(), 0.25)
+        speed.setValue(0.12)
+        self.app.processEvents()
+        self.assertEqual(self.window.parameter_dialog.wheel_speed_spin.value(), 0.12)
+        self.assertEqual(self.window._parameters()["wheel_speed"], 0.12)
+
     def test_parameters_and_selection_persist(self) -> None:
         self.window.run_count_spin.setValue(12)
+        self.window.wheel_speed_control_spin.setValue(0.12)
         self.window.leg_buttons[1].click()
         self.window.leg_buttons[2].click()
         self.window._save_settings()
@@ -291,7 +302,8 @@ class MotionSelectionUiTests(unittest.TestCase):
             self.assertEqual(restored.parameter_dialog.amplitude_spin.value(), 0.250)
             self.assertEqual(restored.parameter_dialog.kp_spin.value(), 400.0)
             self.assertEqual(restored.parameter_dialog.kd_spin.value(), 20.0)
-            self.assertEqual(restored.parameter_dialog.wheel_speed_spin.value(), 0.10)
+            self.assertEqual(restored.parameter_dialog.wheel_speed_spin.value(), 0.12)
+            self.assertEqual(restored.wheel_speed_control_spin.value(), 0.12)
             self.assertEqual(restored.parameter_dialog.cycle_count_spin.value(), 12)
             self.assertEqual(restored.run_count_spin.value(), 12)
             self.assertEqual(restored.motion_mode_combo.currentData(), "multi_leg")

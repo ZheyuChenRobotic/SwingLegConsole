@@ -10,10 +10,12 @@ from controller.reference_runtime import (
     DebugTraceRecorder,
     FatigueCheckpoint,
     FatigueSession,
+    LimitExplorationSession,
     LimitObservation,
     ReferenceRuntimeError,
     SegmentResult,
     create_limit_probe_plan,
+    create_wheel_low_speed_plan,
     create_fatigue_plan,
     evaluate_limit_observation,
     evaluate_checkpoint,
@@ -282,6 +284,104 @@ class ReferenceRuntimeTests(unittest.TestCase):
             "limit_contact_confirmed_backoff_required",
         )
         self.assertFalse(plan.auto_zero_policy.automatic_limit_zeroing)
+
+    def test_wheel_low_speed_plan_requires_a_verified_route_and_bounds_manual_speed(self) -> None:
+        locked = create_wheel_low_speed_plan(
+            legs=[1],
+            target_speed_rad_s=0.05,
+            route_motion_allowed=True,
+            route_name="factory_ecan_isolator",
+        )
+        self.assertFalse(locked.execution_allowed)
+        self.assertIn("has not been live-verified", locked.blocked_reason)
+        allowed = create_wheel_low_speed_plan(
+            legs=[1, 2],
+            target_speed_rad_s=0.12,
+            route_motion_allowed=True,
+            route_name="verified_j4_route",
+            wheel_route_verified=True,
+        )
+        self.assertTrue(allowed.execution_allowed)
+        self.assertEqual(allowed.target_speed_rad_s, 0.12)
+        with self.assertRaisesRegex(ReferenceRuntimeError, "target_speed_rad_s"):
+            create_wheel_low_speed_plan(legs=[1], target_speed_rad_s=0.26)
+
+    def test_limit_exploration_reverses_after_confirmed_resistance_and_continues(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1], joints=[1, 2, 3], approach_speed=0.03,
+            maximum_travel=0.50, torque_confirm_nm=2.0, stall_speed=0.02,
+            tracking_error=0.01, backoff_distance=0.04, feedback_timeout_seconds=0.75,
+            route_motion_allowed=True, route_name="verified_isolated_route",
+            limit_route_verified=True, contact_confirmation_samples=3,
+        )
+        session = LimitExplorationSession(
+            plan,
+            start_positions={(1, 1): 0.0, (1, 2): 0.0, (1, 3): 0.0},
+        )
+        sample = LimitObservation(1, 1, 0.10, 0.10, 0.01, 2.2, 0.02)
+        self.assertEqual(session.observe(sample).kind, "contact_candidate_continue_slowly")
+        self.assertEqual(session.observe(sample).kind, "contact_candidate_continue_slowly")
+        action = session.observe(sample)
+        self.assertEqual(action.kind, "backoff_reverse_continue")
+        self.assertEqual(action.reason, "obstacle_resistance")
+        self.assertTrue(action.continue_after_backoff)
+        resumed = session.confirm_backoff(1, 1, cleared=True)
+        self.assertEqual(resumed.kind, "reverse_continue")
+        self.assertEqual(resumed.next_direction, -1)
+
+    def test_limit_exploration_uses_hard_stop_only_for_unsafe_conditions(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1], joints=[1], approach_speed=0.03, maximum_travel=0.50,
+            torque_confirm_nm=2.0, stall_speed=0.02, tracking_error=0.01,
+            backoff_distance=0.04, feedback_timeout_seconds=0.75,
+            route_motion_allowed=True, route_name="verified_isolated_route",
+            limit_route_verified=True, emergency_torque_nm=5.0,
+        )
+        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        emergency = session.observe(LimitObservation(1, 1, 0.1, 0.2, 0.01, 5.1, 0.02))
+        self.assertEqual(emergency.kind, "emergency_hold")
+        self.assertEqual(emergency.reason, "emergency_torque_exceeded")
+        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        stale = session.observe(LimitObservation(1, 1, 0.8, 0.2, 0.0, 0.0, 0.0))
+        self.assertEqual(stale.kind, "emergency_hold")
+        self.assertEqual(stale.reason, "feedback_stale")
+
+    def test_limit_exploration_distinguishes_terminal_travel_from_obstacle(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1], joints=[1], approach_speed=0.03, maximum_travel=0.50,
+            torque_confirm_nm=2.0, stall_speed=0.02, tracking_error=0.01,
+            backoff_distance=0.04, feedback_timeout_seconds=0.75,
+            route_motion_allowed=True, route_name="verified_isolated_route",
+            limit_route_verified=True, contact_confirmation_samples=2,
+        )
+        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        terminal = LimitObservation(1, 1, 0.1, 0.48, 0.01, 2.2, 0.02)
+        session.observe(terminal)
+        action = session.observe(terminal)
+        self.assertEqual(action.kind, "backoff_reverse_continue")
+        self.assertEqual(action.reason, "limit_contact")
+
+    def test_limit_exploration_writes_feedback_and_backoff_debug_evidence(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1], joints=[1], approach_speed=0.03, maximum_travel=0.50,
+            torque_confirm_nm=2.0, stall_speed=0.02, tracking_error=0.01,
+            backoff_distance=0.04, feedback_timeout_seconds=0.75,
+            route_motion_allowed=True, route_name="verified_isolated_route",
+            limit_route_verified=True, contact_confirmation_samples=2,
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            trace = DebugTraceRecorder(Path(folder), "limit-trace")
+            session = LimitExplorationSession(
+                plan, start_positions={(1, 1): 0.0}, trace=trace
+            )
+            sample = LimitObservation(1, 1, 0.1, 0.1, 0.01, 2.2, 0.02)
+            session.observe(sample)
+            session.observe(sample)
+            session.confirm_backoff(1, 1, cleared=True)
+            events = [json.loads(line)["event"] for line in trace.path.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("limit.observation", events)
+        self.assertIn("limit.action", events)
+        self.assertIn("limit.backoff_confirmation", events)
 
     def test_debug_trace_redacts_and_stays_on_pc(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

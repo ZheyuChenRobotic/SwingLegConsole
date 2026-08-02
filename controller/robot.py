@@ -33,8 +33,10 @@ from .compatibility import (
 from .reference_runtime import (
     FatiguePlan,
     LimitProbePlan,
+    WheelLowSpeedPlan,
     create_fatigue_plan,
     create_limit_probe_plan,
+    create_wheel_low_speed_plan,
 )
 
 
@@ -650,9 +652,30 @@ class RobotConnection:
             tracking_error=parameters.get("tracking_error", 0.01),
             backoff_distance=parameters.get("position_margin", 0.015),
             feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
+            contact_confirmation_samples=parameters.get("contact_confirmation_samples", 3),
+            emergency_torque_nm=parameters.get("emergency_torque_limit"),
+            maximum_reverse_cycles=parameters.get("maximum_reverse_cycles", 12),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
             limit_route_verified=bool(parameters.get("limit_route_verified", False)),
+        )
+
+    def build_reference_wheel_low_speed_plan(
+        self,
+        legs: list[int] | tuple[int, ...],
+        parameters: dict[str, Any],
+    ) -> WheelLowSpeedPlan:
+        """Build a human-speed-controlled, feedback-clamped J4 plan on the PC."""
+        profile = self._compatibility_profile
+        return create_wheel_low_speed_plan(
+            legs=legs,
+            target_speed_rad_s=parameters.get("wheel_speed", 0.05),
+            acceleration_rad_s2=parameters.get("wheel_acceleration", 0.03),
+            maximum_position_lead_rad=parameters.get("wheel_position_lead", 0.05),
+            feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
+            route_motion_allowed=bool(profile and profile.motion_allowed),
+            route_name=profile.selected_motion_route if profile else "none",
+            wheel_route_verified=bool(parameters.get("wheel_route_verified", False)),
         )
 
     def _probe_server_key(self, host: str, port: int, timeout: float = 8.0) -> paramiko.PKey:
