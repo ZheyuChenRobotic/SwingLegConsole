@@ -65,6 +65,34 @@ class ReferenceRuntimeTests(unittest.TestCase):
         self.assertFalse(plan.auto_zero_policy.automatic_execution)
         self.assertEqual(plan.auto_zero_policy.program_name, AUTO_ZERO_PROGRAM)
 
+    def test_live_profile_alone_cannot_unlock_fatigue_or_limit_adapter(self) -> None:
+        fatigue = create_fatigue_plan(
+            ARCHIVE,
+            legs=[1],
+            joints=[1],
+            cycle_count=1,
+            cycle_seconds=10,
+            route_motion_allowed=True,
+            route_name="factory_ecan_isolator",
+        )
+        self.assertFalse(fatigue.execution_allowed)
+        self.assertIn("has not been live-verified", fatigue.blocked_reason)
+        limit = create_limit_probe_plan(
+            legs=[1],
+            joints=[1],
+            approach_speed=0.05,
+            maximum_travel=0.5,
+            torque_confirm_nm=2.0,
+            stall_speed=0.02,
+            tracking_error=0.01,
+            backoff_distance=0.04,
+            feedback_timeout_seconds=0.75,
+            route_motion_allowed=True,
+            route_name="factory_ecan_isolator",
+        )
+        self.assertFalse(limit.execution_allowed)
+        self.assertIn("has not been live-verified", limit.blocked_reason)
+
     def test_fatigue_rejects_duration_over_operator_cap(self) -> None:
         with self.assertRaisesRegex(ReferenceRuntimeError, "exceeds maximum_hours"):
             create_fatigue_plan(
@@ -111,6 +139,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             segment_cycles=1,
             route_motion_allowed=True,
             route_name="verified_vendor_route",
+            fatigue_route_verified=True,
         )
         session = FatigueSession(plan)
         session.arm()
@@ -134,6 +163,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             temperature_limit_celsius=60,
             route_motion_allowed=True,
             route_name="verified_vendor_route",
+            fatigue_route_verified=True,
         )
         session = FatigueSession(plan)
         session.arm()
@@ -156,6 +186,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             segment_cycles=2,
             route_motion_allowed=True,
             route_name="verified_vendor_route",
+            fatigue_route_verified=True,
         )
         starts: list[tuple[int, int]] = []
         stops: list[str] = []
@@ -187,6 +218,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
             cycle_seconds=10,
             route_motion_allowed=True,
             route_name="verified_vendor_route",
+            fatigue_route_verified=True,
         )
         stopped: list[str] = []
         session = run_fatigue_session(

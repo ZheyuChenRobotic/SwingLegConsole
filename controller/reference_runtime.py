@@ -311,6 +311,7 @@ def create_limit_probe_plan(
     feedback_timeout_seconds: Any,
     route_motion_allowed: bool = False,
     route_name: str = "none",
+    limit_route_verified: bool = False,
 ) -> LimitProbePlan:
     selection = MotionSelection(
         legs=_normalise_ids(legs, name="legs"),
@@ -343,11 +344,26 @@ def create_limit_probe_plan(
             raise ReferenceRuntimeError(f"{key} must be between {lower:g} and {upper:g}")
     if values["backoff_distance"] >= values["maximum_travel"]:
         raise ReferenceRuntimeError("backoff_distance must be smaller than maximum_travel")
-    allowed = bool(route_motion_allowed) and route_name not in {"", "none"}
+    allowed = (
+        bool(route_motion_allowed)
+        and route_name not in {"", "none"}
+        and bool(limit_route_verified)
+    )
     return LimitProbePlan(
         selection=selection,
         execution_allowed=allowed,
-        blocked_reason="" if allowed else f"verified isolated limit route required; route={route_name or 'none'}",
+        blocked_reason=(
+            ""
+            if allowed
+            else (
+                f"verified isolated limit route required; route={route_name or 'none'}"
+                + (
+                    "; limit adapter route has not been live-verified"
+                    if route_motion_allowed and not limit_route_verified
+                    else ""
+                )
+            )
+        ),
         **values,
     )
 
@@ -470,6 +486,7 @@ def create_fatigue_plan(
     temperature_limit_celsius: Any = 65.0,
     route_motion_allowed: bool = False,
     route_name: str = "none",
+    fatigue_route_verified: bool = False,
 ) -> FatiguePlan:
     """Create a conservative PC-only fatigue schedule.
 
@@ -520,8 +537,16 @@ def create_fatigue_plan(
         "vendor reference declares whole-leg hip-x configuration only; "
         "a verified isolated joint route is still required"
     )
-    execution_allowed = bool(route_motion_allowed) and route_name not in ("", "none")
-    blocked_reason = "" if execution_allowed else package_scope_block + f"; route={route_name or 'none'}"
+    execution_allowed = (
+        bool(route_motion_allowed)
+        and route_name not in ("", "none")
+        and bool(fatigue_route_verified)
+    )
+    blocked_reason = ""
+    if not execution_allowed:
+        blocked_reason = package_scope_block + f"; route={route_name or 'none'}"
+        if route_motion_allowed and not fatigue_route_verified:
+            blocked_reason += "; fatigue adapter route has not been live-verified"
     return FatiguePlan(
         run_id=f"fatigue-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}",
         selection=selection,

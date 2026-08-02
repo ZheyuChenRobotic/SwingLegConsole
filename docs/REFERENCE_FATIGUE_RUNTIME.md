@@ -33,6 +33,28 @@ The plan itself is not an authorization to move a robot.  `route=none`, a
 failed profile, an unknown package hash, or an unverified isolated joint route
 remains blocked.
 
+Even a generally supported CompatibilityProfile route is insufficient by
+itself: a fatigue or limit adapter must carry its own explicit live-verification
+flag. This prevents a short single-axis proof from silently becoming approval
+for hours-long cycling or a mechanical-limit search.
+
+`run_fatigue_session()` is the reusable executor contract. A hardware route
+adapter supplies only three callbacks: start a segment, return its complete
+feedback/cleanup result, and emergency stop. The runner records every state
+transition and calls emergency stop for adapter exceptions, incomplete cycles,
+bad checkpoints, or unconfirmed cleanup. It does not infer a route from the
+archive and does not open a connection itself.
+
+## Limit probes
+
+`create_limit_probe_plan()` provides the same PC-side contract for one or more
+selected joints: approach, multi-signal contact confirmation, explicit
+backoff, and return. Contact requires fresh feedback plus rising torque, low
+velocity, and tracking error together; any isolated signal is insufficient.
+The plan emits `limit_contact_confirmed_backoff_required`, never a zeroing
+result. As with fatigue, an adapter must hold a verified isolated route before
+it can execute the plan.
+
 ## AutoSetHome2
 
 AutoSetHome2 is recorded as a whole-robot calibration policy only.  The

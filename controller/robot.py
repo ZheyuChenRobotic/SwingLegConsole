@@ -624,6 +624,7 @@ class RobotConnection:
             temperature_limit_celsius=parameters.get("temperature_limit", 65.0),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
+            fatigue_route_verified=bool(parameters.get("fatigue_route_verified", False)),
         )
 
     def build_reference_limit_probe_plan(
@@ -651,6 +652,7 @@ class RobotConnection:
             feedback_timeout_seconds=parameters.get("feedback_timeout", 0.75),
             route_motion_allowed=bool(profile and profile.motion_allowed),
             route_name=profile.selected_motion_route if profile else "none",
+            limit_route_verified=bool(parameters.get("limit_route_verified", False)),
         )
 
     def _probe_server_key(self, host: str, port: int, timeout: float = 8.0) -> paramiko.PKey:
