@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from controller.robot import (
@@ -56,6 +57,39 @@ class RemotePathTests(unittest.TestCase):
             robot.deploy(Path("missing.zip"), "/home/user/swing-leg-test", {})
         with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
             robot.deploy_sdk_program(Path("missing.txt"), "/home/user/swing-leg-test")
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.prepare_sdk_controller(Path("missing.txt"), "/home/user/swing-leg-test")
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.prepare_direct_cycle_controller(
+                Path("missing-base.cpp"),
+                Path("missing-cycle.cpp"),
+                "/home/user/swing-leg-test",
+            )
+        with self.assertRaisesRegex(RobotError, "persistent files are read-only"):
+            robot.prepare_factory_isolator_controller(
+                Path("missing.zip"),
+                Path("missing-isolator.cpp"),
+                Path("missing-sniffer.cpp"),
+                "/home/user/swing-leg-test",
+            )
+
+    def test_factory_sender_requires_its_own_live_verification_on_a_connected_robot(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        transport = Mock()
+        transport.is_active.return_value = True
+        client = Mock()
+        client.get_transport.return_value = transport
+        robot._client = client
+        robot._compatibility_profile = SimpleNamespace(
+            motion_allowed=True,
+            selected_motion_route="factory_ecan_isolator",
+            block_reason="",
+        )
+        robot._deployed_dir = "/home/user/swing-leg-test"
+        with self.assertRaisesRegex(RobotError, "live-verification"):
+            robot.start_factory_motion(
+                "/home/user/swing-leg-test", [1], [1], {}, ""
+            )
 
     def test_countdown_is_not_the_motion_start_marker(self) -> None:
         self.assertFalse(_is_motion_start_marker("5s 后测试开始... 请远离机器人！！！"))

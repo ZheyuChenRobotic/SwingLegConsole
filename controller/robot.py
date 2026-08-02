@@ -1733,6 +1733,11 @@ class RobotConnection:
                     "任何页面均不得绕过："
                     + reason
                 )
+            if not bool(parameters.get("factory_route_verified", False)):
+                raise RobotError(
+                    "factory route lacks an explicit isolated live-verification record; "
+                    "remote motion remains locked"
+                )
         if self._deployed_dir != remote_dir:
             raise RobotError("原厂隔离控制器尚未部署")
         selected_joints = tuple(sorted(set(int(value) for value in joints)))
