@@ -188,12 +188,39 @@ class MotionSelectionUiTests(unittest.TestCase):
             selected_motion_route="factory_ecan_isolator",
             block_reason="",
         )
+        self.window.compatibility_profile = self.window.robot._compatibility_profile
         self.window.deployed = True
         self.window._run_task = Mock()  # type: ignore[method-assign]
         with patch("ui.main_window.QMessageBox.warning") as warning:
             self.window._start_test()
         self.window._run_task.assert_not_called()  # type: ignore[union-attr]
         warning.assert_called_once()
+
+    def test_j4_selection_creates_wheel_plan_not_mechanical_limit_plan(self) -> None:
+        transport = Mock()
+        transport.is_active.return_value = True
+        client = Mock()
+        client.get_transport.return_value = transport
+        self.window.robot._client = client
+        self.window.robot._compatibility_profile = SimpleNamespace(
+            motion_allowed=True,
+            selected_motion_route="factory_ecan_isolator",
+            block_reason="",
+        )
+        self.window.compatibility_profile = self.window.robot._compatibility_profile
+        self.window.deployed = True
+        self.window.joint_buttons[3].click()
+        self.window.joint_buttons[0].click()
+        wheel_builder = Mock(wraps=self.window.robot.build_reference_wheel_low_speed_plan)
+        limit_builder = Mock(wraps=self.window.robot.build_reference_limit_probe_plan)
+        self.window.robot.build_reference_wheel_low_speed_plan = wheel_builder  # type: ignore[method-assign]
+        self.window.robot.build_reference_limit_probe_plan = limit_builder  # type: ignore[method-assign]
+        self.window._run_task = Mock()  # type: ignore[method-assign]
+        with patch("ui.main_window.QMessageBox.warning"):
+            self.window._start_test()
+        wheel_builder.assert_called_once()
+        limit_builder.assert_not_called()
+        self.window._run_task.assert_not_called()  # type: ignore[union-attr]
 
     def test_sdk_trajectory_is_applied_only_to_selected_joints(self) -> None:
         source = SDK_PAYLOAD.read_text(encoding="utf-8")

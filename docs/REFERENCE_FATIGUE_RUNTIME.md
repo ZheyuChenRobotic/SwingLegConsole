@@ -51,6 +51,9 @@ archive and does not open a connection itself.
 selected joints: approach, multi-signal contact confirmation, explicit
 backoff, and return. Contact requires fresh feedback plus rising torque, low
 velocity, and tracking error together; any isolated signal is insufficient.
+The plan also bounds an approach acceleration and a settle interval before the
+search starts, so a future adapter must ramp into a low speed rather than step
+directly into a mechanical contact.
 The plan emits `limit_contact_confirmed_backoff_required`, never a zeroing
 result. As with fatigue, an adapter must hold a verified isolated route before
 it can execute the plan.
@@ -60,15 +63,16 @@ multiple selected legs.  Every axis keeps its own approach direction and
 confirmation count.  A physical limit and an earlier obstacle are deliberately
 handled in the same conservative sequence:
 
-1. require several consecutive samples with torque resistance, low velocity,
-   and tracking error;
+1. require several consecutive samples with a meaningful torque rise above
+   the fresh per-axis baseline, low velocity, and tracking error;
 2. reverse by the bounded backoff distance;
 3. require the adapter to confirm that resistance cleared;
 4. continue in the new direction, rather than treating ordinary contact as an
    end-of-test condition.
 
 Torque is therefore the principal resistance signal, but never the sole
-signal.  Stale/non-finite feedback, an emergency-torque threshold, a missing
+signal or a raw absolute-value trigger.  Stale/non-finite feedback, an
+emergency-torque threshold, a missing
 backoff confirmation, a failed backoff, or too many reverse cycles is a hard
 hold condition.  This keeps obstacle response reversible while preserving a
 small, auditable emergency-stop set.  The session never writes a zero, changes

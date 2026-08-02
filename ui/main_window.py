@@ -743,7 +743,7 @@ class MainWindow(QMainWindow):
         parameter_row.addWidget(self.parameter_summary, 1)
         parameter_row.addWidget(QLabel("循环次数"))
         parameter_row.addWidget(self.run_count_spin)
-        parameter_row.addWidget(QLabel("J4 low speed"))
+        parameter_row.addWidget(QLabel("J4 低速"))
         parameter_row.addWidget(self.wheel_speed_control_spin)
         layout.addLayout(parameter_row)
 
@@ -887,8 +887,8 @@ class MainWindow(QMainWindow):
         self.motion_summary.setText(f"当前选择：{selection_text}")
 
         self.parameter_summary.setText(
-            f"J4 low speed={self.wheel_speed_control_spin.value():.2f} rad/s (plan only) · "
-            "J1/J2/J3 torque+stall+tracking confirmation · contact backs off and reverses"
+            f"J4 低速={self.wheel_speed_control_spin.value():.2f} rad/s（仅计划）· "
+            "J1/J2/J3 力矩+低速+跟踪误差确认 · 接触后退让并反向继续"
         )
 
     def _build_preflight_card(self) -> QFrame:

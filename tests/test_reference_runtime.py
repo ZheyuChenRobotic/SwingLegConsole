@@ -278,6 +278,8 @@ class ReferenceRuntimeTests(unittest.TestCase):
             route_motion_allowed=False,
         )
         self.assertFalse(plan.execution_allowed)
+        self.assertEqual(plan.approach_acceleration, 0.02)
+        self.assertEqual(plan.settle_seconds, 0.30)
         observation = LimitObservation(1, 1, 0.1, 0.4, 0.01, 2.1, 0.02)
         self.assertEqual(
             evaluate_limit_observation(plan, observation),
@@ -317,6 +319,7 @@ class ReferenceRuntimeTests(unittest.TestCase):
         session = LimitExplorationSession(
             plan,
             start_positions={(1, 1): 0.0, (1, 2): 0.0, (1, 3): 0.0},
+            start_torques={(1, 1): 0.0, (1, 2): 0.0, (1, 3): 0.0},
         )
         sample = LimitObservation(1, 1, 0.10, 0.10, 0.01, 2.2, 0.02)
         self.assertEqual(session.observe(sample).kind, "contact_candidate_continue_slowly")
@@ -337,14 +340,33 @@ class ReferenceRuntimeTests(unittest.TestCase):
             route_motion_allowed=True, route_name="verified_isolated_route",
             limit_route_verified=True, emergency_torque_nm=5.0,
         )
-        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        session = LimitExplorationSession(
+            plan, start_positions={(1, 1): 0.0}, start_torques={(1, 1): 0.0}
+        )
         emergency = session.observe(LimitObservation(1, 1, 0.1, 0.2, 0.01, 5.1, 0.02))
         self.assertEqual(emergency.kind, "emergency_hold")
         self.assertEqual(emergency.reason, "emergency_torque_exceeded")
-        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        session = LimitExplorationSession(
+            plan, start_positions={(1, 1): 0.0}, start_torques={(1, 1): 0.0}
+        )
         stale = session.observe(LimitObservation(1, 1, 0.8, 0.2, 0.0, 0.0, 0.0))
         self.assertEqual(stale.kind, "emergency_hold")
         self.assertEqual(stale.reason, "feedback_stale")
+
+    def test_limit_exploration_rejects_static_torque_without_a_resistance_rise(self) -> None:
+        plan = create_limit_probe_plan(
+            legs=[1], joints=[1], approach_speed=0.03, maximum_travel=0.50,
+            torque_confirm_nm=2.0, torque_rise_nm=0.30, stall_speed=0.02,
+            tracking_error=0.01, backoff_distance=0.04, feedback_timeout_seconds=0.75,
+            route_motion_allowed=True, route_name="verified_isolated_route",
+            limit_route_verified=True,
+        )
+        session = LimitExplorationSession(
+            plan, start_positions={(1, 1): 0.0}, start_torques={(1, 1): 2.1}
+        )
+        action = session.observe(LimitObservation(1, 1, 0.1, 0.2, 0.01, 2.15, 0.02))
+        self.assertEqual(action.kind, "approach_continue")
+        self.assertEqual(action.reason, "torque_rise_below_threshold")
 
     def test_limit_exploration_distinguishes_terminal_travel_from_obstacle(self) -> None:
         plan = create_limit_probe_plan(
@@ -354,7 +376,9 @@ class ReferenceRuntimeTests(unittest.TestCase):
             route_motion_allowed=True, route_name="verified_isolated_route",
             limit_route_verified=True, contact_confirmation_samples=2,
         )
-        session = LimitExplorationSession(plan, start_positions={(1, 1): 0.0})
+        session = LimitExplorationSession(
+            plan, start_positions={(1, 1): 0.0}, start_torques={(1, 1): 0.0}
+        )
         terminal = LimitObservation(1, 1, 0.1, 0.48, 0.01, 2.2, 0.02)
         session.observe(terminal)
         action = session.observe(terminal)
@@ -372,7 +396,8 @@ class ReferenceRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             trace = DebugTraceRecorder(Path(folder), "limit-trace")
             session = LimitExplorationSession(
-                plan, start_positions={(1, 1): 0.0}, trace=trace
+                plan, start_positions={(1, 1): 0.0},
+                start_torques={(1, 1): 0.0}, trace=trace
             )
             sample = LimitObservation(1, 1, 0.1, 0.1, 0.01, 2.2, 0.02)
             session.observe(sample)

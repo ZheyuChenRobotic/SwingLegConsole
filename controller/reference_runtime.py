@@ -345,8 +345,11 @@ class LimitProbePlan:
 
     selection: MotionSelection
     approach_speed: float
+    approach_acceleration: float
+    settle_seconds: float
     maximum_travel: float
     torque_confirm_nm: float
+    torque_rise_nm: float
     stall_speed: float
     tracking_error: float
     backoff_distance: float
@@ -399,6 +402,7 @@ class _LimitAxisState:
     reverse_cycles: int = 0
     awaiting_backoff_confirmation: bool = False
     blocked: bool = False
+    torque_baseline_nm: float = 0.0
 
 
 class LimitExplorationSession:
@@ -417,6 +421,7 @@ class LimitExplorationSession:
         plan: LimitProbePlan,
         *,
         start_positions: Mapping[tuple[int, int], float],
+        start_torques: Mapping[tuple[int, int], float],
         trace: "DebugTraceRecorder | None" = None,
     ) -> None:
         if not plan.execution_allowed:
@@ -433,8 +438,19 @@ class LimitExplorationSession:
             math.isfinite(position) for position in self.start_positions.values()
         ):
             raise ReferenceRuntimeError("fresh finite start position is required for every selected axis")
+        self.start_torques = {
+            (int(leg), int(joint)): abs(float(torque))
+            for (leg, joint), torque in start_torques.items()
+        }
+        if set(self.start_torques) != expected or not all(
+            math.isfinite(torque) for torque in self.start_torques.values()
+        ):
+            raise ReferenceRuntimeError("fresh finite start torque is required for every selected axis")
         self.trace = trace
-        self._axes = {axis: _LimitAxisState() for axis in expected}
+        self._axes = {
+            axis: _LimitAxisState(torque_baseline_nm=self.start_torques[axis])
+            for axis in expected
+        }
 
     def observe(self, observation: LimitObservation) -> LimitAction:
         """Classify one feedback sample and retain independent axis state."""
@@ -465,10 +481,25 @@ class LimitExplorationSession:
         if abs(observation.torque) >= self.plan.emergency_torque_nm:
             state.blocked = True
             return self._stop(observation, "emergency_torque_exceeded")
-        if basic != "limit_contact_confirmed_backoff_required":
+        torque_magnitude = abs(observation.torque)
+        torque_rise = abs(torque_magnitude - state.torque_baseline_nm)
+        if basic != "limit_contact_confirmed_backoff_required" or torque_rise < self.plan.torque_rise_nm:
             state.candidate_samples = 0
+            # A slow baseline follows normal gravity/load variation but not an
+            # abrupt resistance spike.  The current sample is already known
+            # to be finite because evaluate_limit_observation checked it.
+            state.torque_baseline_nm = 0.9 * state.torque_baseline_nm + 0.1 * torque_magnitude
             return self._record(
-                LimitAction("approach_continue", *axis, reason="resistance_not_confirmed", next_direction=state.direction)
+                LimitAction(
+                    "approach_continue",
+                    *axis,
+                    reason=(
+                        "torque_rise_below_threshold"
+                        if basic == "limit_contact_confirmed_backoff_required"
+                        else "resistance_not_confirmed"
+                    ),
+                    next_direction=state.direction,
+                )
             )
         state.candidate_samples += 1
         if state.candidate_samples < self.plan.contact_confirmation_samples:
@@ -544,8 +575,11 @@ def create_limit_probe_plan(
     legs: Any,
     joints: Any,
     approach_speed: Any,
+    approach_acceleration: Any = 0.02,
+    settle_seconds: Any = 0.30,
     maximum_travel: Any,
     torque_confirm_nm: Any,
+    torque_rise_nm: Any = 0.20,
     stall_speed: Any,
     tracking_error: Any,
     backoff_distance: Any,
@@ -564,8 +598,11 @@ def create_limit_probe_plan(
     try:
         values = {
             "approach_speed": float(approach_speed),
+            "approach_acceleration": float(approach_acceleration),
+            "settle_seconds": float(settle_seconds),
             "maximum_travel": float(maximum_travel),
             "torque_confirm_nm": float(torque_confirm_nm),
+            "torque_rise_nm": float(torque_rise_nm),
             "stall_speed": float(stall_speed),
             "tracking_error": float(tracking_error),
             "backoff_distance": float(backoff_distance),
@@ -575,8 +612,11 @@ def create_limit_probe_plan(
         raise ReferenceRuntimeError("limit probe values must be numeric") from exc
     bounds = {
         "approach_speed": (0.001, 0.25),
+        "approach_acceleration": (0.001, 0.20),
+        "settle_seconds": (0.10, 10.0),
         "maximum_travel": (0.005, 2.5),
         "torque_confirm_nm": (0.05, 30.0),
+        "torque_rise_nm": (0.02, 10.0),
         "stall_speed": (0.001, 0.25),
         "tracking_error": (0.001, 0.30),
         "backoff_distance": (0.002, 0.20),
