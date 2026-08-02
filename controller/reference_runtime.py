@@ -197,6 +197,20 @@ def run_fatigue_session(
     session.arm()
     if trace is not None:
         trace.record("session.armed", plan=plan.to_dict())
+
+    def request_emergency_stop(reason: str) -> str:
+        """Return an augmented reason instead of losing a stop failure."""
+        try:
+            emergency_stop(reason)
+        except Exception as exc:
+            augmented = f"{reason}; emergency_stop_exception={exc.__class__.__name__}"
+            if trace is not None:
+                trace.record("emergency_stop.failed", reason=augmented)
+            return augmented
+        if trace is not None:
+            trace.record("emergency_stop.requested", reason=reason)
+        return reason
+
     while True:
         segment_cycles = session.begin_segment()
         if segment_cycles == 0:
@@ -214,19 +228,13 @@ def run_fatigue_session(
             result = await_segment(index, segment_cycles)
         except Exception as exc:
             reason = f"adapter_exception={exc.__class__.__name__}"
-            try:
-                emergency_stop(reason)
-            finally:
-                session.abort(reason)
+            session.abort(request_emergency_stop(reason))
             if trace is not None:
                 trace.record("session.aborted", reason=reason)
             return session
         if not result.cleanup_confirmed:
             reason = "segment_cleanup_unconfirmed"
-            try:
-                emergency_stop(reason)
-            finally:
-                session.abort(reason)
+            session.abort(request_emergency_stop(reason))
             if trace is not None:
                 trace.record(
                     "segment.cleanup_failed",
@@ -246,11 +254,9 @@ def run_fatigue_session(
                 output_summary=result.output_summary,
             )
         if not healthy:
-            try:
-                emergency_stop(session.stop_reason)
-            finally:
-                if trace is not None:
-                    trace.record("session.blocked", reason=session.stop_reason)
+            session.stop_reason = request_emergency_stop(session.stop_reason)
+            if trace is not None:
+                trace.record("session.blocked", reason=session.stop_reason)
             return session
         if session.state == "complete":
             if trace is not None:

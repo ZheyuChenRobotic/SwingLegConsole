@@ -234,6 +234,34 @@ class ReferenceRuntimeTests(unittest.TestCase):
         self.assertEqual(session.state, "aborted")
         self.assertEqual(stopped, ["segment_cleanup_unconfirmed"])
 
+    def test_runner_preserves_an_emergency_stop_failure_in_the_debug_reason(self) -> None:
+        plan = create_fatigue_plan(
+            ARCHIVE,
+            legs=[1],
+            joints=[1],
+            cycle_count=1,
+            cycle_seconds=10,
+            route_motion_allowed=True,
+            route_name="verified_vendor_route",
+            fatigue_route_verified=True,
+        )
+
+        def stop(_reason: str) -> None:
+            raise RuntimeError("transport gone")
+
+        session = run_fatigue_session(
+            plan,
+            start_segment=lambda _index, _count: None,
+            await_segment=lambda index, count: SegmentResult(
+                count,
+                FatigueCheckpoint(index, count, True, 16, 40.0, True, "none"),
+                False,
+            ),
+            emergency_stop=stop,
+        )
+        self.assertEqual(session.state, "aborted")
+        self.assertIn("emergency_stop_exception=RuntimeError", session.stop_reason)
+
     def test_limit_probe_uses_contact_evidence_and_never_zeroes(self) -> None:
         plan = create_limit_probe_plan(
             legs=[1],
