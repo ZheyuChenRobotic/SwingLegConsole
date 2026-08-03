@@ -10,6 +10,7 @@ feedback snapshot; the snapshot is removed at exit.
 """
 
 import argparse
+import ctypes
 import shlex
 import sys
 from pathlib import Path
@@ -50,6 +51,85 @@ EXPECTED_HASHES = {
     "libcd1_factory_joint_isolator.so": "751098a3f370fbc74788ca705ad0b1d44727b3371a250fe258c4550c4c322bed",
     "cd1_feedback_sniffer": "149a99fa0ea1c7560aebc65ae821f6d7d99e1c9cbacb0d0b5bd6db12a12366b2",
 }
+
+MUTEX_NAME = "Global\\Codex_CD1_Official_SDK_Motion"
+WAIT_OBJECT_0 = 0
+WAIT_ABANDONED = 0x80
+KERNEL32 = (
+    ctypes.WinDLL("kernel32", use_last_error=True)
+    if sys.platform == "win32"
+    else None
+)
+if KERNEL32 is not None:
+    KERNEL32.CreateMutexW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_wchar_p,
+    ]
+    KERNEL32.CreateMutexW.restype = ctypes.c_void_p
+    KERNEL32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    KERNEL32.WaitForSingleObject.restype = ctypes.c_uint32
+    KERNEL32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    KERNEL32.ReleaseMutex.restype = ctypes.c_int
+    KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    KERNEL32.CloseHandle.restype = ctypes.c_int
+
+
+def acquire_motion_mutex() -> int:
+    """Acquire the same PC-wide mutex used by the wheel and bridge pages."""
+    if KERNEL32 is None:
+        raise RuntimeError("the shared PC motion mutex requires Windows")
+    handle = KERNEL32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        raise OSError("failed to create the PC motion mutex")
+    result = KERNEL32.WaitForSingleObject(handle, 0)
+    if result not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+        KERNEL32.CloseHandle(handle)
+        raise RuntimeError("another PC motion task owns the motion mutex")
+    return int(handle)
+
+
+def release_motion_mutex(handle: int) -> None:
+    if KERNEL32 is None:
+        raise RuntimeError("the shared PC motion mutex requires Windows")
+    KERNEL32.ReleaseMutex(handle)
+    KERNEL32.CloseHandle(handle)
+
+# This is deliberately *not* a motion approval.  The 2026-07-29 S10-26
+# factory bundle is present on the currently connected dog, but its isolator
+# predates the feedback/torque capability markers required by
+# ``EXPECTED_HASHES`` above.  We retain its exact fingerprint solely for a
+# diagnostic execution with ``CD1_DRY_RUN=1``: the preload returns success to
+# the vendor process while suppressing every outbound frame, including
+# non-joint frames.  A dry run therefore proves process/gate/feedback wiring
+# without authorising a physical command or weakening the normal move gate.
+S10_26_DRY_RUN_ONLY_HASHES = {
+    "swing_leg_run": "53387918e6d32255f01239f9477fd98230cc6153c561f3cc79acb2079f64529d",
+    "swing_leg_run.ini": "369432a67e02e13663b3ac20f66d1bc5deda5fcbb2709c8e2fb2655319166c86",
+    "libcd1_factory_joint_isolator.so": (
+        "8514f1bad818a10fe4c07b512a03f8577cccabe3d0d2ac66137814726a7e4b17"
+    ),
+    "cd1_feedback_sniffer": (
+        "7aef46f8575b4892bd4cb2a4527e2478ca94f4a1e754143fc31f4a3e9060cb5b"
+    ),
+}
+
+# The first exact-hash output-blocked diagnostic (2026-08-03) did suppress
+# ECAN successfully, but merely starting this legacy vendor process caused a
+# transient 103 Critical state and left the 106 10 Hz feedback at 0/16.
+# Keep the implementation for forensic review only; do not allow a second
+# live attempt until a new explicitly reviewed recovery/feedback design exists.
+LIVE_LEGACY_DRY_RUN_ENABLED = False
+LEGACY_DRY_RUN_REFUSAL_REASON = (
+    "legacy_vendor_process_disrupted_106_feedback_despite_outbound_ecan_block"
+)
+# This command-line probe is a forensic/debug helper, not the product motion
+# entry point.  The UI's route-owned ReferenceRuntime applies a fresh profile,
+# fixture acknowledgement, temperature guard and operation contract.  Keep the
+# standalone physical path disabled until a single reviewed experiment enables
+# it in source together with its exact device fingerprint.
+LIVE_FACTORY_MOVE_ENABLED = False
+FACTORY_MOVE_REFUSAL_REASON = "direct_probe_requires_explicit_reviewed_live_enable"
 
 
 def connect_identity_host(
@@ -164,6 +244,87 @@ def identity_preflight(client: paramiko.SSHClient) -> str:
             + "\n"
             + identity_diagnostics(client)
         )
+    return output
+
+
+def dry_run_identity_preflight(client: paramiko.SSHClient) -> str:
+    """Validate one exact legacy bundle for an output-suppressed run only.
+
+    This must never be reused by the physical ``move`` stage.  It checks the
+    same operating health and runtime cleanliness as the normal route, then
+    requires the isolator's dry-run and selected-slot diagnostic markers.
+    """
+    expected_checks = " && ".join(
+        "test \"$(sha256sum "
+        + shlex.quote(REMOTE_DIR + "/" + name)
+        + " | awk '{print $1}')\" = "
+        + shlex.quote(digest)
+        for name, digest in S10_26_DRY_RUN_ONLY_HASHES.items()
+    )
+    script = (
+        "set -e; "
+        f"cd -- {shlex.quote(REMOTE_DIR)}; "
+        f"test -x {shlex.quote(REMOTE_FACTORY)}; "
+        f"test -r {shlex.quote(REMOTE_CONFIG)}; "
+        f"test -r {shlex.quote(REMOTE_ISOLATOR)}; "
+        f"test -x {shlex.quote(REMOTE_SNIFFER)}; "
+        f"{expected_checks}; "
+        f"if test -e {shlex.quote(RUNTIME_LOCK)}; then "
+        f"test -f {shlex.quote(RUNTIME_LOCK)} && "
+        f"test ! -L {shlex.quote(RUNTIME_LOCK)} && "
+        f"test \"$(stat -c %u {shlex.quote(RUNTIME_LOCK)})\" = 1000; fi; "
+        f"test ! -e {shlex.quote(RUNTIME_FEEDBACK)}; "
+        "test \"$(systemctl is-active motion_master.service)\" = active; "
+        "test \"$(systemctl is-active robot_server.service)\" = active; "
+        "ip -brief link show eth1 | grep -q LOWER_UP; "
+        "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
+        "test -z \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null)\"; "
+        "cpu_idle=$(vmstat 1 2 | tail -1 | awk '{print $15}'); "
+        "awk -v idle=\"$cpu_idle\" 'BEGIN { exit !(idle >= 25.0) }'; "
+        "available=$(awk '/MemAvailable:/{print int($2/1024)}' /proc/meminfo); "
+        "test \"$available\" -ge 2048; "
+        "last_critical=$(journalctl -b -u motion_master.service "
+        "-u robot_server.service --since '-5 min' --no-pager 2>/dev/null | "
+        "grep -Ea 'Critical errors detected|All critical errors resolved' "
+        "| tail -1 || true); "
+        "case \"$last_critical\" in *'Critical errors detected'*) exit 27;; esac; "
+        "strings libcd1_factory_joint_isolator.so | grep -q 'CD1_DRY_RUN'; "
+        "strings libcd1_factory_joint_isolator.so | "
+        "grep -q 'CD1_REQUIRE_EXCLUSIVE_GATE'; "
+        "strings libcd1_factory_joint_isolator.so | grep -q 'ISOLATOR_ARMED'; "
+        "strings libcd1_factory_joint_isolator.so | "
+        "grep -q 'ISOLATOR_WAITING_FEEDBACK'; "
+        "printf 'DRY_RUN_IDENTITY_PREFLIGHT_OK cpu_idle=%s%% available_mb=%s\\n' "
+        "\"$cpu_idle\" \"$available\"; "
+        "sha256sum swing_leg_run swing_leg_run.ini "
+        "libcd1_factory_joint_isolator.so cd1_feedback_sniffer"
+    )
+    code, output = run_command(client, script, timeout=20)
+    if code != 0 or "DRY_RUN_IDENTITY_PREFLIGHT_OK" not in output:
+        raise RuntimeError(
+            "dry-run-only identity preflight failed; persistent files were not changed\\n"
+            + output
+            + "\\n"
+            + identity_diagnostics(client)
+        )
+    return output
+
+
+def dry_run_postflight(client: paramiko.SSHClient) -> str:
+    """Read-only proof that the output-suppressed runtime cleaned itself."""
+    script = (
+        "set -e; "
+        "test -z \"$(pgrep -x swing_leg_run 2>/dev/null)\"; "
+        "test -z \"$(pgrep -f '[c]d1_feedback_sniffer --sniff' 2>/dev/null)\"; "
+        f"test ! -e {shlex.quote(RUNTIME_FEEDBACK)}; "
+        "test \"$(systemctl is-active motion_master.service)\" = active; "
+        "test \"$(systemctl is-active robot_server.service)\" = active; "
+        "ip -brief link show eth1 | grep -q LOWER_UP; "
+        "echo DRY_RUN_POSTFLIGHT_OK runtime=clean services=active"
+    )
+    code, output = run_command(client, script, timeout=12)
+    if code != 0 or "DRY_RUN_POSTFLIGHT_OK" not in output:
+        raise RuntimeError("dry-run postflight failed\n" + output)
     return output
 
 
@@ -316,6 +477,7 @@ def build_motion_script(args: argparse.Namespace) -> str:
         getattr(args, "hold_unselected_joints", False)
     )
     temporary_isolator = bool(getattr(args, "temporary_isolator", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     start_reverse = bool(getattr(args, "start_reverse", False))
     wheel_speed = float(getattr(args, "wheel_speed", 0.05))
     wheel_position_kp = tuple(
@@ -721,6 +883,7 @@ def build_motion_script(args: argparse.Namespace) -> str:
         f"timeout --signal=INT --kill-after=4s {command_timeout}s "
         "env "
         f"{factory_preload}"
+        f"CD1_DRY_RUN={int(dry_run)} "
         "CD1_REQUIRE_EXCLUSIVE_GATE=1 "
         f"CD1_REPLAY_HANDSHAKE_AFTER_GATE={replay_handshake} "
         # Different CD1 images expose the same ECAN feedback through slightly
@@ -800,7 +963,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--stage",
-        choices=("preflight", "move"),
+        choices=("preflight", "dry-run", "move"),
         default="preflight",
     )
     parser.add_argument(
@@ -870,6 +1033,20 @@ def main() -> int:
     parser.add_argument("--torque-soft", type=float, default=18.0)
     parser.add_argument("--torque-hard", type=float, default=25.0)
     args = parser.parse_args()
+    if args.stage == "dry-run" and not LIVE_LEGACY_DRY_RUN_ENABLED:
+        print(
+            "NO_DEPLOY_DRY_RUN_REFUSED "
+            f"reason={LEGACY_DRY_RUN_REFUSAL_REASON}",
+            flush=True,
+        )
+        return 2
+    if args.stage == "move" and not LIVE_FACTORY_MOVE_ENABLED:
+        print(
+            "NO_DEPLOY_MOVE_REFUSED "
+            f"reason={FACTORY_MOVE_REFUSAL_REASON}",
+            flush=True,
+        )
+        return 2
     if not 4.0 <= args.seconds <= 30.0:
         parser.error("--seconds must be between 4 and 30")
     if not 0.02 <= args.position_amplitude <= 1.000:
@@ -907,9 +1084,17 @@ def main() -> int:
     if not args.torque_soft <= args.torque_hard <= 30.0:
         parser.error("--torque-hard must be between soft threshold and 30 Nm")
 
-    client, profile = connect_identity_host(args.identity_host)
+    motion_mutex: int | None = None
+    client: paramiko.SSHClient | None = None
     try:
-        print(identity_preflight(client), flush=True)
+        if args.stage != "preflight":
+            motion_mutex = acquire_motion_mutex()
+            print(f"PC_MOTION_MUTEX_ACQUIRED name={MUTEX_NAME}", flush=True)
+        client, profile = connect_identity_host(args.identity_host)
+        if args.stage == "dry-run":
+            print(dry_run_identity_preflight(client), flush=True)
+        else:
+            print(identity_preflight(client), flush=True)
         feedback_source = "ros"
         try:
             print(feedback_preflight(), flush=True)
@@ -946,12 +1131,32 @@ def main() -> int:
                 flush=True,
             )
             return 0
+        args.dry_run = args.stage == "dry-run"
         output = motion(client, profile, args)
+        if args.stage == "dry-run":
+            if "ISOLATOR_DRY_RUN active: suppressing outbound frames" not in output:
+                raise RuntimeError(
+                    "dry-run did not prove outbound ECAN suppression"
+                )
+            if "NO_DEPLOY_RUNTIME_CLEAN" not in output:
+                raise RuntimeError("dry-run finished without runtime cleanup marker")
+            print(dry_run_postflight(client), flush=True)
+            print(feedback_preflight(), flush=True)
+            print(
+                "NO_DEPLOY_DRY_RUN_OK outbound_ecan=blocked "
+                "postflight=clean feedback=16of16",
+                flush=True,
+            )
+            return 0
         if "ISOLATED_MOTION_BEGIN" not in output:
             raise RuntimeError("existing controller did not enter isolated motion")
         return 0
     finally:
-        client.close()
+        if client is not None:
+            client.close()
+        if motion_mutex is not None:
+            release_motion_mutex(motion_mutex)
+            print(f"PC_MOTION_MUTEX_RELEASED name={MUTEX_NAME}", flush=True)
 
 
 if __name__ == "__main__":

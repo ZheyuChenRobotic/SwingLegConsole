@@ -12,6 +12,12 @@ from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from controller.vendor_runtime_audit import (
+    PROCESS_SIDE_EFFECT_HAZARD,
+    UNKNOWN as RUNTIME_AUDIT_UNKNOWN,
+    audit_vendor_runtime,
+)
+
 
 PROFILE_SCHEMA_VERSION = 2
 FACTORY_ECAN_ROUTE = "factory_ecan_isolator"
@@ -50,6 +56,30 @@ CD1_EXISTING_FACTORY_HASHES = {
     "cd1_feedback_sniffer": (
         "149a99fa0ea1c7560aebc65ae821f6d7d99e1c9cbacb0d0b5bd6db12a12366b2"
     ),
+}
+# Exact S10-26 legacy bundle observed on 2026-08-03.  A bounded run with
+# CD1_DRY_RUN=1 proved that the preload suppresses outbound ECAN, but starting
+# the vendor process still made the 106 /JOINTS_DATA_10HZ feedback go 0/16 and
+# caused a transient 103 Critical state.  This is negative evidence, not a
+# candidate allow-list: preserve it so a future hash update cannot accidentally
+# turn this known-disruptive bundle into an auto-selected factory route.
+S10_26_LEGACY_DRY_RUN_UNSAFE_HASHES = {
+    "swing_leg_run": "53387918e6d32255f01239f9477fd98230cc6153c561f3cc79acb2079f64529d",
+    "swing_leg_run.ini": "369432a67e02e13663b3ac20f66d1bc5deda5fcbb2709c8e2fb2655319166c86",
+    "libcd1_factory_joint_isolator.so": (
+        "8514f1bad818a10fe4c07b512a03f8577cccabe3d0d2ac66137814726a7e4b17"
+    ),
+    "cd1_feedback_sniffer": (
+        "7aef46f8575b4892bd4cb2a4527e2478ca94f4a1e754143fc31f4a3e9060cb5b"
+    ),
+}
+# Same exact 2026-08-03 bundle, separately recorded after a no-argument,
+# no-preload default-INI feasibility run.  It reached the vendor test-start
+# banner, then produced an rl_deploy stop failure and a transient 103 Critical
+# state.  It recovered after exit, but must not be retried or used to unlock
+# the entire device class.
+S10_26_NOARG_VENDOR_DEFAULT_CONFIG_UNSAFE_HASHES = {
+    **S10_26_LEGACY_DRY_RUN_UNSAFE_HASHES,
 }
 REQUIRED_ISOLATOR_CAPABILITIES = (
     "CD1_REQUIRE_EXCLUSIVE_GATE",
@@ -140,6 +170,11 @@ class NodeEvidence:
     health_alerts: tuple[str, ...] = ()
     file_hashes: dict[str, str] = field(default_factory=dict)
     capabilities: tuple[str, ...] = ()
+    runtime_service_controls: tuple[str, ...] = ()
+    runtime_ecan_api_markers: tuple[str, ...] = ()
+    runtime_dynamic_libraries: tuple[str, ...] = ()
+    runtime_config_fields: tuple[str, ...] = ()
+    runtime_audit_risk: str = RUNTIME_AUDIT_UNKNOWN
     errors: tuple[str, ...] = ()
 
 
@@ -507,6 +542,28 @@ def identity_probe_script(remote_dir: str) -> str:
         f"&& printf 'CAPABILITY\\t%s\\n' {shlex.quote(marker)} || true;"
         for marker in KNOWN_ISOLATOR_CAPABILITIES
     )
+    runtime_audit_checks = (
+        "strings swing_leg_run 2>/dev/null | "
+        "grep -E '(^|sudo[[:space:]]+)systemctl[[:space:]]+"
+        "(start|stop|restart|reload|try-restart|kill|disable|enable)"
+        "[[:space:]]+[A-Za-z0-9_.@-]+\\.service' | "
+        "sort -u | head -16 | while IFS= read -r marker; do "
+        "printf 'RUNTIME_SERVICE_CONTROL\\t%s\\n' \"$marker\"; done; "
+        "readelf -d swing_leg_run 2>/dev/null | "
+        "awk '/Shared library:/{gsub(/[\\[\\]]/, \"\", $NF); print $NF}' | "
+        "sort -u | head -32 | while IFS= read -r library; do "
+        "printf 'RUNTIME_DYNAMIC_LIBRARY\\t%s\\n' \"$library\"; done; "
+        "ecan_lib=$(ldd ./swing_leg_run 2>/dev/null | "
+        "awk '/libecanmaster\\.so/{print $3; exit}'); "
+        "if test -n \"$ecan_lib\" && test -r \"$ecan_lib\"; then "
+        "strings \"$ecan_lib\" 2>/dev/null | "
+        "grep -E 'SetJointsCMD|GetJointsRawData|SoftStopNotice|MotorEnable|OperationModeChange' | "
+        "sort -u | head -32 | while IFS= read -r marker; do "
+        "printf 'RUNTIME_ECAN_API\\t%s\\n' \"$marker\"; done; fi; "
+        "awk -F= '/^[A-Za-z][A-Za-z0-9_.-]*=/{print $1}' swing_leg_run.ini "
+        "2>/dev/null | sort -u | head -32 | while IFS= read -r field; do "
+        "printf 'RUNTIME_CONFIG_FIELD\\t%s\\n' \"$field\"; done;"
+    )
     return (
         "set +e; "
         "printf 'PROBE_VERSION\\t1\\n'; "
@@ -557,6 +614,7 @@ def identity_probe_script(remote_dir: str) -> str:
         "\"$(sha256sum \"$file\" 2>/dev/null | awk '{print $1}')\"; "
         "else printf 'HASH\\t%s\\tmissing\\n' \"$file\"; fi; done; "
         f"{capability_checks} "
+        f"{runtime_audit_checks} "
         "else printf 'ERROR\\tremote_dir_unreadable\\n'; fi; "
         "printf 'PROBE_END\\tidentity\\n'"
     )
@@ -675,6 +733,29 @@ def parse_node_probe(
         for row in values.get("HASH", ())
         if len(row) >= 2
     }
+    runtime_service_controls = _unique(
+        " ".join(row).strip()
+        for row in values.get("RUNTIME_SERVICE_CONTROL", ())
+    )
+    runtime_ecan_api_markers = _unique(
+        " ".join(row).strip()
+        for row in values.get("RUNTIME_ECAN_API", ())
+    )
+    runtime_dynamic_libraries = _unique(
+        " ".join(row).strip()
+        for row in values.get("RUNTIME_DYNAMIC_LIBRARY", ())
+    )
+    runtime_config_fields = _unique(
+        " ".join(row).strip()
+        for row in values.get("RUNTIME_CONFIG_FIELD", ())
+    )
+    runtime_audit = audit_vendor_runtime(
+        "\n".join(
+            (*runtime_service_controls, *runtime_ecan_api_markers)
+        ),
+        "\n".join(runtime_dynamic_libraries),
+        "\n".join(f"{field}=" for field in runtime_config_fields),
+    )
     addresses = _unique(
         item
         for row in values.get("ADDRESSES", ())
@@ -719,6 +800,11 @@ def parse_node_probe(
             for row in values.get("CAPABILITY", ())
             if row and row[0].strip()
         ),
+        runtime_service_controls=runtime_audit.service_control_markers,
+        runtime_ecan_api_markers=runtime_audit.ecan_api_markers,
+        runtime_dynamic_libraries=runtime_audit.dynamic_library_markers,
+        runtime_config_fields=runtime_audit.config_fields,
+        runtime_audit_risk=runtime_audit.risk_classification,
         errors=tuple(
             " ".join(row).strip()
             for row in values.get("ERROR", ())
@@ -767,6 +853,14 @@ def build_compatibility_profile(
         identity.file_hashes.get(name) == digest
         for name, digest in CD1_EXISTING_FACTORY_HASHES.items()
     )
+    legacy_dry_run_unsafe = all(
+        identity.file_hashes.get(name) == digest
+        for name, digest in S10_26_LEGACY_DRY_RUN_UNSAFE_HASHES.items()
+    )
+    noarg_vendor_default_config_unsafe = all(
+        identity.file_hashes.get(name) == digest
+        for name, digest in S10_26_NOARG_VENDOR_DEFAULT_CONFIG_UNSAFE_HASHES.items()
+    )
     capabilities = set(identity.capabilities)
     capability_match = all(
         capability in capabilities for capability in REQUIRED_ISOLATOR_CAPABILITIES
@@ -774,6 +868,9 @@ def build_compatibility_profile(
     reference_runtime_capability_match = all(
         capability in capabilities
         for capability in REFERENCE_RUNTIME_ISOLATOR_CAPABILITIES
+    )
+    runtime_process_side_effect_hazard = (
+        identity.runtime_audit_risk == PROCESS_SIDE_EFFECT_HAZARD
     )
     feedback_state, sleep_state = _feedback_state(identity, companion)
     core_services_ready = all(
@@ -797,6 +894,8 @@ def build_compatibility_profile(
         device_class = "s10_pro_029_split_sdk_like"
     elif known_026 and hash_match and capability_match:
         device_class = "s10_26_legacy_factory_compatible"
+    elif known_026 and identity.runtime_audit_risk != RUNTIME_AUDIT_UNKNOWN:
+        device_class = "s10_26_variant_runtime_audit_required"
     else:
         device_class = "unknown_cd1_fail_closed"
 
@@ -810,6 +909,27 @@ def build_compatibility_profile(
         factory_failures.append("identity/ECAN节点未完成SSH只读核验")
     if not hash_match:
         factory_failures.append("现有厂家程序或隔离器哈希不匹配")
+    if legacy_dry_run_unsafe:
+        factory_failures.append(
+            "S10-26 legacy factory bundle has a recorded output-blocked "
+            "diagnostic failure: although CD1_DRY_RUN suppressed every ECAN "
+            "outbound frame, starting swing_leg_run made 106 feedback 0/16 "
+            "and caused a transient 103 Critical state; physical motion and "
+            "repeat dry-run remain hard-locked"
+        )
+    if noarg_vendor_default_config_unsafe:
+        factory_failures.append(
+            "S10-26 no-argument default-INI vendor run has recorded live "
+            "failure: it reached test-start output, then emitted an rl_deploy "
+            "stop failure and caused transient 103 Critical; postflight "
+            "recovery is not route acceptance and repeat execution is hard-locked"
+        )
+    if runtime_process_side_effect_hazard and not hash_match:
+        factory_failures.append(
+            "当前厂家运行器静态审计发现会控制主机服务："
+            + ",".join(identity.runtime_service_controls)
+            + "；仅禁用该运行器启动路线，不把整台CD1判为不可识别"
+        )
     if not capability_match:
         factory_failures.append("隔离器能力标记不完整")
     if not factory_model_verified:
@@ -1125,6 +1245,43 @@ def build_compatibility_profile(
             f"hashes={int(hash_match)} capabilities={int(capability_match)}",
         ),
         CompatibilityConclusion(
+            "vendor_runtime_static_audit",
+            (
+                "failed"
+                if runtime_process_side_effect_hazard
+                else "success"
+                if identity.runtime_audit_risk != RUNTIME_AUDIT_UNKNOWN
+                else UNVERIFIED
+            ),
+            "risk="
+            + identity.runtime_audit_risk
+            + "; service_controls="
+            + (",".join(identity.runtime_service_controls) or "none")
+            + "; ecan_markers="
+            + (",".join(identity.runtime_ecan_api_markers) or "none")
+            + "; dynamic_libraries="
+            + (",".join(identity.runtime_dynamic_libraries) or "none")
+            + "; config_fields="
+            + (",".join(identity.runtime_config_fields) or "none")
+            + "; safe_for_motion=0; static_evidence_never_unlocks_motion",
+        ),
+        CompatibilityConclusion(
+            "s10_26_noarg_vendor_default_config",
+            "failed" if noarg_vendor_default_config_unsafe else UNVERIFIED,
+            (
+                "2026-08-03 exact bundle: no argv/no LD_PRELOAD, kp=80, kd=4, "
+                "swing_freq=0.2, enable_legs_mask=0x1, 12s bound.  It reached "
+                "vendor test-start output but emitted rl_deploy stop failure; "
+                "103 logged Critical errors then resolved about five seconds "
+                "later.  Postflight motion_master/robot_server/eth1 and 106 "
+                "16/16 recovered, but no action-window independent feedback or "
+                "single-joint/torque guard existed.  Treat as "
+                "failed_runtime_side_effect_not_a_safe_motion_route"
+                if noarg_vendor_default_config_unsafe
+                else "no matching no-argument vendor default-config live evidence"
+            ),
+        ),
+        CompatibilityConclusion(
             "reference_fatigue_runtime_capabilities",
             "success" if reference_runtime_capability_match else UNVERIFIED,
             "required="
@@ -1337,6 +1494,15 @@ def render_profile_text(profile: CompatibilityProfile) -> str:
         ),
         "identity_capabilities="
         + (",".join(profile.identity.capabilities) or "none"),
+        f"vendor_runtime_risk={profile.identity.runtime_audit_risk}",
+        "vendor_runtime_service_controls="
+        + (",".join(profile.identity.runtime_service_controls) or "none"),
+        "vendor_runtime_ecan_api_markers="
+        + (",".join(profile.identity.runtime_ecan_api_markers) or "none"),
+        "vendor_runtime_dynamic_libraries="
+        + (",".join(profile.identity.runtime_dynamic_libraries) or "none"),
+        "vendor_runtime_config_fields="
+        + (",".join(profile.identity.runtime_config_fields) or "none"),
         f"factory_model_verified={int(profile.factory_model_verified)}",
         f"selected_motion_route={profile.selected_motion_route}",
         f"motion_allowed={int(profile.motion_allowed)}",
@@ -1373,6 +1539,75 @@ def render_profile_text(profile: CompatibilityProfile) -> str:
     return "\n".join(lines)
 
 
+def render_profile_history_entry(profile: CompatibilityProfile) -> str:
+    """Render one compact, append-only PC-side compatibility fingerprint.
+
+    ``CompatibilityProfile.txt`` intentionally contains only the newest
+    snapshot so the UI and operators have one authoritative current answer.
+    This entry keeps the evidence needed to compare a later CD1 connection:
+    topology, all factory hashes, observed capabilities/feedback, route
+    decision and cleanup-related state.  It never includes credentials.
+    """
+    lines = [
+        "=== CompatibilityProfile history entry ===",
+        f"generated_at={profile.generated_at}",
+        f"device_class={profile.device_class}",
+        f"model_evidence={profile.model_evidence}",
+        f"topology={profile.topology}",
+        f"wifi_entry_host={profile.wifi_entry_host or 'unverified'}",
+        f"identity_host={profile.identity_host or 'unverified'}",
+        f"identity_fingerprint={profile.identity.fingerprint or 'unverified'}",
+        f"companion_host={profile.companion_host or 'unverified'}",
+        f"companion_fingerprint={profile.companion.fingerprint or 'unverified'}",
+        f"feedback_state={profile.feedback_state}",
+        f"sleep_state={profile.sleep_state}",
+        "feedback="
+        f"topic={profile.companion.feedback_topic_name or 'unverified'},"
+        f"joint_count={profile.companion.feedback_joint_count},"
+        f"status_ok={profile.companion.feedback_status_ok_count},"
+        f"rate_hz={profile.companion.feedback_rate_hz},"
+        f"interval_seconds={profile.companion.feedback_interval_seconds}",
+        "identity_health="
+        f"cpu_idle_percent={profile.identity.cpu_idle_percent},"
+        f"memory_available_mb={profile.identity.memory_available_mb},"
+        f"ecan_link={profile.identity.ecan_link},"
+        f"ecan_rx_delta={profile.identity.ecan_rx_delta},"
+        f"alerts={','.join(profile.identity.health_alerts) or 'none'}",
+        "factory_hashes="
+        + ",".join(
+            f"{name}:{digest}"
+            for name, digest in sorted(profile.identity.file_hashes.items())
+        ),
+        "identity_capabilities="
+        + (",".join(profile.identity.capabilities) or "none"),
+        f"vendor_runtime_risk={profile.identity.runtime_audit_risk}",
+        "vendor_runtime_service_controls="
+        + (",".join(profile.identity.runtime_service_controls) or "none"),
+        "vendor_runtime_ecan_api_markers="
+        + (",".join(profile.identity.runtime_ecan_api_markers) or "none"),
+        "vendor_runtime_dynamic_libraries="
+        + (",".join(profile.identity.runtime_dynamic_libraries) or "none"),
+        "vendor_runtime_config_fields="
+        + (",".join(profile.identity.runtime_config_fields) or "none"),
+        f"factory_hashes_match={int(profile.factory_hashes_match)}",
+        f"factory_capabilities_match={int(profile.factory_capabilities_match)}",
+        f"factory_model_verified={int(profile.factory_model_verified)}",
+        f"selected_motion_route={profile.selected_motion_route}",
+        f"motion_allowed={int(profile.motion_allowed)}",
+        f"block_reason={profile.block_reason or '-'}",
+        f"shared_motion_lock_state={profile.shared_motion_lock_state}",
+        f"residual_sender_state={profile.residual_sender_state}",
+    ]
+    lines.extend(
+        "route="
+        f"{route.route};status={route.status};"
+        f"verified_operations={','.join(route.verified_operations) or 'none'}"
+        for route in profile.routes
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def write_profile_bundle(
     profile: CompatibilityProfile,
     output_dir: Path,
@@ -1382,6 +1617,7 @@ def write_profile_bundle(
     json_path = output_dir / "CompatibilityProfile.json"
     text_path = output_dir / "CompatibilityProfile.txt"
     events_path = output_dir / "CompatibilityConclusions.jsonl"
+    history_path = output_dir / "CompatibilityProfileHistory.txt"
     json_payload = json.dumps(
         profile.to_dict(), ensure_ascii=False, indent=2, sort_keys=True
     ) + "\n"
@@ -1403,4 +1639,11 @@ def write_profile_bundle(
                 )
                 + "\n"
             )
-    return {"json": json_path, "txt": text_path, "events": events_path}
+    with history_path.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(render_profile_history_entry(profile))
+    return {
+        "json": json_path,
+        "txt": text_path,
+        "events": events_path,
+        "history": history_path,
+    }

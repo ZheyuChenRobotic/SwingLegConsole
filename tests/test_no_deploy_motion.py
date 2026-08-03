@@ -114,6 +114,44 @@ class ExistingFactoryNoDeployTests(unittest.TestCase):
         self.assertIn("ROS_FEEDBACK_HANDOFF_OWNER owner=root", source)
         self.assertIn("ROS_FEEDBACK_BRIDGE_RUNTIME_CLEAN owner=root", source)
 
+    def test_dry_run_is_exact_hash_bound_and_never_reuses_move_whitelist(self) -> None:
+        module = self._load_factory_module()
+        self.assertIn("swing_leg_run.ini", module.S10_26_DRY_RUN_ONLY_HASHES)
+        self.assertNotEqual(
+            module.S10_26_DRY_RUN_ONLY_HASHES,
+            module.EXPECTED_HASHES,
+        )
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "live_existing_factory_no_deploy.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('choices=("preflight", "dry-run", "move")', source)
+        self.assertIn("dry_run_identity_preflight", source)
+        self.assertIn("dry_run_postflight", source)
+        self.assertIn("NO_DEPLOY_DRY_RUN_OK outbound_ecan=blocked", source)
+        self.assertIn("LIVE_LEGACY_DRY_RUN_ENABLED = False", source)
+        self.assertIn("NO_DEPLOY_DRY_RUN_REFUSED", source)
+        self.assertIn("LIVE_FACTORY_MOVE_ENABLED = False", source)
+        self.assertIn("NO_DEPLOY_MOVE_REFUSED", source)
+
+    def test_dry_run_explicitly_suppresses_all_outbound_ecan_frames(self) -> None:
+        module = self._load_factory_module()
+        dry_script = module.build_motion_script(self._factory_args(dry_run=True))
+        normal_script = module.build_motion_script(self._factory_args())
+        self.assertIn("CD1_DRY_RUN=1", dry_script)
+        self.assertIn("CD1_DRY_RUN=0", normal_script)
+        self.assertIn("CD1_REQUIRE_EXCLUSIVE_GATE=1", dry_script)
+        self.assertIn("NO_DEPLOY_RUNTIME_CLEAN", dry_script)
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "live_existing_factory_no_deploy.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("PC_MOTION_MUTEX_ACQUIRED", source)
+        self.assertIn("PC_MOTION_MUTEX_RELEASED", source)
+        self.assertIn('if args.stage != "preflight":', source)
+
     def test_leg_three_j1_script_selects_only_leg_three_j1(self) -> None:
         module = self._load_factory_module()
         script = module.build_motion_script(

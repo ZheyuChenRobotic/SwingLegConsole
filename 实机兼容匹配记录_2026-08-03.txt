@@ -1,0 +1,58 @@
+CD1 实机兼容匹配记录（电脑端证据；不含凭据）
+日期：2026-08-03
+
+一、记录规则
+
+1. 每次连接、预检、动态自检、真实运动、保护退出和恢复后，都保留：
+   - 机型/SSID、Wi-Fi入口、103 identity/ECAN节点、106 ROS/SDK伴随节点；
+   - 四个厂家文件完整 SHA-256、文件属性、隔离器能力标记；
+   - 16轴反馈完整性、频率、最大间隔、CPU、可用内存、健康告警；
+   - 命令是否真正出站、目标和非目标轴实测数据、发送端、锁、共享内存及清理状态；
+   - 最终结论（success / failed / unverified）和准确原因。
+2. CompatibilityProfile.txt 始终保存最新快照；CompatibilityProfileHistory.txt 追加每次匹配指纹；本文件保存本次实机事件的人工可读摘要。
+3. 只有满足“成功验收标准”后，才可把一个精确的设备/文件版本/路线组合登记为 supported。不能以进程退出码、话题存在或肉眼未动代替成功。
+
+二、当前设备只读基线
+
+- PC Wi-Fi：10.21.41.20；Wi-Fi入口：10.21.41.1；SSID：S10 PRO-026-5G。
+- 拓扑：103 identity/ECAN = 10.21.33.103；106 ROS/SDK伴随节点 = 10.21.33.106。
+- 初始103状态：motion_master.service=active，robot_server.service=active，eth1=LOWER_UP，ECAN RX在0.25秒窗口有增长，CPU idle约79%，可用内存约13568MB。
+- 初始106反馈：/JOINTS_DATA_10HZ，16/16 status_word=1，约9.998Hz，间隔约0.10002秒；当时没有残留发送端。
+- 本次读取的厂家文件版本：
+  - swing_leg_run = 53387918e6d32255f01239f9477fd98230cc6153c561f3cc79acb2079f64529d
+  - swing_leg_run.ini = 369432a67e02e13663b3ac20f66d1bc5deda5fcbb2709c8e2fb2655319166c86
+  - libcd1_factory_joint_isolator.so = 8514f1bad818a10fe4c07b512a03f8577cccabe3d0d2ac66137814726a7e4b17
+  - cd1_feedback_sniffer = 7aef46f8575b4892bd4cb2a4527e2478ca94f4a1e754143fc31f4a3e9060cb5b
+- 只有 swing_leg_run 与原参考包一致。其余三个文件与原已验证版本不同；隔离器仅确认到 CD1_REQUIRE_EXCLUSIVE_GATE，不能满足完整的反馈/扭矩保护能力集。
+- 本地原始参考包 resources/swing-leg-test-260603.zip：archive SHA-256 = 8b28aa349d50dbbb8ab3d25739804f0c768091b68d04c2c15c6adb26c2102c65；AArch64；其中 swing_leg_run SHA-256 与当前远端相同。
+- 原始参考包的 INI 默认 swing_freq=0.5、hipx_pos_list=0,-0.174,-0.174,0,0.124,0.124；当前远端 INI 为后来生成的 safe J1 profile（swing_freq=0.2、hipx_pos_list=0.173,0.233,0.173,0.113,0.173）。因此“主程序相同”不能等价于“完整原包仍可直接安全运行”。
+
+三、唯一“全出站帧拦截”动态自检
+
+目的：不产生实体动作地验证旧厂家进程、隔离器、互斥锁和反馈链。该轮不用于验证运动能力。
+
+- 名义目标：腿1 J1；seconds=4；shared模式；amplitude=0.02rad；frequency=0.02Hz；blend=5s；burst=1。
+- 关键保护：CD1_DRY_RUN=1；隔离器日志确认“suppressing outbound frames”；不调用 SDK_MODE、MOTION_SDK_MODE、JOINTS_CMD 或 POWER；不暂停/停止/重启服务。
+- 锁：PC Global\Codex_CD1_Official_SDK_Motion 互斥锁取得并释放；103 /run/lock/cd1-motion.lock 无持有者。
+- 实测：隔离器加载、exclusive gate打开、ISOLATOR_ARMED和ISOLATED_MOTION_BEGIN/END均出现；raw 16轴范围仅约0.000075至0.000402rad，为噪声级，无实体运动验收结论。
+- 清理：swing_leg_run、sniffer和共享内存均已清理；没有机器狗持久文件修改。
+
+失败结论：failed_feedback_chain_disrupted_by_legacy_vendor_process
+
+- 虽然CD1_DRY_RUN确认拦截了所有ECAN出站帧，旧 swing_leg_run 进程启动后103在13:47出现“Critical errors detected”，随后13:47:25记录为“resolved”。
+- 退出后立刻对106进行三次只读采样，/JOINTS_DATA_10HZ均为0/16；因此该轮不能接受为安全自检成功，更不能进入微动。
+- 后续没有重启、没有POWER、没有任何运动命令；只读Profile复核时106已自行恢复为16/16、10Hz。但可用内存仅约1259MB，低于2GB预检下限。
+- 当前CompatibilityProfile必须保持：device_class=unknown_cd1_fail_closed；selected_motion_route=none；motion_allowed=0。
+- 该精确四哈希组合已在电脑端写入负面版本指纹，任何未来哈希白名单更新也不得自动放开；legacy dry-run入口已固定拒绝。
+
+四、未来“成功”必须长什么样
+
+1. 动作前：103/106均健康；16/16新鲜反馈连续；内存、CPU、服务、ECAN和残留发送端均通过；PC互斥锁及103运行时锁实际取得。
+2. 运行中：目标关节达到预设的最小真实位移且方向正确；目标位置/速度/力矩连续；其余15轴、J4和机身保持在独立包络内；任意反馈陈旧、未选轴运动、扭矩阻力或异常速度立即被动/反退。
+3. 限位/障碍：只在单关节稳定闭环已验证后测试；必须由扭矩/阻力等多帧证据触发反退，且确认退离而非仅停止。
+4. 结束：目标停止确认、16/16恢复、无发送端、共享内存清除、两把锁释放；缺任一项即为失败，不进入下一阶段。
+5. 疲劳和轮子：只有单关节、再多关节/多腿均通过上述完整验收后才开始；不得使用官方全局SDK或任何会接管16槽的路径。
+
+五、当前下一步
+
+当前旧厂家进程会在“无ECAN出站帧”条件下影响反馈链，因此不能继续尝试微动、限位、多关节、轮子或疲劳。下一步仅允许电脑端离线工作：将原始参考包封装为精确版本适配器，分离“固定包直接运行”与“跨机型自动兼容”，并建立不启动该旧厂家进程的反馈/控制链诊断方案。任何新的实机动作必须使用新的、单独审查过的受保护路线。

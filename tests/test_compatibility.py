@@ -13,6 +13,8 @@ from unittest.mock import Mock
 from controller.compatibility import (
     BLOCKED,
     CD1_EXISTING_FACTORY_HASHES,
+    S10_26_LEGACY_DRY_RUN_UNSAFE_HASHES,
+    S10_26_NOARG_VENDOR_DEFAULT_CONFIG_UNSAFE_HASHES,
     FACTORY_ECAN_ROUTE,
     FACTORY_SINGLE_RUN_OPERATION,
     FATIGUE_RUNTIME_OPERATION,
@@ -179,6 +181,10 @@ class ReadOnlyProbeTests(unittest.TestCase):
                 "FEEDBACK_INTERVAL_SECONDS\t0.100000",
                 "HASH\tswing_leg_run\tabc",
                 "CAPABILITY\tTORQUE_LIMIT_CONTACT",
+                "RUNTIME_SERVICE_CONTROL\tsudo systemctl stop ecan_master.service",
+                "RUNTIME_DYNAMIC_LIBRARY\tlibecanmaster.so",
+                "RUNTIME_ECAN_API\tSetJointsCMD",
+                "RUNTIME_CONFIG_FIELD\tkp",
             )
         )
         node = parse_node_probe("10.21.33.106", "companion", output)
@@ -194,6 +200,13 @@ class ReadOnlyProbeTests(unittest.TestCase):
         self.assertEqual(node.feedback_interval_seconds, 0.1)
         self.assertEqual(node.file_hashes["swing_leg_run"], "abc")
         self.assertIn("TORQUE_LIMIT_CONTACT", node.capabilities)
+        self.assertEqual(
+            node.runtime_service_controls,
+            ("systemctl stop ecan_master.service",),
+        )
+        self.assertIn("library:libecanmaster.so", node.runtime_dynamic_libraries)
+        self.assertEqual(node.runtime_config_fields, ("kp",))
+        self.assertEqual(node.runtime_audit_risk, "process_side_effect_hazard")
 
 
 class CompatibilityMatrixTests(unittest.TestCase):
@@ -264,6 +277,67 @@ class CompatibilityMatrixTests(unittest.TestCase):
         self.assertIn("command=0返回-1", sdk.reason)
         self.assertIn("zero-hold", sdk.reason)
         self.assertIn("/MOTION_SDK_MODE", sdk.reason)
+
+    def test_legacy_dry_run_failure_fingerprint_never_unlocks_factory_route(self) -> None:
+        identity = replace(
+            self._identity(hashes=False),
+            file_hashes=dict(S10_26_LEGACY_DRY_RUN_UNSAFE_HASHES),
+            capabilities=("CD1_REQUIRE_EXCLUSIVE_GATE",),
+        )
+        profile = build_compatibility_profile(
+            self._pc(), identity, self._companion()
+        )
+        self.assertFalse(profile.motion_allowed)
+        self.assertEqual(profile.selected_motion_route, NO_MOTION_ROUTE)
+        self.assertEqual(profile.route(FACTORY_ECAN_ROUTE).status, BLOCKED)
+        self.assertIn("output-blocked diagnostic failure", profile.block_reason)
+
+    def test_noarg_vendor_runtime_failure_is_not_reopened_by_recovery(self) -> None:
+        identity = replace(
+            self._identity(hashes=False),
+            file_hashes=dict(S10_26_NOARG_VENDOR_DEFAULT_CONFIG_UNSAFE_HASHES),
+            capabilities=("CD1_REQUIRE_EXCLUSIVE_GATE",),
+        )
+        profile = build_compatibility_profile(
+            self._pc(), identity, self._companion()
+        )
+        self.assertFalse(profile.motion_allowed)
+        self.assertIn("no-argument default-INI vendor run", profile.block_reason)
+        conclusion = next(
+            item
+            for item in profile.conclusions
+            if item.subject == "s10_26_noarg_vendor_default_config"
+        )
+        self.assertEqual(conclusion.status, "failed")
+        self.assertIn("failed_runtime_side_effect", conclusion.detail)
+
+    def test_new_026_runtime_hazard_blocks_only_its_runner_route(self) -> None:
+        identity = replace(
+            self._identity(hashes=False),
+            runtime_service_controls=("systemctl stop ecan_master.service",),
+            runtime_ecan_api_markers=("library:libecanmaster.so",),
+            runtime_dynamic_libraries=("library:libecanmaster.so",),
+            runtime_config_fields=("kp", "kd", "enable_legs_mask"),
+            runtime_audit_risk="process_side_effect_hazard",
+        )
+        profile = build_compatibility_profile(
+            self._pc(), identity, self._companion()
+        )
+        self.assertEqual(
+            profile.device_class,
+            "s10_26_variant_runtime_audit_required",
+        )
+        self.assertFalse(profile.motion_allowed)
+        self.assertEqual(profile.selected_motion_route, NO_MOTION_ROUTE)
+        self.assertEqual(profile.route(FACTORY_ECAN_ROUTE).status, BLOCKED)
+        self.assertIn("仅禁用该运行器启动路线", profile.block_reason)
+        evidence = next(
+            item
+            for item in profile.conclusions
+            if item.subject == "vendor_runtime_static_audit"
+        )
+        self.assertEqual(evidence.status, "failed")
+        self.assertIn("safe_for_motion", evidence.detail)
 
     def test_advanced_marker_presence_alone_never_authorizes_fatigue_motion(self) -> None:
         identity = replace(
@@ -883,7 +957,11 @@ class CompatibilityMatrixTests(unittest.TestCase):
             payload = json.loads(paths["json"].read_text(encoding="utf-8"))
             text = paths["txt"].read_text(encoding="utf-8")
             events = paths["events"].read_text(encoding="utf-8").splitlines()
+            history = paths["history"].read_text(encoding="utf-8")
         self.assertTrue(payload["motion_allowed"])
+        self.assertIn("CompatibilityProfile history entry", history)
+        self.assertIn("factory_hashes=", history)
+        self.assertIn("selected_motion_route=", history)
         self.assertIn("发送路线能力矩阵", text)
         self.assertIn("不发布/JOINTS_CMD", text)
         self.assertEqual(len(events), len(profile.conclusions))
