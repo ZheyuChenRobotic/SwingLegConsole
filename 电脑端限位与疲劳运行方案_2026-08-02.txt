@@ -128,6 +128,7 @@ SwingLegConsole 电脑端限位、低速轮控、支架与疲劳运行统一说�
 26. 不足：紧急清理完成后的终态日志若遇到磁盘满，可能把原始反馈/温度/撤权原因遮成单纯日志异常。改进：物理清理永远优先，终态写盘失败只追加debug_trace_exception，不替换原停止原因。
 27. 不足：厂家ZIP中央目录真实使用Windows反斜杠，Python在Windows会自动归一化而Linux保留原样，导致同一哈希包曾在Ubuntu CI被误判为缺少文件。改进：只在成员匹配时统一分隔符，读取时仍使用ZIP中的原始名称，并增加反斜杠专项回归。
 28. 不足：两个旧的电脑端ROS反馈/轮子桥在模块导入时无条件加载kernel32，Linux离线测试甚至无法完成收集。改进：Windows路径保持原行为，其他平台可以安全导入但调用共享PC运动锁时明确失败闭锁。
+29. 不足：主页面曾把长参数摘要、循环次数、J4速度和设置按钮挤在同一窄行，造成严重换行并重复暴露同一组参数。改进：主页面删除摘要和行内编辑器，只保留一个全宽“参数设置…”入口；总循环次数、J1-J3、J4、力矩保护和疲劳分段统一在弹窗内编辑，并继续使用同一参数对象。
 
 十三、离线测试和静态检查
 1. 覆盖计划数值边界、J2/J3映射、多腿顺序、反转预算、轮组归零后反向、反馈/温度/清理闭锁、参数不可绕过、Profile撤权和异常原因。
@@ -135,10 +136,10 @@ SwingLegConsole 电脑端限位、低速轮控、支架与疲劳运行统一说�
 3. 覆盖UI显式选择、J4人工速度、运行期间参数冻结、设置恢复和适配器安装。
 4. C++ 已做完整语法树解析；当前102处 printf/fprintf 格式参数静态核对无不匹配；生成的完整Linux根脚本通过真实Bash语法解析。
 5. Windows MinGW缺少Linux dlfcn/socket头文件，不能冒充目标Linux编译；仓库增加Ubuntu GitHub Actions，用真实g++执行 -fsyntax-only -Wformat=2，并运行完整Python离线回归。
-6. 2026-08-02最终离线收口：完整Python回归363/363通过；compileall通过；ruff关键错误集E9/F63/F7/F82通过；git diff --check除Windows换行提示外无错误；C++完整语法树root_has_error=false（204980 bytes）。
+6. 2026-08-03最终离线收口：完整Python回归365/365通过；compileall通过；ruff关键错误集E9/F63/F7/F82通过；git diff --check除Windows换行提示外无错误；C++完整语法树root_has_error=false（204980 bytes）。
 7. 源码版和Windows成品EXE均通过--offline-smoke-test自然启动/退出；运行日志记录remote_connection_attempted=0、runtime_debug_ready=true和application.about_to_quit，fatal.log不存在。
 8. 成品已确认包含厂家ZIP（25723 bytes）、受保护隔离器源码（204980 bytes）和只读指令快照助手（11053 bytes）；明确不包含历史全局SDK、direct-cycle及无保护厂家发送payload。
-9. 最终成品路径为dist_v0.9.0/SwingLegConsole_CD1_OneClick/SwingLegConsole_CD1_OneClick.exe；版本0.9.0-reference-fatigue-candidate；SHA-256=D9CAC42B620D8247A3C940FF0173081DDEAE29EE198EBB6488BB6837D263782D。
+9. 最终成品路径为dist_v0.9.0/SwingLegConsole_CD1_OneClick/SwingLegConsole_CD1_OneClick.exe；版本0.9.0-reference-fatigue-candidate；SHA-256=FD24BB0C43BB3DFA585AB0ABA4BCEDC0E2612EBF92DFDC1BE16802884142843B。
 10. GitHub Ubuntu 24.04离线安全CI已在代码提交a504e50上通过（run 30754824597）：Python回归、compileall及Linux g++ -fsyntax-only/-Wformat=2均成功。
 
 十四、尚未完成、必须等实机的全部内容

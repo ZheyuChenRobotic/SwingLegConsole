@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QSettings
-from PyQt5.QtWidgets import QApplication, QMessageBox
+from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
 
 from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
 from controller.robot import RobotError
@@ -311,6 +311,41 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertTrue(self.window.restore_button.isHidden())
         self.assertFalse(self.window.parameter_button.isHidden())
 
+    def test_main_card_has_one_parameter_entry_and_no_inline_summary(self) -> None:
+        self.assertFalse(hasattr(self.window, "parameter_summary"))
+        self.assertIs(
+            self.window.run_count_spin,
+            self.window.parameter_dialog.cycle_count_spin,
+        )
+        self.assertIs(
+            self.window.wheel_speed_control_spin,
+            self.window.parameter_dialog.wheel_speed_spin,
+        )
+        self.assertEqual(self.window.parameter_button.text(), "参数设置…")
+
+    def test_parameter_button_opens_dialog_and_saves_accepted_values(self) -> None:
+        dialog = self.window.parameter_dialog
+
+        def edit_and_accept() -> int:
+            dialog.cycle_count_spin.setValue(24)
+            dialog.wheel_speed_spin.setValue(0.08)
+            return QDialog.Accepted
+
+        with patch.object(dialog, "exec_", side_effect=edit_and_accept) as opened:
+            self.window.parameter_button.click()
+
+        opened.assert_called_once_with()
+        self.assertEqual(
+            self.window.settings.value(
+                "motion/factory_cycle_count", 0, type=int
+            ),
+            24,
+        )
+        self.assertEqual(
+            self.window.settings.value("motion/wheel_speed", 0.0, type=float),
+            0.08,
+        )
+
     def test_unverified_fatigue_and_limit_adapter_cannot_reach_remote_start(self) -> None:
         transport = Mock()
         transport.is_active.return_value = True
@@ -497,9 +532,9 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(dialog.feedback_timeout_spin.minimum(), 0.3)
         self.assertEqual(dialog.feedback_timeout_spin.maximum(), 2.0)
 
-    def test_visible_j4_low_speed_control_is_bounded_and_mirrored_to_planner(self) -> None:
+    def test_dialog_j4_low_speed_control_is_bounded_and_reaches_planner(self) -> None:
         speed = self.window.wheel_speed_control_spin
-        self.assertFalse(speed.isHidden())
+        self.assertIs(speed, self.window.parameter_dialog.wheel_speed_spin)
         self.assertEqual(speed.minimum(), 0.01)
         self.assertEqual(speed.maximum(), 0.25)
         speed.setValue(0.12)

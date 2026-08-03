@@ -368,9 +368,10 @@ class MotionParameterDialog(QDialog):
             ("温度上限（°C）", self.temperature_limit_spin, 3, 0),
             ("请求单循环时长（s）", self.motion_seconds_spin, 3, 1),
             ("J4共同目标速度（rad/s）", self.wheel_speed_spin, 3, 2),
-            ("每段循环数", self.segment_cycles_spin, 4, 0),
-            ("段间暂停（s）", self.segment_pause_spin, 4, 1),
-            ("总时长硬上限（h）", self.maximum_hours_spin, 4, 2),
+            ("总循环次数", self.cycle_count_spin, 4, 0),
+            ("每段循环数", self.segment_cycles_spin, 4, 1),
+            ("段间暂停（s）", self.segment_pause_spin, 4, 2),
+            ("总时长硬上限（h）", self.maximum_hours_spin, 5, 0),
         )
         for label_text, widget, row, column in safety_fields:
             field = QVBoxLayout()
@@ -855,38 +856,21 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.test_environment_ack_button)
 
-        parameter_row = QHBoxLayout()
-        self.parameter_summary = QLabel()
-        self.parameter_summary.setProperty("muted", True)
-        self.parameter_summary.setWordWrap(True)
-        self.run_count_spin = QSpinBox()
-        self.run_count_spin.setRange(1, 200_000)
-        self.run_count_spin.setValue(1)
-        self.run_count_spin.setMinimumWidth(80)
-        # Visible J4 speed is a PC-side plan setting.  Its value is mirrored
-        # to the hidden parameter dialog; no existing telemetry UI is changed.
-        self.wheel_speed_control_spin = QDoubleSpinBox()
-        self.wheel_speed_control_spin.setRange(0.01, 0.25)
-        self.wheel_speed_control_spin.setDecimals(2)
-        self.wheel_speed_control_spin.setSingleStep(0.01)
-        self.wheel_speed_control_spin.setValue(0.05)
-        self.wheel_speed_control_spin.setSuffix(" rad/s")
-        self.wheel_speed_control_spin.setToolTip(
-            "J4 planned low speed; a verified feedback-clamped route is still required."
-        )
-        self.parameter_button = QPushButton("安全参数…")
-        self.parameter_button.clicked.connect(self._open_motion_parameters)
-        parameter_row.addWidget(self.parameter_summary, 1)
-        parameter_row.addWidget(QLabel("循环次数"))
-        parameter_row.addWidget(self.run_count_spin)
-        parameter_row.addWidget(QLabel("J4 低速"))
-        parameter_row.addWidget(self.wheel_speed_control_spin)
-        parameter_row.addWidget(self.parameter_button)
-        layout.addLayout(parameter_row)
-
+        # Keep the narrow main card focused on selection and fixture state.
+        # Every editable motion/fatigue value lives in one modal dialog so the
+        # page cannot collapse into wrapped labels and duplicated controls.
         self.parameter_dialog = MotionParameterDialog(self)
-        self.run_count_spin.valueChanged.connect(self._run_count_changed)
-        self.wheel_speed_control_spin.valueChanged.connect(self._wheel_speed_changed)
+        # Compatibility aliases for the controller/tests; these widgets have
+        # a single visual home inside the parameter dialog.
+        self.run_count_spin = self.parameter_dialog.cycle_count_spin
+        self.wheel_speed_control_spin = self.parameter_dialog.wheel_speed_spin
+        self.parameter_button = QPushButton("参数设置…")
+        self.parameter_button.setMinimumHeight(38)
+        self.parameter_button.setToolTip(
+            "设置循环次数、J1-J3限位搜索、J4低速、力矩保护和疲劳分段"
+        )
+        self.parameter_button.clicked.connect(self._open_motion_parameters)
+        layout.addWidget(self.parameter_button)
 
         for button in self.joint_buttons + self.leg_buttons:
             button.toggled.connect(self._motion_selection_changed)
@@ -902,27 +886,11 @@ class MainWindow(QMainWindow):
     def _open_motion_parameters(self) -> None:
         before = self.parameter_dialog.values()
         if self.parameter_dialog.exec_() == QDialog.Accepted:
-            self.wheel_speed_control_spin.blockSignals(True)
-            self.wheel_speed_control_spin.setValue(self.parameter_dialog.wheel_speed_spin.value())
-            self.wheel_speed_control_spin.blockSignals(False)
             self._save_settings()
             self._refresh_motion_summary()
             self._update_controls()
         else:
             self.parameter_dialog.restore(before)
-
-    def _run_count_changed(self, value: int) -> None:
-        self.parameter_dialog.cycle_count_spin.setValue(value)
-        self._save_settings()
-        self._refresh_motion_summary()
-        self._update_controls()
-
-    def _wheel_speed_changed(self, value: float) -> None:
-        """Keep the visible J4 plan speed and hidden parameter model identical."""
-        self.parameter_dialog.wheel_speed_spin.setValue(value)
-        self._save_settings()
-        self._refresh_motion_summary()
-        self._update_controls()
 
     def _test_environment_changed(self, _index: int) -> None:
         # Merely choosing an item is not physical acknowledgement.  The
@@ -1149,16 +1117,6 @@ class MainWindow(QMainWindow):
                 )
         _refresh_style(self.mode_notice)
         self.motion_summary.setText(f"当前选择：{selection_text}")
-
-        self.parameter_summary.setText(
-            f"J4 低速={self.wheel_speed_control_spin.value():.2f} rad/s（仅计划）· "
-            f"J1-J3={self.parameter_dialog.limit_speed_spin.value():.2f} rad/s/"
-            f"±{self.parameter_dialog.amplitude_spin.value():.3f} rad · "
-            f"最长={self.parameter_dialog.maximum_hours_spin.value():.1f}h · "
-            "力矩+低速+跟踪误差确认 · 接触后退让并反向继续 · "
-            f"支架={self.test_environment_combo.currentText()}"
-            f"（{'已确认当前选择' if self._test_environment_acknowledged() else '未确认'}）"
-        )
 
     def _build_preflight_card(self) -> QFrame:
         card, layout = self._card("设备预检")
@@ -1470,12 +1428,6 @@ class MainWindow(QMainWindow):
         saved_wheel_speed = self.settings.value("motion/wheel_speed", 0.05, type=float)
         defaults["wheel_speed"] = max(0.01, min(0.25, float(saved_wheel_speed)))
         self.parameter_dialog.restore(defaults)
-        self.run_count_spin.blockSignals(True)
-        self.run_count_spin.setValue(int(defaults["cycle_count"]))
-        self.run_count_spin.blockSignals(False)
-        self.wheel_speed_control_spin.blockSignals(True)
-        self.wheel_speed_control_spin.setValue(float(defaults["wheel_speed"]))
-        self.wheel_speed_control_spin.blockSignals(False)
         # A physical fixture acknowledgement is scoped to the current app
         # session and connected robot.  Never restore it from a previous run.
         self.settings.remove("motion/test_environment")
@@ -1512,8 +1464,12 @@ class MainWindow(QMainWindow):
         self.settings.setValue("connection/remote_dir", self.remote_dir_edit.text().strip())
         self.settings.setValue("connection/key_path", self.key_edit.text().strip())
         self.settings.setValue("connection/auth", self.auth_combo.currentData())
-        self.settings.setValue("motion/factory_cycle_count", self.run_count_spin.value())
-        self.settings.setValue("motion/wheel_speed", self.wheel_speed_control_spin.value())
+        self.settings.setValue(
+            "motion/factory_cycle_count", self.parameter_dialog.cycle_count_spin.value()
+        )
+        self.settings.setValue(
+            "motion/wheel_speed", self.parameter_dialog.wheel_speed_spin.value()
+        )
         self.settings.remove("motion/test_environment")
         self.settings.setValue("motion/factory_mode", self.motion_mode_combo.currentData())
         self.settings.setValue("motion/factory_legs", ",".join(map(str, self._selected_legs())))
@@ -1752,8 +1708,6 @@ class MainWindow(QMainWindow):
 
     def _parameters(self) -> dict[str, Any]:
         values = self.parameter_dialog.values()
-        values["cycle_count"] = self.run_count_spin.value()
-        values["wheel_speed"] = self.wheel_speed_control_spin.value()
         values["test_environment_mode"] = self.test_environment_combo.currentData()
         values["test_environment_acknowledged"] = (
             self._test_environment_acknowledged()
