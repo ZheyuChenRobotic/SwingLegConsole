@@ -183,3 +183,29 @@ Kp/Kd并不是直接的速度或扭矩命令，但会显著影响响应速度、
   幅值、偏置、相位与方向，形成最终可交付参数表。
 - 实地验收完成前，当前版本应标记为“初步可运行代码/待实机兼容与参数验收”，
   不应表述为已完成整机交付。
+
+十二、GitHub发布记录（2026-08-06）
+------------------------------------------------------------
+目标仓库：https://github.com/ZheyuChenRobotic/SwingLegConsole
+目标分支：main
+提交：9403a762489600988d7a0adfddac9c41fc589ba7
+提交说明：feat: replace with CD1 Runtime7 console
+
+发布内容：
+- 以本目录当前CD1主程序覆盖原SwingLegConsole项目。
+- 将电脑端Runtime7运行包作为仓库7目录一并提交，包含swing_leg_run与swing_leg_run.ini。
+- 保留仓库Public可见性；未修改PCBA_hostbox_test_tool仓库。
+- 未提交.gitignore排除的logs、test-data、__pycache__及本机运行状态文件。
+
+发布前验证：
+- Python编译检查通过。
+- Ruff关键错误检查通过。
+- 核心自动化测试25项通过。
+- 离线GUI烟雾测试通过。
+- 未发现私钥、GitHub令牌或AWS访问密钥特征。
+
+发布后远端核验：
+- GitHub main最新提交SHA与本次提交一致。
+- 7/swing_leg_run与7/swing_leg_run.ini均可从远端读取。
+- Foot默认参数已确认kp_foot=50.0、kd_foot=5.0。
+- controller/robot.py中不存在ACTIVE_VENDOR及旧“厂家程序已经运行”启动拦截文案。
