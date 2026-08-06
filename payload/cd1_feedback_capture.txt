@@ -10,7 +10,12 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 
 
 class Capture(Node):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        torque_limit: float,
+        wheel_torque_limit: float,
+        temperature_limit: float,
+    ) -> None:
         super().__init__("cd1_feedback_capture")
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -22,10 +27,19 @@ class Capture(Node):
         self.create_subscription(JointsData, "/JOINTS_DATA_10HZ", self.on_data, qos)
         self.minimum = [math.inf] * 16
         self.maximum = [-math.inf] * 16
+        self.first = [math.nan] * 16
+        self.last = [math.nan] * 16
         self.torque_max = [0.0] * 16
         self.velocity_max = [0.0] * 16
+        self.motor_temp_max = [0.0] * 16
+        self.driver_temp_max = [0.0] * 16
+        self.torque_limit = torque_limit
+        self.wheel_torque_limit = wheel_torque_limit
+        self.temperature_limit = temperature_limit
+        self.abort_reason = ""
         self.frames = 0
         self.started = time.monotonic()
+        self.last_live_log = 0.0
 
     def on_data(self, message: JointsData) -> None:
         joints = message.data.joints_data
@@ -35,24 +49,79 @@ class Capture(Node):
             position = float(joint.position)
             velocity = float(joint.velocity)
             torque = float(joint.torque)
+            motor_temp = float(joint.motion_temp)
+            driver_temp = float(joint.driver_temp)
             if math.isfinite(position):
+                if not math.isfinite(self.first[index]):
+                    self.first[index] = position
+                self.last[index] = position
                 self.minimum[index] = min(self.minimum[index], position)
                 self.maximum[index] = max(self.maximum[index], position)
             if math.isfinite(velocity):
                 self.velocity_max[index] = max(self.velocity_max[index], abs(velocity))
             if math.isfinite(torque):
                 self.torque_max[index] = max(self.torque_max[index], abs(torque))
+            if math.isfinite(motor_temp):
+                self.motor_temp_max[index] = max(self.motor_temp_max[index], motor_temp)
+            if math.isfinite(driver_temp):
+                self.driver_temp_max[index] = max(self.driver_temp_max[index], driver_temp)
+            torque_threshold = (
+                self.wheel_torque_limit if index % 4 == 3 else self.torque_limit
+            )
+            unsafe = (
+                ("torque", abs(torque), torque_threshold, "Nm")
+                if math.isfinite(torque) and abs(torque) > torque_threshold
+                else ("motor_temp", motor_temp, self.temperature_limit, "C")
+                if math.isfinite(motor_temp) and motor_temp > self.temperature_limit
+                else ("driver_temp", driver_temp, self.temperature_limit, "C")
+                if math.isfinite(driver_temp) and driver_temp > self.temperature_limit
+                else None
+            )
+            if unsafe is not None and not self.abort_reason:
+                kind, value, threshold, unit = unsafe
+                self.abort_reason = (
+                    f"{kind} leg={index // 4 + 1} joint={index % 4 + 1} "
+                    f"value={value:.6f}{unit} threshold={threshold:.6f}{unit}"
+                )
+                print(f"CAPTURE_ABORT {self.abort_reason}", flush=True)
         self.frames += 1
+        now = time.monotonic()
+        if now - self.last_live_log >= 0.5:
+            ranges = [
+                self.maximum[index] - self.minimum[index]
+                for index in range(16)
+                if math.isfinite(self.minimum[index])
+                and math.isfinite(self.maximum[index])
+            ]
+            maximum_range = max(ranges, default=0.0)
+            maximum_torque = max(self.torque_max, default=0.0)
+            maximum_motor_temp = max(self.motor_temp_max, default=0.0)
+            maximum_driver_temp = max(self.driver_temp_max, default=0.0)
+            print(
+                f"CAPTURE_LIVE frames={self.frames} max_range={maximum_range:.6f}rad "
+                f"max_torque={maximum_torque:.6f}Nm "
+                f"motor_temp_max={maximum_motor_temp:.2f}C "
+                f"driver_temp_max={maximum_driver_temp:.2f}C",
+                flush=True,
+            )
+            self.last_live_log = now
 
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--duration", type=float, default=30.0)
+parser.add_argument("--torque-limit", type=float, default=6.0)
+parser.add_argument("--wheel-torque-limit", type=float, default=3.0)
+parser.add_argument("--temperature-limit", type=float, default=65.0)
 args = parser.parse_args()
 rclpy.init()
-node = Capture()
+node = Capture(args.torque_limit, args.wheel_torque_limit, args.temperature_limit)
 deadline = time.monotonic() + args.duration
 try:
-    while rclpy.ok() and time.monotonic() < deadline:
+    while (
+        rclpy.ok()
+        and time.monotonic() < deadline
+        and not node.abort_reason
+    ):
         rclpy.spin_once(node, timeout_sec=0.05)
     print(f"CAPTURE_FRAMES={node.frames}", flush=True)
     for index in range(16):
@@ -60,10 +129,13 @@ try:
             continue
         print(
             f"CAPTURE_RESULT leg={index // 4 + 1} joint={index % 4 + 1} "
+            f"first={node.first[index]:.6f} last={node.last[index]:.6f} "
             f"min={node.minimum[index]:.6f} max={node.maximum[index]:.6f} "
             f"range={node.maximum[index] - node.minimum[index]:.6f} "
             f"torque_abs_max={node.torque_max[index]:.6f} "
-            f"velocity_abs_max={node.velocity_max[index]:.6f}",
+            f"velocity_abs_max={node.velocity_max[index]:.6f} "
+            f"motor_temp_max={node.motor_temp_max[index]:.2f}C "
+            f"driver_temp_max={node.driver_temp_max[index]:.2f}C",
             flush=True,
         )
 finally:

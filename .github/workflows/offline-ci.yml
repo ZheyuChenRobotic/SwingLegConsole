@@ -1,0 +1,41 @@
+name: offline-safety-regression
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-linux-cpp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run complete offline regression
+        run: python -m unittest discover -s tests -p "test_*.py"
+
+      - name: Compile Python sources
+        run: >-
+          python -m compileall -q app.py controller ui tests
+          payload/cd1_raw_command_snapshot.py
+
+      - name: Check Linux isolator syntax and format contracts
+        run: >-
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Wformat=2
+          -Werror=format -fsyntax-only
+          payload/cd1_factory_joint_isolator.cpp

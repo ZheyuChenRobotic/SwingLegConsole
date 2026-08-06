@@ -26,6 +26,7 @@ RETURN_DURATION = 2.0
 SDK_ENTRY_PRELOAD_SECONDS = 0.35
 SDK_ENTRY_SETTLE_SECONDS = 0.75
 SDK_ENTRY_MOVEMENT_LIMIT = 0.020
+UNSELECTED_MOVEMENT_LIMIT = 0.020
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,15 @@ class MotionConfig:
     temperature_limit: float
     position_margin: float
     feedback_timeout: float
+    hold_kp: float
+    hold_kd: float
+    limit_search: bool
+    limit_direction: int
+    limit_speed: float
+    limit_max_travel: float
+    limit_torque_rise: float
+    limit_stall_velocity: float
+    limit_contact_frames: int
 
 
 def parse_selection(value: str, *, upper: int, label: str) -> tuple[int, ...]:
@@ -78,6 +88,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature-limit", type=float, default=65.0, help="motor/driver warning threshold in C")
     parser.add_argument("--position-margin", type=float, default=0.030, help="allowed feedback overshoot beyond command amplitude")
     parser.add_argument("--feedback-timeout", type=float, default=1.5, help="maximum continuous feedback gap in seconds")
+    parser.add_argument("--hold-kp", type=float, default=40.0, help="position gain for unselected body joints")
+    parser.add_argument("--hold-kd", type=float, default=4.0, help="damping gain for unselected body joints")
+    parser.add_argument("--limit-search", action="store_true", help="approach one body-joint limit and return")
+    parser.add_argument("--limit-direction", type=int, choices=(-1, 1), default=1)
+    parser.add_argument("--limit-speed", type=float, default=0.06, help="limit approach speed in rad/s")
+    parser.add_argument("--limit-max-travel", type=float, default=0.40, help="maximum one-sided exploration travel in rad")
+    parser.add_argument("--limit-torque-rise", type=float, default=0.80, help="required resistance rise above baseline in Nm")
+    parser.add_argument("--limit-stall-velocity", type=float, default=0.03, help="maximum actual speed at contact in rad/s")
+    parser.add_argument("--limit-contact-frames", type=int, default=10, help="consecutive contact frames required")
     parser.add_argument("--dry-run", action="store_true", help="read and validate feedback only")
     parser.add_argument("--server", action="store_true", help="keep one ROS node alive and accept JSON commands on stdin")
     return parser
@@ -86,15 +105,15 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(args: argparse.Namespace) -> MotionConfig:
     legs = parse_selection(args.legs, upper=4, label="legs")
     joints = parse_selection(args.joints, upper=4, label="joints")
-    if not 0.001 <= args.amplitude <= 0.10:
-        raise ValueError("amplitude must be within 0.001..0.10 rad")
+    if not 0.001 <= args.amplitude <= 0.30:
+        raise ValueError("amplitude must be within 0.001..0.30 rad")
     if not 0.001 <= args.wheel_amplitude <= 0.20:
         raise ValueError("wheel amplitude must be within 0.001..0.20 rad")
     if not 0.05 <= args.frequency <= 0.50:
         raise ValueError("frequency must be within 0.05..0.50 Hz")
     if not 1.0 <= args.duration <= 15.0:
         raise ValueError("duration must be within 1..15 seconds")
-    if not 0.0 <= args.kp <= 180.0 or not 0.0 <= args.kd <= 12.0:
+    if not 0.0 <= args.kp <= 400.0 or not 0.0 <= args.kd <= 40.0:
         raise ValueError("body gains are outside the test limit")
     if not 0.0 <= args.wheel_kp <= 30.0 or not 0.0 <= args.wheel_kd <= 3.0:
         raise ValueError("wheel gains are outside the test limit")
@@ -112,6 +131,23 @@ def validate_args(args: argparse.Namespace) -> MotionConfig:
         raise ValueError("position-margin must be within 0.005..0.10 rad")
     if not 0.3 <= args.feedback_timeout <= 5.0:
         raise ValueError("feedback-timeout must be within 0.3..5.0 seconds")
+    if not 0.0 <= args.hold_kp <= 400.0 or not 0.0 <= args.hold_kd <= 40.0:
+        raise ValueError("unselected hold gains are outside the test limit")
+    if args.limit_search:
+        if len(legs) != 1 or len(joints) != 1:
+            raise ValueError("limit search requires exactly one leg and one joint")
+        if joints[0] == 4:
+            raise ValueError("joint 4 is a wheel and has no mechanical travel limit")
+    if not 0.02 <= args.limit_speed <= 0.20:
+        raise ValueError("limit-speed must be within 0.02..0.20 rad/s")
+    if not 0.05 <= args.limit_max_travel <= 0.80:
+        raise ValueError("limit-max-travel must be within 0.05..0.80 rad")
+    if not 0.20 <= args.limit_torque_rise <= 5.0:
+        raise ValueError("limit-torque-rise must be within 0.20..5.0 Nm")
+    if not 0.005 <= args.limit_stall_velocity <= 0.10:
+        raise ValueError("limit-stall-velocity must be within 0.005..0.10 rad/s")
+    if not 3 <= args.limit_contact_frames <= 60:
+        raise ValueError("limit-contact-frames must be within 3..60")
     return MotionConfig(
         legs=legs,
         joints=joints,
@@ -130,6 +166,15 @@ def validate_args(args: argparse.Namespace) -> MotionConfig:
         temperature_limit=args.temperature_limit,
         position_margin=args.position_margin,
         feedback_timeout=args.feedback_timeout,
+        hold_kp=args.hold_kp,
+        hold_kd=args.hold_kd,
+        limit_search=bool(args.limit_search),
+        limit_direction=int(args.limit_direction),
+        limit_speed=args.limit_speed,
+        limit_max_travel=args.limit_max_travel,
+        limit_torque_rise=args.limit_torque_rise,
+        limit_stall_velocity=args.limit_stall_velocity,
+        limit_contact_frames=args.limit_contact_frames,
     )
 
 
@@ -168,6 +213,7 @@ class CD1JointMotion(Node):
             for leg in config.legs
             for joint in config.joints
         )
+        self.selected_leg_indices = {leg - 1 for leg in config.legs}
         self.measured_min = {index: math.inf for index in self.selected_indices}
         self.measured_max = {index: -math.inf for index in self.selected_indices}
         self.last_publish_time = 0.0
@@ -203,6 +249,11 @@ class CD1JointMotion(Node):
         self.motion_tracking_error_max = {index: 0.0 for index in self.selected_indices}
         self.monitor_warnings: set[tuple[str, int]] = set()
         self.last_live_log_time = 0.0
+        self.limit_resistance_baseline: float | None = None
+        self.limit_contact_samples = 0
+        self.limit_contact_position: float | None = None
+        self.limit_contact_target: float | None = None
+        self.limit_contact_torque: float | None = None
 
     def configure(self, config: MotionConfig) -> None:
         self.config = config
@@ -211,6 +262,7 @@ class CD1JointMotion(Node):
             for leg in config.legs
             for joint in config.joints
         )
+        self.selected_leg_indices = {leg - 1 for leg in config.legs}
         self.abort_reason = None
         self.invalid_indices = set()
         self.feedback_timeout_active = False
@@ -223,6 +275,11 @@ class CD1JointMotion(Node):
         self.motion_tracking_error_max = {index: 0.0 for index in self.selected_indices}
         self.monitor_warnings = set()
         self.last_live_log_time = 0.0
+        self.limit_resistance_baseline = None
+        self.limit_contact_samples = 0
+        self.limit_contact_position = None
+        self.limit_contact_target = None
+        self.limit_contact_torque = None
         if self.latest_positions is None:
             self.base_positions = None
             self.set_phase("idle")
@@ -278,6 +335,9 @@ class CD1JointMotion(Node):
             self.latest_status[index] = int(joint.status_word)
         if self.phase in ("hold", "motion", "return") and self.base_positions is not None:
             self._observe_selected_feedback(joints)
+        if self.phase == "limit" and self.base_positions is not None:
+            self._observe_selected_feedback(joints)
+            self._observe_limit_contact(joints)
         if self.phase == "motion":
             for index, value in enumerate(positions):
                 if not math.isfinite(value):
@@ -328,7 +388,9 @@ class CD1JointMotion(Node):
                 self.last_live_log_time = now
 
     def _observe_selected_feedback(self, joints: object) -> None:
-        for index in self.selected_indices:
+        # Isolated position mode actively holds the 15 unselected slots, so
+        # torque and temperature protection must cover all 16 controlled slots.
+        for index in range(JOINT_COUNT):
             joint = joints[index]
             within_leg = (index % JOINTS_PER_LEG) + 1
             is_wheel = within_leg == 4
@@ -357,6 +419,54 @@ class CD1JointMotion(Node):
                         f"threshold={threshold:.6f}{unit}",
                         flush=True,
                     )
+    def _observe_limit_contact(self, joints: object) -> None:
+        index = self.selected_indices[0]
+        joint = joints[index]
+        position = float(joint.position)
+        resistance = abs(float(joint.torque))
+        velocity = abs(float(joint.velocity))
+        if not all(math.isfinite(value) for value in (position, resistance, velocity)):
+            return
+        elapsed = time.monotonic() - self.phase_started
+        if self.limit_resistance_baseline is None:
+            self.limit_resistance_baseline = resistance
+        if elapsed < 0.50 or velocity > self.config.limit_stall_velocity * 1.5:
+            self.limit_resistance_baseline += 0.08 * (
+                resistance - self.limit_resistance_baseline
+            )
+        target = (
+            self.base_positions[index]
+            + self.config.amplitude * self.current_wave
+        )
+        tracking_error = abs(target - position)
+        resistance_rise = resistance - self.limit_resistance_baseline
+        contact = (
+            elapsed >= 0.50
+            and resistance_rise >= self.config.limit_torque_rise
+            and velocity <= self.config.limit_stall_velocity
+            and tracking_error >= max(0.02, self.config.position_margin)
+        )
+        self.limit_contact_samples = (
+            self.limit_contact_samples + 1 if contact else 0
+        )
+        if (
+            self.limit_contact_position is None
+            and self.limit_contact_samples >= self.config.limit_contact_frames
+        ):
+            self.limit_contact_position = position
+            self.limit_contact_target = target
+            self.limit_contact_torque = resistance
+            print(
+                f"LIMIT_CONTACT leg={index // JOINTS_PER_LEG + 1} "
+                f"joint={index % JOINTS_PER_LEG + 1} "
+                f"direction={self.config.limit_direction} "
+                f"position={position:.6f}rad target={target:.6f}rad "
+                f"torque={resistance:.6f}Nm "
+                f"resistance_rise={resistance_rise:.6f}Nm "
+                f"velocity={velocity:.6f}rad/s "
+                f"tracking_error={tracking_error:.6f}rad",
+                flush=True,
+            )
 
     def feedback_ready(self) -> bool:
         return (
@@ -430,6 +540,17 @@ class CD1JointMotion(Node):
         if self.phase == "motion":
             wave = math.sin(omega * elapsed)
             wave_velocity = omega * math.cos(omega * elapsed)
+        elif self.phase == "limit":
+            offset = self.config.limit_direction * min(
+                self.config.limit_max_travel,
+                self.config.limit_speed * elapsed,
+            )
+            wave = offset / self.config.amplitude
+            wave_velocity = (
+                self.config.limit_direction
+                * self.config.limit_speed
+                / self.config.amplitude
+            )
         elif self.phase == "return":
             progress = min(1.0, elapsed / RETURN_DURATION)
             scale = 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -443,9 +564,11 @@ class CD1JointMotion(Node):
 
         for index, joint in enumerate(msg.data.joints_data):
             joint.data_id = index
-            joint.control_word = 1
+            # Match the previously verified one-joint isolation program:
+            # every slot is passive unless it is explicitly selected below.
+            joint.control_word = 0
             joint.torque = 0.0
-            if self.phase in ("release", "entry"):
+            if self.phase == "release":
                 joint.position = 0.0
                 joint.velocity = 0.0
                 joint.kp = 0.0
@@ -469,10 +592,45 @@ class CD1JointMotion(Node):
             )
             joint.position = self.base_positions[index] if selected else live_position
             joint.velocity = 0.0
-            if not selected:
-                joint.kp = 0.0
-                joint.kd = 0.0
+            if self.phase == "entry":
+                # /SDK_MODE transfers all 16 slots at once.  Pre-publish an
+                # exact current-position hold before requesting ownership so
+                # the handover cannot briefly leave every body joint passive.
+                # A zero-gain wheel was proven unsafe on S10 PRO-029: all four
+                # J4 slots free-rolled together during the handover.  Hold each
+                # wheel at its freshly sampled position with the dedicated
+                # wheel gains instead.
+                joint.control_word = 1
+                joint.position = self.base_positions[index]
+                joint.kp = (
+                    self.config.wheel_kp
+                    if is_wheel
+                    else self.config.hold_kp
+                )
+                joint.kd = (
+                    self.config.wheel_kd
+                    if is_wheel
+                    else self.config.hold_kd
+                )
                 continue
+            if not selected:
+                # /SDK_MODE transfers the whole robot.  A zero-gain slot is not
+                # an isolated/locked slot: the other legs can be moved by the
+                # previous controller, gravity, or reaction force.  Re-snapshot
+                # after SDK entry, then explicitly hold every unselected body
+                # joint at that current position. Wheels use their freshly
+                # sampled position and dedicated low gains; zero gain allows
+                # all four J4 slots to free-roll during SDK ownership.
+                joint.control_word = 1
+                joint.position = self.base_positions[index]
+                if is_wheel:
+                    joint.kp = self.config.wheel_kp
+                    joint.kd = self.config.wheel_kd
+                else:
+                    joint.kp = self.config.hold_kp
+                    joint.kd = self.config.hold_kd
+                continue
+            joint.control_word = 1
             if is_wheel:
                 joint.kp = self.config.wheel_kp
                 joint.kd = self.config.wheel_kd
@@ -508,6 +666,28 @@ class CD1JointMotion(Node):
             ):
                 self.abort_reason = f"feedback timeout >{self.config.feedback_timeout:.2f}s"
                 self.phase = "hold"
+
+    def run_limit_until_contact(self, duration: float) -> None:
+        deadline = time.monotonic() + duration
+        while (
+            rclpy.ok()
+            and time.monotonic() < deadline
+            and not self.abort_reason
+            and self.limit_contact_position is None
+        ):
+            rclpy.spin_once(
+                self,
+                timeout_sec=min(0.05, max(0.0, deadline - time.monotonic())),
+            )
+            if (
+                self.feedback_timeout_active
+                and self.latest_feedback_time
+                and time.monotonic() - self.latest_feedback_time
+                > self.config.feedback_timeout
+            ):
+                self.abort_reason = (
+                    f"feedback timeout >{self.config.feedback_timeout:.2f}s"
+                )
 
     def require_safe(self) -> None:
         if self.abort_reason:
@@ -597,7 +777,8 @@ def print_config(config: MotionConfig) -> None:
         f"CONFIG legs={config.legs} joints={config.joints} amplitude={config.amplitude:.4f} "
         f"wheel_amplitude={config.wheel_amplitude:.4f} frequency={config.frequency:.3f} "
         f"duration={config.duration:.1f} torque_limit={config.torque_limit:.3f} "
-        f"wheel_torque_limit={config.wheel_torque_limit:.3f}",
+        f"wheel_torque_limit={config.wheel_torque_limit:.3f} "
+        f"limit_search={int(config.limit_search)}",
         flush=True,
     )
 
@@ -627,7 +808,7 @@ def print_results(node: CD1JointMotion, config: MotionConfig) -> int:
             flush=True,
         )
     unselected = node.unselected_movement_report()
-    unselected_limit = max(config.amplitude, config.wheel_amplitude) * 2.0
+    unselected_limit = UNSELECTED_MOVEMENT_LIMIT
     unselected_excess = []
     if unselected:
         max_index, max_drift = max(unselected, key=lambda row: row[1])
@@ -672,7 +853,14 @@ def enter_sdk_safely(node: CD1JointMotion, config: MotionConfig) -> None:
     power_result = node.call_joint_power(1)
     print(f"JOINT_POWER result={power_result}", flush=True)
     if power_result < 0:
-        raise RuntimeError(f"joint power rejected with result {power_result}")
+        if all(status == 1 for status in node.latest_status):
+            print(
+                "JOINT_POWER_ALREADY_READY result=-1 "
+                "feedback_status=16/16",
+                flush=True,
+            )
+        else:
+            raise RuntimeError(f"joint power rejected with result {power_result}")
 
     expected = min(config.sdk_rate, 200)
     result = node.call_sdk(config.sdk_rate)
@@ -905,14 +1093,44 @@ def main() -> int:
 
         enter_sdk_safely(node, config)
         sdk_entered = True
+        # SDK entry changes ownership. Re-snapshot immediately before enabling
+        # active holds so no unselected joint is pulled toward a stale pose.
+        node.capture_base()
         node.feedback_timeout_active = True
         node.latest_feedback_time = time.monotonic()
 
-        node.set_phase("motion")
-        node.run_for(config.duration)
+        node.set_phase("limit" if config.limit_search else "motion")
+        if config.limit_search:
+            node.run_limit_until_contact(config.duration)
+        else:
+            node.run_for(config.duration)
         node.require_safe()
         if stop_requested:
             raise KeyboardInterrupt
+        if config.limit_search:
+            index = node.selected_indices[0]
+            if node.limit_contact_position is None:
+                travelled = min(
+                    config.limit_max_travel,
+                    config.limit_speed
+                    * (time.monotonic() - node.phase_started),
+                )
+                print(
+                    f"LIMIT_NO_CONTACT leg={index // JOINTS_PER_LEG + 1} "
+                    f"joint={index % JOINTS_PER_LEG + 1} "
+                    f"direction={config.limit_direction} "
+                    f"travelled={travelled:.6f}rad "
+                    f"max_travel={config.limit_max_travel:.6f}rad",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"LIMIT_CONFIRMED leg={index // JOINTS_PER_LEG + 1} "
+                    f"joint={index % JOINTS_PER_LEG + 1} "
+                    f"direction={config.limit_direction} "
+                    f"position={node.limit_contact_position:.6f}rad",
+                    flush=True,
+                )
         node.begin_return()
         node.run_for(RETURN_DURATION)
         node.require_safe()

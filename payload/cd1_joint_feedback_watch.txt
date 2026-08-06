@@ -20,6 +20,10 @@ class FeedbackWatch(Node):
         self.create_subscription(JointsData, "/JOINTS_DATA", self.on_data, qos)
         self.minimum = [math.inf] * 16
         self.maximum = [-math.inf] * 16
+        self.latest_status = [0] * 16
+        self.latest_torque = [math.nan] * 16
+        self.latest_motor_temp = [math.nan] * 16
+        self.latest_driver_temp = [math.nan] * 16
         self.frames = 0
 
     def on_data(self, msg: JointsData) -> None:
@@ -28,6 +32,10 @@ class FeedbackWatch(Node):
             return
         for index, joint in enumerate(joints):
             value = float(joint.position)
+            self.latest_status[index] = int(joint.status_word)
+            self.latest_torque[index] = float(joint.torque)
+            self.latest_motor_temp[index] = float(joint.motion_temp)
+            self.latest_driver_temp[index] = float(joint.driver_temp)
             if math.isfinite(value):
                 self.minimum[index] = min(self.minimum[index], value)
                 self.maximum[index] = max(self.maximum[index], value)
@@ -52,7 +60,11 @@ try:
             print(
                 f"FEEDBACK_MOVEMENT leg={leg} joint={joint} "
                 f"min={node.minimum[index]:.6f} max={node.maximum[index]:.6f} "
-                f"peak_to_peak={peak_to_peak:.6f}rad",
+                f"peak_to_peak={peak_to_peak:.6f}rad "
+                f"status={node.latest_status[index]} "
+                f"torque={node.latest_torque[index]:.6f}Nm "
+                f"motor_temp={node.latest_motor_temp[index]:.2f}C "
+                f"driver_temp={node.latest_driver_temp[index]:.2f}C",
                 flush=True,
             )
 finally:

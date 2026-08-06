@@ -4,8 +4,12 @@
 #include <net/ethernet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
@@ -34,11 +38,100 @@ constexpr std::size_t kFeedbackPrefixSize = 40;
 constexpr std::uint16_t kJointCommand = 0x8912;
 constexpr std::uint16_t kFeedbackCommand = 0x8921;
 constexpr std::uint16_t kEtherTypeHost = 0x4452;
+constexpr std::size_t kSharedFeedbackFrameCapacity = 2048;
+constexpr const char* kSharedFeedbackPath =
+    "/dev/shm/cd1_joint_feedback_v1";
 constexpr std::array<std::uint8_t, 6> kDestinationMac{
     0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
 };
 
 std::atomic<bool> g_stop_requested{false};
+
+struct alignas(8) SharedFeedbackFrame {
+    std::uint64_t sequence;
+    std::uint64_t monotonic_nanoseconds;
+    std::uint32_t size;
+    std::uint32_t reserved;
+    std::array<std::uint8_t, kSharedFeedbackFrameCapacity> frame;
+};
+
+static_assert(
+    alignof(SharedFeedbackFrame) >= alignof(std::uint64_t),
+    "shared feedback sequence must be naturally aligned");
+
+std::uint64_t monotonic_nanoseconds() {
+    timespec value{};
+    ::clock_gettime(CLOCK_MONOTONIC, &value);
+    return static_cast<std::uint64_t>(value.tv_sec) * 1000000000ULL +
+           static_cast<std::uint64_t>(value.tv_nsec);
+}
+
+class SharedFeedbackPublisher {
+public:
+    SharedFeedbackPublisher() {
+        descriptor_ = ::open(
+            kSharedFeedbackPath,
+            O_RDWR | O_CREAT | O_CLOEXEC,
+            S_IRUSR | S_IWUSR);
+        if (descriptor_ < 0) {
+            throw std::runtime_error("open shared feedback frame failed");
+        }
+        if (::flock(descriptor_, LOCK_EX | LOCK_NB) < 0) {
+            throw std::runtime_error(
+                "another feedback publisher is already active");
+        }
+        if (::ftruncate(
+                descriptor_,
+                static_cast<off_t>(sizeof(SharedFeedbackFrame))) < 0) {
+            throw std::runtime_error("resize shared feedback frame failed");
+        }
+        void* mapping = ::mmap(
+            nullptr,
+            sizeof(SharedFeedbackFrame),
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            descriptor_,
+            0);
+        if (mapping == MAP_FAILED) {
+            throw std::runtime_error("map shared feedback frame failed");
+        }
+        shared_ = static_cast<SharedFeedbackFrame*>(mapping);
+        std::memset(shared_, 0, sizeof(*shared_));
+    }
+
+    ~SharedFeedbackPublisher() {
+        if (shared_ != nullptr) {
+            ::munmap(shared_, sizeof(SharedFeedbackFrame));
+        }
+        if (descriptor_ >= 0) {
+            ::close(descriptor_);
+        }
+    }
+
+    SharedFeedbackPublisher(const SharedFeedbackPublisher&) = delete;
+    SharedFeedbackPublisher& operator=(const SharedFeedbackPublisher&) = delete;
+
+    void publish(const std::vector<std::uint8_t>& frame) {
+        if (shared_ == nullptr || frame.empty() ||
+            frame.size() > shared_->frame.size()) {
+            return;
+        }
+        std::uint64_t sequence =
+            __atomic_load_n(&shared_->sequence, __ATOMIC_RELAXED);
+        if ((sequence & 1U) != 0U) {
+            ++sequence;
+        }
+        __atomic_store_n(&shared_->sequence, sequence + 1U, __ATOMIC_RELEASE);
+        shared_->monotonic_nanoseconds = monotonic_nanoseconds();
+        shared_->size = static_cast<std::uint32_t>(frame.size());
+        std::memcpy(shared_->frame.data(), frame.data(), frame.size());
+        __atomic_store_n(&shared_->sequence, sequence + 2U, __ATOMIC_RELEASE);
+    }
+
+private:
+    int descriptor_{-1};
+    SharedFeedbackFrame* shared_{nullptr};
+};
 
 void request_stop(int) {
     g_stop_requested.store(true);
@@ -341,6 +434,7 @@ int read_only_main() {
 
 int sniff_main(double duration) {
     RawEcanSocket socket("eth1");
+    SharedFeedbackPublisher publisher;
     std::array<JointUnit, kJointCount> feedback{};
     std::array<float, kJointCount> min_position{};
     std::array<float, kJointCount> max_position{};
@@ -363,6 +457,7 @@ int sniff_main(double duration) {
         if (!socket.receive_frame(frame, 50) || !parse_feedback(frame, feedback)) {
             continue;
         }
+        publisher.publish(frame);
         ++frames;
         for (std::size_t index = 0; index < feedback.size(); ++index) {
             min_position[index] = std::min(min_position[index], feedback[index].position);

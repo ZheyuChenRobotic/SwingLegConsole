@@ -1,0 +1,109 @@
+CD1 关节程序迁移：实施日志与后续记忆
+日期：2026-08-04
+
+一、当前目标
+1. 以已现场有效的 swing-leg-20260804.zip 作为 CD1 厂家程序版本接入主程序。
+2. 主程序只在缺少同版本包时上传 ZIP；已有同版本解压文件时复用，不重复占用机器狗存储。
+3. 先完成厂家程序的真机运行闭环，再分别核验单腿、多腿、单关节、多关节、轮子、限位和回姿能力。
+4. 温度监测保留原逻辑，默认关闭，必须由界面按钮手动启动。
+
+二、厂家包事实
+- 本地厂家包：resources/swing-leg-20260804.zip
+- 二进制 SHA256：5883551dff8c8bdb51ca486eba4b1e5f540898dd3842414b461174bfef3aff2b
+- INI SHA256：77cd629c04609ac2b684c3b008e8bae7a407452bc04250b031f6519275731c66
+- 二进制为 AArch64 Linux，依赖 libecanmaster.so。
+- INI 公开字段：kp、kd、kp1、kd1、swing_freq、hipx_pos_list、enable_legs_mask、enable_legs。
+- 静态已确认：enable_legs_mask 可表达腿 1~4 的任意组合，因此可用于单腿/多腿。
+- 尚未发现厂家 INI 的 joint_mask、单关节、多关节、独立轮子或限位字段；在厂家提供明确入口前，程序不得把这些能力标为已支持。
+
+三、机器型号与命名纠正
+- 目标机器狗是 CD1，不能称为 M20S。
+- 聊天截图仅说明该 INI 的参数来源于 M20S；不能据此推断目标机器狗或整包目标是 M20S。
+- 新二进制启动输出实际识别为“CD1，16 个关节”。
+- 早期曾错误把独立副本命名为 M20S；已改为 SwingLegConsole_CD1_20260804。此纠正不改变厂家 ZIP 内容或机器狗文件。
+
+四、已发生的实机操作
+- 用户已通过 MobaXterm 表示新包“动了，可以”，这是现场观察结果。
+- 随后用迁移后的程序逻辑对 10.21.33.103 执行过一轮：上传/解压新 ZIP 到 /home/user/swing-leg-m20s-20260804，依赖通过，腿掩码 0x1，输出到“测试开始”，40 秒 timeout 自动结束，退出码 124。
+- 该程序轮的日志本身不能证明实体运动；除非现场人员明确确认动作，否则不得把这轮单独记为“实体运动成功”。
+- 后验只读检查：swing_leg_run 无残留；motion_master.service 和 robot_server.service 均为 active。
+- 现有远端目录包含错误的历史命名“swing-leg-m20s-20260804”；不删除、不覆盖。后续 CD1 程序测试应使用独立的 CD1 命名目录。
+
+五、主程序当前改动
+- 复制后的独立工程：SwingLegConsole_CD1_20260804。
+- app.py 固定加载 resources/swing-leg-20260804.zip。
+- controller/robot.py：部署按 ZIP SHA256 复用；运行前从厂家原始 INI 副本恢复，仅写 enable_legs_mask；运行时间为 10~300 秒；停止只处理本次运行对应的厂家进程。
+- ui/main_window.py：启动会按需部署新 ZIP 并运行；温度默认不自动启动；单关节按钮暂禁用，防止误导。
+- build_exe.bat 已改为 CD1_20260804 独立可执行程序名。
+- 本地已通过：Python 语法检查、archive 测试、app 测试、离线 GUI 自检、打包后 EXE 离线自检。
+
+六、后续执行顺序
+1. 用 CD1 命名的新远端目录，通过打包 GUI 真机跑一轮，并由现场确认是否实际运动。
+2. 确认单腿 0x1 后，分别验证多腿掩码（例如 0x3、0xF）；每轮保存完整 SSH 日志和现场结论。
+3. 向厂家索要新程序的单关节/多关节/轮子控制参数或命令说明；未取得前不从旧 CD1 隔离器迁移此类下发逻辑。
+4. 仅在确认的关节控制通道上设计“接近—触发判据—立即回退—回中”的限位与回姿流程。
+
+七、保密规则
+- 不在本 TXT、源码、日志或回复中写入 SSH 或 sudo 密码。
+
+八、2026-08-04 CD1 原始厂家配置真机轮次（由 Codex 执行）
+- 用户明确要求：先完成真机轮次，再听取建议并决定后续程序接入。
+- 远端目标：10.21.33.103；执行前 pgrep 确认无 swing_leg_run 残留。
+- 执行目录：/home/user/swing-leg-20260804。
+- 执行前由 ZIP 内原始 INI 恢复 swing_leg_run.ini；未使用错误的 80/4 覆盖值。
+- 实际读取到：kp=800.0，kd=40.0，kp1=0.0，kd1=0.0，swing_freq=0.5，enable_legs_mask=0x1。
+- 实际命令语义：sudo timeout --signal=INT --kill-after=5s 40s ./swing_leg_run。
+- 程序输出：CD1、16 个关节、5 秒倒计时、测试开始；stderr 同时报告 rl_deploy.service 未加载。
+- 退出码：124（timeout 在 40 秒时按设计中断）。
+- 后验只读检查：无 swing_leg_run 残留；motion_master.service=active，robot_server.service=active。
+- 实体动作是否达到用户期望，必须由现场观察确认；程序文本输出本身不能替代该确认。
+
+九、现场结论纠正
+- 用户现场明确反馈：上述使用包内原始 kp=800、kd=40 的轮次“没有响应”，因此该轮正式判定为实体动作失败。
+- 截图说明包内 INI 参数是给 M20S 使用的；目标机器是 CD1。因此不能把包内 800/40 原值当作 CD1 基准。
+- CD1 既定基准仍为 kp=80、kd=4。新二进制与 CD1 参数必须组合验证；在现场确认前不得写成跑通。
+- 程序接入和最终打包继续暂停，等待 CD1 80/4 真机轮次结论。
+
+十、CD1 80/4 复刻轮次（等待现场判定）
+- 复刻组合：新 swing_leg_run、kp=80.0、kd=4.0、kp1=0.0、kd1=0.0、swing_freq=0.5、enable_legs_mask=0x1。
+- 运行前无 swing_leg_run 残留；运行 40 秒后 timeout 按计划退出，exit=124。
+- 程序输出到 CD1/16关节/测试开始。
+- 用户现场最终确认：本轮没有实体动作。
+- 正式判定：CD1 80/4 复刻轮次失败；“测试开始”文本不能作为动作成功依据。
+
+十一、必须长期保持的型号事实
+- 目标机器狗型号是 CD1/S10，不是 M20S。
+- 包内 INI 被厂家说明为 M20S 参数来源，但这不改变目标机器狗型号。
+- 后续项目目录、界面、日志、运行路径和结论均使用 CD1/S10 命名，不得再称目标机器狗为 M20S。
+- 截至当前，以下两轮均没有实体动作：
+  1. 新二进制 + 包内原始 800/40。
+  2. 新二进制 + CD1 既定 80/4。
+- 因此新包尚未在本轮由 Codex 执行的测试中跑通，程序接入不得标记为已验证。
+
+十二、MobaXterm 现场复测结论（2026-08-04）
+- Codex 分配交互式 PTY、按 MobaXterm 同等命令执行新二进制与 CD1 参数 80/4：程序输出到“测试开始”，40 秒后 timeout 正常结束，但用户现场确认没有实体动作。
+- 随后用户亲自在 MobaXterm 中再次执行也不能产生实体动作。
+- 因此当前失败不能归结为 Codex 是否分配 PTY；该新包在当前机器狗状态下无法稳定复现先前曾观察到的动作。
+- 先前“动了”的单次现场观察保留为历史事实，但不再视为可重复验证通过。
+- 按用户既定规则，本轮到此停止：不重复上传、不继续盲目运行、不安装额外依赖、不改机器狗内部服务、不开展主程序接入。
+- 后续若更换机器狗或厂家给出明确的 CD1/S10 程序及启动条件，应先单独完成可重复的 MobaXterm 基线测试，再恢复主程序迁移工作。
+
+十三、CD1 独占控制链复测（2026-08-04）
+- 继续测试前只读检查发现：103 的 motion_master.service、robot_server.service 均为 active，eth1 为 UP/LOWER_UP；无 swing_leg_run 残留。106 的 /JOINTS_DATA_10HZ 在 6 秒内未取得一帧完整反馈。
+- 基于新程序只报告停止不存在的 rl_deploy.service、而 CD1 当前实际控制服务为 motion_master/robot_server 的差异，执行一次可恢复的独占控制轮次。
+- 配置：kp=80.0、kd=4.0、kp1=0.0、kd1=0.0、swing_freq=0.5、enable_legs_mask=0x1。
+- 流程：临时停止 robot_server.service 和 motion_master.service，确认均 inactive；直接运行 /home/user/swing-leg-20260804/swing_leg_run 40 秒；timeout 退出码 124；最后自动恢复两项服务。
+- 输出：CD1、16关节、5秒倒计时、测试开始；rl_deploy.service 未加载提示仍存在。
+- 后验：motion_master.service、robot_server.service 均已恢复 active。
+- 实体动作结论：等待用户现场确认；在确认前不得写成成功。
+
+十四、CD1/S10 新包首次可重复成功基线（2026-08-04）
+- 前一轮失败后的明确根因：motion_master 日志出现全部 16 个驱动器状态异常、关节数据未更新；这时任何启动方式都只能显示倒计时而没有实体动作。
+- 执行最小恢复：确认无 swing_leg_run 残留，临时停止 motion_master/robot_server，重置 eth1 down/up，再启动 robot_server/motion_master。恢复后 eth1 为 UP/LOWER_UP，接收计数持续增长，motion_master 完成正常初始化。
+- 成功运行时保持 motion_master.service=active、robot_server.service=active，没有再次停止控制服务。
+- 成功配置：新 /home/user/swing-leg-20260804/swing_leg_run；kp=80.0；kd=4.0；kp1=0.0；kd1=0.0；swing_freq=0.5；hipx_pos_list=0,-0.174,-0.174,0,0.174,0.174；enable_legs_mask=0x1。
+- 运行 40 秒，输出识别 CD1/16关节并进入“测试开始”；timeout 正常退出 124。eth1 RX packets 由 510791 增至 563193，TX packets 由 483341 增至 535312。
+- 用户现场明确确认：“运行成功了”。该现场确认是本轮实体动作成功的最终证据。
+- rl_deploy.service 未加载提示在成功轮仍存在，因此该提示不是本机型上的致命错误。
+- 主程序接入必须复刻此成功流程：已有同版本文件时复用、不重复上传；固定 CD1 基线 80/4；运行前检查 eth1 与驱动反馈，发现 16 驱动数据异常时先做一次最小总线恢复；运行时保持 motion_master/robot_server active；不得沿用“先停止两服务再运行”的失败流程。
+- 用户随后要求先完成主程序接入；从此处起暂停额外真机运动，仅做代码、本地测试和打包检查。

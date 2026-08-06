@@ -1,0 +1,631 @@
+十一、029腿1-J2反向pause单轴新证据（仅电脑端兼容记录）
+
+- 参数：leg1/J2/mask=0x2，start_reverse=1，1.0rad/0.1Hz，1000/50，4s。
+- 内部反馈：range约0.722rad；18.172Nm触发保护，随后反退至约7.42Nm。
+- 现场确认：J2实体确实有小幅动作，但不足0.30rad；这只证明目标槽的物理驱动链路存在。
+- 隔离验收：未选body仍有约0.09~0.26rad姿态变化，pause隔离失败；不能当作安全单关节成功，也不是限位结果。
+- 统一状态：`physical_link_confirmed_below_acceptance`；`factory_ecan_isolator=blocked`、`selected_motion_route=none`、`motion_allowed=0`保持不变。
+- 退出后：10/200Hz、16/16正常，SENDERS为空，SHM及双锁已清理；已恢复，可继续。
+
+CD1多机型兼容性与发送路线统一说明
+日期：2026-07-31
+适用程序：SwingLegConsole
+
+一、本次任务边界
+
+1. 所有新增源码、CompatibilityProfile、JSONL共享结论和TXT只保存在电脑端。
+2. 自动检测只读取：
+   - Windows当前启用网卡、IPv4和默认网关；
+   - SSH主机身份、103核心服务、eth1状态和收包增量；
+   - 106的ROS图、SDK服务是否存在以及一次16关节反馈；
+   - 机器狗现有厂家程序、配置、隔离器和反馈器的SHA256及能力字符串；
+   - 是否有swing_leg_run、AutoSetHome2、JOINTS_CMD发送器等冲突进程。
+3. 自动检测不发布/JOINTS_CMD，不调用/SDK_MODE或/JOINTS/POWER，不取得共享运动锁。
+4. 自动检测不向机器狗上传、编译、修改、删除或创建持久文件。
+5. 本任务没有发送任何实机运动指令。历史运动结论只用于能力判定，不冒充本轮实测。
+
+二、三类设备差异与能力矩阵
+
+类型A：S10-26 / 已有厂家ECAN隔离链的旧狗
+
+- 电脑入口：
+  历史默认10.21.33.103；重启或网络变化后也可能从10.21.41.1进入。
+- 节点分工：
+  103/入口节点负责identity、motion_master、robot_server和ECAN eth1；
+  106是ROS/SDK伴随节点，可提供/JOINTS_DATA或/JOINTS_DATA_10HZ反馈。
+- 已验证历史发送链：
+  103上由原厂swing_leg_run建立型号识别、初始化和ECAN控制会话，
+  LD_PRELOAD隔离器复制原始16槽帧并逐槽改写，只让目标槽进入主动控制。
+- 主程序允许条件：
+  机器狗现有swing_leg_run、INI、隔离器、反馈器四个文件的SHA256全部精确匹配；
+  隔离器同时具有CD1_REQUIRE_EXCLUSIVE_GATE、
+  ISOLATOR_FEEDBACK_STREAM_ACTIVE、TORQUE_LIMIT_CONTACT能力；
+  两个核心服务active、eth1 LOWER_UP、无冲突发送端；
+  106取得16/16且status_word=1的新鲜反馈。
+- 发送路线：
+  factory_ecan_isolator = supported（仅在上述全部条件成立时）。
+- 失败闭锁：
+  哈希变化、能力缺失、反馈静默/休眠、核心服务异常、eth1异常、
+  冲突发送端或106未验证，任一项都使selected_motion_route=none。
+
+类型B：S10 PRO-029 / 103+106分体且只有官方全局SDK能力的新狗
+
+- 已知电脑侧：
+  WLAN2为10.21.41.20，Wi-Fi网关/入口为10.21.41.1。
+- 节点分工：
+  10.21.33.103负责核心服务和eth1；
+  10.21.33.106负责官方ROS/SDK和实际16关节反馈；
+  103没有本路线需要的ROS反馈，不能把103误当SDK发送节点。
+- 只读验证历史：
+  103核心服务和eth1正常；106可读取16/16、status_word=1反馈。
+- 官方SDK隔离结论：
+  全局SDK接管16槽时，目标脉冲尚未开始四个J4已经一起动作；
+  J4零增益和按实时位置低增益保持两种假设都已被现场否定；
+  SDK退出及电脑补发command=0均返回-1。
+- 发送路线：
+  official_global_sdk = unsupported_for_isolated_joint。
+  该节点仍可作为只读反馈源，但不得用于单关节、多关节或四轮隔离发送。
+- 当前实体结论：
+  四轮慢速运动未验证；不能因106反馈正常就解锁SDK运动。
+- 主程序行为：
+  即使机器狗上存在与旧狗相同哈希的厂家程序和隔离器，也不能把“文件被复制”
+  当作“029已完成逐槽ECAN实机验证”。029必须保持selected_motion_route=none，
+  只允许继续温度/反馈观察，直到该型号取得独立书面和实机能力验证。
+
+类型C：类似CD1 / 型号或拓扑未确认
+
+- 自动检测顺序：
+  先只读识别电脑当前CD1网卡和入口，再区分identity/ECAN节点与106伴随节点，
+  最后检查反馈、休眠状态、现有厂家文件哈希、隔离能力和冲突进程。
+- 禁止按IP或型号名猜能力：
+  10.21.41.1既可能是029入口，也可能是旧狗重启后的入口；
+  SSID/型号可以用于否定不适用路线，但不能单独授予运动能力。
+  只有“已验证型号 + 远端能力证据 + 动态健康状态”共同通过才可决定路线。
+- 发送路线：
+  在精确厂家链及全部动态安全门得到验证前，一律none。
+- 状态：
+  unknown_cd1_fail_closed；不得自动回退到官方全局SDK。
+
+三、统一CompatibilityProfile
+
+电脑端运行时输出目录：
+
+%LOCALAPPDATA%\SwingLegRobotTools\SwingLegConsole\compatibility\
+
+文件：
+
+1. CompatibilityProfile.json
+   供主程序、轮子页和多关节页读取的机器可读统一档案。
+2. CompatibilityProfile.txt
+   供现场人员查看的同一结论文本。
+3. CompatibilityConclusions.jsonl
+   每次检测逐条追加成功、失败和未验证结论；
+   每条都带audiences=root,wheel,multi_joint。
+
+关键字段：
+
+- device_class
+- topology
+- wifi_entry_host
+- identity_host / identity_canonical_host
+- companion_host
+- feedback_state / sleep_state
+- factory_hashes_match / factory_capabilities_match
+- routes[].status / routes[].reason
+- selected_motion_route
+- motion_allowed
+- block_reason
+
+四、主程序发送选择
+
+1. 连接前只读检测Windows网卡，不再为了探测而自动切换Wi-Fi。
+2. 若电脑在10.21.41.x，优先探测同网段入口10.21.41.1；
+   同时保留10.21.33.103 identity和10.21.33.106伴随节点候选。
+3. 对103/入口执行identity、核心服务、ECAN、哈希和能力只读探针。
+4. 对106执行ROS图和一次反馈订阅；不创建发布器、不调用服务。
+5. 生成CompatibilityProfile并写在电脑端。
+6. 只有factory_ecan_isolator=supported时才只读选中机器狗现有控制器。
+7. 点击启动时再次生成CompatibilityProfile并再次核验现有文件；
+   任一证据改变时，在发送前失败闭锁。
+8. 隐藏的旧“部署”入口也已改成只读复核，不再调用上传部署。
+
+五、成功/失败/未验证统一共享
+
+每次检测均生成以下主题结论，并共享给root、wheel、multi_joint：
+
+- pc_wifi_entry
+- identity_ecan_node
+- ros_sdk_companion
+- feedback_and_sleep
+- existing_factory_chain
+- official_global_sdk_isolation
+- selected_motion_route
+
+状态语义：
+
+- success：证据满足该项要求。
+- failed：证据明确否定该能力或安全门。
+- unverified：没有足够证据；不得当作成功。
+
+无论结论属于成功、失败还是未验证，都写入同一CompatibilityProfile和
+CompatibilityConclusions.jsonl。页面不得各自保留相互矛盾的发送路线判断。
+
+六、已知结论的最终标记
+
+1. S10-26历史厂家swing_leg_run+LD_PRELOAD逐槽ECAN路线：
+   历史上有成功证据；运行时仍须通过本机型全部兼容门。
+2. S10 PRO-029的106只读ROS反馈：
+   只读成功。
+3. S10 PRO-029的官方全局SDK隔离单关节/多关节/四轮发送：
+   unsupported_for_isolated_joint。
+4. S10 PRO-029四轮慢速：
+   未验证。
+5. 未知或相似CD1：
+   未验证并失败闭锁，不自动猜测。
+6. 本兼容层任务：
+   只做电脑端编码、离线测试和只读检测设计；未发送运动指令，
+   未调用SDK_MODE/JOINTS_CMD，未占共享运动锁，未修改机器狗持久文件。
+
+七、2026-07-31当前连接的只读实机CompatibilityProfile
+
+电脑侧成功检测：
+
+- 当前接口地址：10.21.41.20。
+- 当前SSID：S10 PRO-029-5G。
+- Wi-Fi入口：10.21.41.1。
+- identity规范地址：10.21.33.103；电脑当前经10.21.41.1 SSH进入同一identity节点。
+- ROS/SDK伴随节点：10.21.33.106。
+
+identity/ECAN节点成功项：
+
+- motion_master.service=active。
+- robot_server.service=active。
+- eth1=LOWER_UP。
+- 0.25秒只读窗口仍有少量RX包增长。
+- 没有检测到swing_leg_run、AutoSetHome2、JOINTS_CMD发送器或本项目运动控制器残留。
+- /home/user/swing-leg-test中四个现有文件的SHA256均与电脑端允许表精确一致。
+- 隔离器三个要求的能力字符串均存在。
+
+106反馈状态：
+
+- 第一轮只读订阅曾取得16/16且status_word=1。
+- 12:19后16关节全部不更新，ROS话题仍存在但连续0帧；
+  日志出现Critical error并持续输出Timeout occurred, no signal received。
+- 当时没有残留发送端。单独重启motion_master、组合恢复robot_server+motion_master
+  以及eth1 down/up均未恢复反馈。
+- 后续由其他协调任务调用/JOINTS/POWER command=1，result=0后反馈恢复为
+  16/16、status_word=1。
+- 兼容探针只记录这条恢复方式，不会自动调用POWER，也不会因为反馈恢复而
+  自动解锁029厂家逐槽路线。
+- CompatibilityProfile同时保留最近20分钟Critical/Timeout健康告警；
+  即使某次反馈采样恢复，未解除告警仍是独立闭锁条件。
+- 最后一次兼容层只读刷新结果：
+  feedback_state=healthy_16_of_16，sleep_state=awake；
+  103 CPU idle=77%、可用内存=13200MB；
+  106 CPU idle=85%、可用内存=13494MB；
+  /JOINTS_DATA_10HZ=9.999Hz、间隔=0.10001s，
+  16/16 status=1；residual_sender_state=none_detected。
+- 最近20分钟health_alerts当前只保留joint_feedback_timeout_count=16；
+  最新日志状态不再判为core_critical_unresolved。该Timeout历史仍作为独立闭锁证据，
+  直到只读健康窗口自然清除并重新生成Profile。
+- POWER恢复后的最新跨页面只读复核均稳定：
+  根任务侧103 CPU idle约75%~82%、可用内存约13.2GB；
+  106的10Hz反馈约10.000Hz、间隔约0.100s、16/16 status=1。
+- 轮子页面另做10秒零发送复核：
+  200Hz=200.035Hz/2001帧/max_gap=24.759ms，
+  10Hz=9.997Hz/100帧/max_gap=101.743ms，
+  16/16 status=1；103 CPU idle=82%、106 CPU idle=94%，
+  无残留发送端且共享运动锁已释放。
+- 上述稳定性证据只把feedback_state更新为healthy_16_of_16，
+  不会把029的factory_model_verified改为1，也不会解除发送闭锁。
+
+029厂家单槽三轮结果：
+
+- 三轮均为腿1-J1，反馈range分别为0.000164、0.000616、0.000137 rad。
+- 三轮目标关节均未形成可验收动作，正式判定为失败。
+- 三轮均无其他轴明显伪动作。这只证明隔离器在反馈/驱动异常时保持被动，
+  不能据此把029厂家单槽路线登记为成功。
+
+当前发送路线判定：
+
+- factory_ecan_isolator=blocked。
+  原因一：当前SSID明确为S10 PRO-029，该型号尚无厂家ECAN逐槽隔离实机验证，
+  不能因为旧狗文件被复制到机器上就继承S10-26能力。
+  原因二：三轮厂家单槽均未形成目标动作。
+  原因三：本阶段出现过未解除Critical/连续Timeout和0帧状态；
+  POWER恢复反馈只记为恢复事件，不构成运动能力验证。
+- official_global_sdk=unsupported_for_isolated_joint。
+- selected_motion_route=none。
+- motion_allowed=0。
+- 只有另行建立并完成实机验证的受保护vendor_motion_layer路线，
+  才能作为未来重新评估029发送能力的候选；当前Profile不会自动猜测或沿用。
+
+029高层vendor_motion_layer_navcmd阶段性实证：
+
+- 外部轮子实验通过GAIT 0x1001与NAV_CMD各实际发布58次，
+  2秒内x_vel<=0.002m/s；motion_state/gait全程为0。
+- 四个J4 range分别为0.000310、0.000183、0.000073、0.000274rad，
+  body max=0.000103rad，均为噪声级；PSEUDO_MOTION正式判定失败。
+- 该实验0次调用MOTION_SDK_MODE、SDK_MODE或JOINTS_CMD，无多轴误动作。
+- 异常停止实际0.5秒而非批准0.6秒，停止确认未通过；本轮未重试。
+- 当前路线最终登记为vendor_motion_layer_navcmd=failed_no_effective_motion；
+  诊断上可能是固件忽略或接口未激活，但验收上属于实机失败/不支持有效轮动，
+  不得据此改变selected_motion_route=none或motion_allowed=0。
+- 外部实验清理后反馈16/16 status=1、无残留发送端、共享运动锁已释放，
+  入口硬锁保持有效。
+- 上述GAIT/NAV发布来自轮子实验；本兼容层任务本轮发布和服务调用仍均为0。
+
+029只读反汇编发现的独立vendor_motion_layer_steer_state0候选：
+
+- motion_master实际DDS输入绑定为/MOTION_STATE、/GAIT、/STEER、
+  /REAL_STEER、/SDK_MODE。
+- HandlerSteer读取Steer.x、Steer.y、Steer.yaw，并直接调用
+  UpdateVelocity(..., true)。
+- motion_master构造器没有把/NAV_CMD绑定到HandlerSteer；因此前述
+  GAIT+NAV_CMD失败不能合并判定GAIT+STEER也失败。
+- 新候选精确登记为vendor_motion_layer_steer_state0：
+  motion_state保持0时发送/GAIT+/STEER。第17节只读根因阶段状态为unverified，
+  不能由NAV失败直接合并判定。
+- 随后的唯一批准实体轮在发布前确认STEER/GAIT真实订阅者均为2，
+  200Hz=200.403Hz、10Hz=9.995Hz、16/16 status=1。
+- 实验实际发布GAIT/STEER各60次；MOTION_SDK、SDK_MODE、JOINTS_CMD、
+  NAV_CMD均为0。motion_state/gait始终为0。
+- 四个J4 range分别为0.000292、0.000183、0.000109、0.000256rad，
+  全部低于0.002rad；其余body max=0.000144rad。
+  PSEUDO_MOTION判定为failed_no_effective_motion。
+- 零STEER保持>=0.6秒，最终速度全部<0.05，stop confirmed；
+  实验后SENDERS为空、共享运动锁释放、机器狗文件0修改。
+- 因此vendor_motion_layer_steer_state0最终从unverified更新为
+  failed_no_effective_motion。停止确认成功只证明清理路径有效，
+  不改变“没有形成有效轮动”的失败结论。
+- selected_motion_route=none、motion_allowed=0保持不变，入口继续硬锁。
+
+029第19节HandlerState映射与state16独立候选：
+
+- 只读HandlerState映射：
+  0=空闲、1=站立、2=软急停、3=开机阻尼、4/5=趴下相关、
+  0x10=小车移动、0x11=RL、0x12=关节测试、0x64=SDK。
+- /MOTION_STATE处理器会直接调用UpdateTargetMode。
+- 第19节当时曾暂列/MOTION_STATE 0x10 -> /GAIT -> /STEER；
+  该路径已由第22节只读接口和策略库证据纠正，不再作为当前候选。
+- 第18节实体轮的motion_state/gait始终为0，只能证明state0版本失败；
+  不能把它合并判定为state16小车模式也失败。
+- 当前尚未实证0x10的进入姿态、Steer字段单位/坐标系、有效轮动、
+  停止以及退出/恢复语义，所以vendor_cart_motion_state16=unverified。
+- 该候选不会改变selected_motion_route=none或motion_allowed=0，
+  不申请实体窗口，入口保持硬锁。
+- 本阶段仅电脑端只读分析和改码，0远端、0锁、0发布。
+
+029第20节历史zero-hold危险入口整改：
+
+- 电脑端审计发现历史zero-hold仍可能进入/MOTION_SDK_MODE。
+- /MOTION_SDK_MODE属于已经证实会接管16槽的官方全局SDK危险链；
+  不能因为动作名称是zero-hold就把它视为安全准备步骤。
+- 轮子页面已把LIVE_ZERO_HOLD_ENABLED固定为False，并固定拒绝：
+  reason=official_global_sdk_unsafe_on_s10_pro029。
+- move阶段固定拒绝reason=no_verified_motion_route。
+- 当前read-only以外的全部029轮子实机阶段继续硬锁。
+- vendor_cart_motion_state16未来若获得独立批准，只能使用
+  /MOTION_STATE 0x10 -> /STEER；GAIT发布必须为0，并绝不复用
+  /MOTION_SDK_MODE、/SDK_MODE或/JOINTS_CMD。
+- 本轮整改只发生在电脑端，没有运行zero-hold、没有动作；
+  0远端、0锁、0发布、机器狗文件0修改。
+
+029第21节高层控制器SDK链彻底移除审计：
+
+- 第20节后续整改已经完成，先前完整回归的3条旧断言失败属于共享工作区修改中间态。
+- 当前controller和launcher中/MOTION_SDK_MODE、StdSrvInt32、
+  call_motion_sdk、external-service均完全不存在。
+- payload已删除SDK进入/退出、CLI回退和zero-hold执行分支；
+  launcher已删除服务交接。
+- zero-hold仅保留历史命令行参数兼容，并在电脑本地立即拒绝，
+  不建立SSH、不获取锁、不进入任何远端控制链。
+- 新增MOTION_LAYER_HIGH_LEVEL_ONLY审计标记；
+  motion_sdk、sdk_mode、joints_cmd、nav_cmd相关发布/调用计数固定为0。
+- state16仍是vendor_cart_motion_state16=unverified；
+  高层控制器清除SDK危险链不等于0x10小车模式已经验证。
+- 轮子页面py_compile、专项6/6、完整回归141/141和diff-check均通过。
+- 本轮0远端、0锁、0发布、机器狗文件0修改。
+
+029第22节state16轮式候选路径修正：
+
+- MotionState接口确认为data.state:int32。
+- 反汇编确认0x1001名称为“基础-平地”，属于腿式步态，
+  不得用于state16轮式模式。
+- CD1策略库只读确认CD1CargoPolicy、wheel_idx、switchToCargo和
+  updateFunctionGroup均存在真实调用。
+- 因此vendor_cart_motion_state16精确修正为：
+  /MOTION_STATE 0x10 -> /STEER；cart-probe要求GAIT发布0次。
+- 电脑端cart-probe默认硬锁，起点必须为state0；先发送state16零速，
+  entry 1.5秒、settle 0.5秒，body门0.010rad、扭矩门8/5Nm、
+  entry阶段J4速度门0.10rad/s。
+- 只有state16零速进入确认后，才允许2秒极小STEER；
+  停止必须>=0.6秒，并恢复原state0后再次确认。
+- 整轮MOTION_SDK、SDK_MODE、JOINTS_CMD、GAIT、NAV发布或调用均必须为0。
+- 当前尚未实机，vendor_cart_motion_state16继续unverified，
+  selected_motion_route=none、motion_allowed=0。
+- 电脑端py_compile、专项6/6、完整147/147和diff-check已通过；
+  本阶段0锁、0发布、机器狗文件0修改。
+- 已向根任务申请唯一实体轮，但尚未获批。
+
+029第23节state16调度暂缓：
+
+- 根任务已收到state16->STEER申请，但当前唯一窗口继续给腿3-J1
+  gain-gate bypass，因为state16整车模式切换影响面更大。
+- 本结果精确登记为not_scheduled_yet，不是route failure，
+  也不是preflight failure。
+- cart-probe命令未开始，LIVE_CART_PROBE=False；
+  所有话题、SDK、JOINTS发布0，锁0、残留0、机器狗文件0修改。
+- 待腿3清理并共享“已恢复、可继续”后，轮子页面再重新申请。
+- vendor_cart_motion_state16仍为unverified，selected none/motion_allowed0。
+
+同期腿3-J1保护退出共享记录：
+
+- 精确版本登记为factory_ecan_isolator_sniffer_handoff。
+- 唯一批准的腿3-J1厂家单槽+sniffer handoff轮在ISOLATOR_ARMED后，
+  运动命令尚未开始即触发TORQUE_GUARD_FEEDBACK_LOST：
+  elapsed=0、raw sniffer age=5.150s。
+- 106 ROS source持续187帧，writer交接前73帧；
+  raw sniffer仅取得27帧后停更。根因是handoff后的反馈源断流。
+- 腿3-J1 range=0.000103rad、扭矩range=0.006144Nm；
+  未选body max=0.000274rad、J4 max=0.000785rad，16/16齐全，无伪动作。
+- 本轮没有真正发送运动命令，所以不能登记为“目标关节未形成运动”；
+  精确结论为factory_ecan_isolator_sniffer_handoff=
+  failed_feedback_lost_before_motion。
+- 所有运行时对象、发送端和共享锁均已清理恢复。
+- 029总factory_ecan_isolator继续blocked。
+- 下一独立候选streamed_writer_direct_shared_listener随后已做唯一批准轮：
+  ISOLATOR_ARMED后因原厂Kp门等待约1.3秒，反馈age=1.322s超过0.75s门限，
+  elapsed=0触发FEEDBACK_LOST，未进入BEGIN。
+- 本轮腿3-J1 range=0.000130rad、未选body max=0.000253rad、
+  J4 max=0.001096rad，16/16齐全且无伪动作。
+- 清理后10Hz=10.000~10.002Hz、status=16/16、SENDERS为空、锁释放。
+- 因此streamed_writer_direct_shared_listener从unverified更新为
+  failed_feedback_lost_before_motion；仍不能登记为目标运动失败。
+- 新的精确候选为
+  streamed_writer_direct_shared_listener_bypass_vendor_gain_gate=unverified。
+- isolator新增CD1_BYPASS_VENDOR_GAIN_GATE开关，但只允许
+  direct-writer + smoke + J1-only；首帧center/velocity=0，
+  0.75秒反馈门限不变。电脑端24项测试通过，尚未实机验证。
+- 上述失败和新候选均不得提前改变selected_motion_route或motion_allowed。
+- 轮子页面没有抢占下一实体窗口。
+- 根任务提出的memfd g++ shim因用户明确禁止机器狗内编译而不采用；
+  未经新的明确授权，不得加入候选路线或执行。
+
+本轮动作归属：
+
+- command_topics_published=0。
+- sdk_calls=0。
+- shared_motion_lock_acquired=0。
+- shared_motion_lock状态：
+  not_acquired_by_compatibility_probe；最新外部共享证据为锁已释放。
+- residual_sender_state=none_detected。
+- robot_persistent_files_changed=0。
+- 本兼容层没有发送实机运动指令。
+
+八、跨页面协调与恢复规则
+
+1. 每轮成功、失败、保护退出、试错原因、关键参数、恢复方式都写入统一共享结论，
+   audiences固定为root、wheel、multi_joint。
+2. 每轮必须同时写明：
+   - shared_motion_lock状态；
+   - residual_sender状态；
+   - 是否调用SDK_MODE、JOINTS_CMD、POWER；
+   - 是否修改机器狗持久文件。
+3. 兼容探针不随意停止、kill或重启其他页面程序。
+4. 底层通道冲突由共享运动锁协调；兼容探针本身不尝试取得该锁，
+   记录为not_acquired_by_compatibility_probe，外部持有者无法只读确认时记unverified。
+5. 如果恢复确需临时暂停其他页面，执行方必须提前共享对象、原因和范围；
+   恢复完成后主动发“已恢复、可继续”。本兼容任务本轮没有暂停任何其他页面。
+
+九、当前采用的方法、不足与后续改进
+
+（一）当前实际采用的方法
+
+1. 电脑侧网络入口识别
+
+   - 使用Windows内置ipconfig、route print -4和netsh wlan show interfaces，
+     识别当前Wi-Fi接口、SSID、本机IPv4和网关。
+   - 电脑在10.21.41.x时优先把同网段网关作为Wi-Fi入口，并同时保留
+     10.21.33.103 identity/ECAN规范地址及10.21.33.106伴随节点候选。
+   - 兼容层只识别当前网络，不擅自切换Wi-Fi、不修改路由和网卡配置。
+
+2. identity/ECAN节点只读核验
+
+   - 通过SSH主机密钥、hostname和地址确认节点身份。
+   - 读取motion_master、robot_server服务状态、eth1链路及短窗口RX增量。
+   - 读取103/入口CPU idle、MemAvailable和最近日志中的Critical/Timeout。
+   - 只读扫描已知运动发送端和冲突进程。
+   - 对现有厂家程序、配置、隔离器和反馈程序计算SHA256，并通过strings检查
+     必要隔离能力标记；不上传、不覆盖、不chmod、不修改任何机器狗持久文件。
+
+3. 106 ROS/DDS伴随节点只读核验
+
+   - 读取ROS服务和话题图，识别SDK_MODE、JOINTS_CMD和反馈话题是否存在。
+   - 只订阅一次反馈并统计16个关节及status_word；使用topic hz采集频率和间隔。
+   - 同时读取106 CPU、可用内存及残留发送端。
+   - 不调用SDK_MODE、JOINTS/POWER，不发布JOINTS_CMD、GAIT、NAV_CMD或STEER。
+
+4. 统一CompatibilityProfile判定
+
+   - 把网络、节点、反馈、哈希、能力、健康和冲突证据统一写入电脑端
+     CompatibilityProfile.json、CompatibilityProfile.txt和共享结论JSONL。
+   - 路线按精确版本分别登记，不能用一种接口的成功或失败替代另一种接口：
+     factory_ecan_isolator、official_global_sdk、
+     factory_ecan_isolator_sniffer_handoff、
+     streamed_writer_direct_shared_listener、
+     streamed_writer_direct_shared_listener_bypass_vendor_gain_gate、
+     vendor_motion_layer_navcmd、vendor_motion_layer_steer_state0、
+     vendor_cart_motion_state16。
+   - 只有机型、哈希、隔离能力、核心服务、ECAN、CPU/内存、反馈和无冲突
+     全部通过的已验证路线才允许motion_allowed=1。
+   - 任一关键证据失败、未验证、发生哈希变化或机型未知，统一
+     selected_motion_route=none、motion_allowed=0。
+
+5. 主程序双层闭锁
+
+   - UI在连接、选择控制器和每次启动前重新生成或检查Profile。
+   - controller/robot.py底层发送入口再次检查Profile，防止其他页面或旧UI绕过。
+   - official_global_sdk固定为unsupported_for_isolated_joint；
+     未验证的vendor路线不会因为话题存在、反汇编发现处理器或反馈稳定而自动开放。
+
+（二）当前不足与风险边界
+
+1. 自动识别不等于所有机型都能自动运动
+
+   - 当前已经可以自适应发现网络拓扑和能力证据。
+   - 只有S10-26旧成功链具备厂家逐槽隔离历史证据；029和未知机型仍闭锁。
+   - 新机型第一次接入时可以自动生成Profile，但必须完成该机型的受保护实机验证，
+     才能把对应路线加入允许表。
+
+2. 当前机型识别仍主要依赖SSID、IP拓扑、文件哈希和能力字符串
+
+   - SSID可以被改名，旧文件也可能被复制到另一台狗，不能单独证明运动能力。
+   - 文件哈希能证明字节一致，不能证明底层驱动、ECAN映射、固件行为也完全一致。
+   - 因此Profile把SSID和哈希当作必要证据而不是充分证据，未知组合始终失败闭锁。
+
+3. 103/106地址规则仍带有CD1现有网络约定
+
+   - 当前主要覆盖10.21.41.x入口、10.21.33.103 identity和10.21.33.106 companion。
+   - 如果后续机型使用不同网段、端口、多伴随节点或无103/106拆分，需要增加拓扑描述，
+     不能继续只按末位103/106推断。
+
+4. 健康检测是有限时间的快照
+
+   - 单次16/16、10Hz正常不能证明长时间无丢帧、无大间隔或驱动永不再次进入Critical。
+   - 最近20分钟Timeout会保守闭锁；即使反馈已经恢复，也可能在窗口自然清除前继续阻止。
+   - CPU 25% idle、可用内存2048MB是当前保守阈值，不一定适合所有新硬件。
+   - 106 ROS反馈持续并不保证handoff后的raw sniffer也持续；反馈源切换必须验证
+     交接前后为同一连续时间线，不能只看交接前16/16。
+
+5. 残留发送端检测仍是进程和命令行启发式
+
+   - 可以识别已知程序和明显的ROS发布命令，但可能漏掉改名程序、容器进程、
+     原生DDS发布器或另一个电脑上的发送端。
+   - “none_detected”只表示当前探针未发现，不等于数学意义上的绝对不存在。
+
+6. 共享运动锁的外部持有者不能总由只读探针可靠确认
+
+   - 兼容探针自身不获取共享运动锁，避免影响其他页面。
+   - 当没有可信的电脑端锁状态来源时只能记录external_owner=unverified；
+     外部页面报告“锁已释放”属于共享证据，不替代启动入口实际获取锁。
+
+7. ROS话题存在和反汇编发现入口都不等于实际运动能力
+
+   - 029的NAV_CMD话题存在，但motion_master构造器没有把它绑定到HandlerSteer，
+     实机GAIT+NAV_CMD也已判定failed_no_effective_motion。
+   - motion_state保持0的/GAIT+/STEER虽然有HandlerSteer和UpdateVelocity
+     只读依据，后续实体轮也已确认停止路径和无串动，但目标轮仍只有噪声级变化，
+     所以vendor_motion_layer_steer_state0最终是failed_no_effective_motion。
+   - HandlerState又表明0x10才是小车移动模式，因此
+     vendor_cart_motion_state16必须作为独立版本保持unverified；
+     不能用state0失败代替state16验证。
+   - 历史zero-hold还能误入/MOTION_SDK_MODE，说明“准备/保持”名称本身不能证明
+     路线安全；必须继续按底层实际发布接口分类和闭锁。
+
+8. 兼容层不会自动修复机器狗
+
+   - 它可以识别休眠、反馈静默、Critical、Timeout、服务或链路异常并闭锁。
+   - 为遵守机器狗持久文件只读约束，它不会自动重启服务、切换eth1、调用POWER、
+     上传控制器或修改厂家配置；恢复必须由获得批准的独立任务执行并共享结果。
+
+（三）后续改进方法
+
+1. 建立“机型+固件+硬件+路线版本”电脑端能力清单
+
+   - 每条已验证能力记录SSID/设备标识、103/106拓扑、系统和二进制哈希、
+     ECAN映射、反馈话题、发送接口、停止语义及验收日期。
+   - 任一关键哈希、固件或拓扑变化时自动降级为unverified，要求重新验证。
+   - 路线名称必须包含接口版本，例如navcmd与steer分开，禁止模糊写成vendor_motion。
+
+2. 为新机型建立一次性的受保护验证流程
+
+   - 阶段A：只读网络、身份、CPU/内存、服务、ECAN、ROS/DDS和反馈稳定性。
+   - 阶段B：只读确认真正的订阅处理器、消息字段、单位、坐标系和停止路径。
+   - 阶段C：在共享锁、架空、低幅值、短窗口、全16轴反馈和伪动作门控下，
+     执行唯一批准的实体实验。
+   - 阶段D：验证目标动作、非目标轴静止、停止时间、退出恢复、反馈稳定和无残留。
+   - 全部通过后才把精确路线登记为supported；失败和未验证保持不可选。
+
+3. 提升设备身份可靠性
+
+   - 在不修改机器狗的前提下，组合SSH主机指纹、只读设备序列号、网卡MAC、
+     系统镜像/驱动/关键二进制哈希生成电脑端设备指纹。
+   - 同一SSID但设备指纹不同，视为新设备而不是自动继承旧设备能力。
+
+4. 提升反馈和健康判定
+
+   - 从一次采样扩展为多窗口滚动采样，记录10Hz/200Hz频率、帧数、最大间隔、
+     16/16状态连续性及Critical/Timeout发生与解除顺序。
+   - 区分“历史已恢复告警”和“当前未解除告警”，但任何状态不明确时仍失败闭锁。
+   - CPU和内存阈值按机型配置，并保留绝对下限。
+
+5. 提升发送端和锁检测
+
+   - 在电脑端共享运动锁中记录持有任务、目标设备指纹、路线、开始时间和心跳。
+   - 把ROS/DDS发布者GID、节点、远端地址与103/106进程对应，降低改名发送端漏检。
+   - 只读兼容探针仍不获取锁；真正启动运动时必须原子获取锁并再次检查发送端。
+
+6. 增加Profile重放和回归样本
+
+   - 保存脱敏后的S10-26成功、029各类失败、反馈静默、Critical、低CPU、
+     哈希变化、未知拓扑等证据样本。
+   - 每次修改兼容层都离线重放全部样本，确保旧机型能力不回退、
+     029和未知机型不会被误解锁。
+
+7. 明确未来“自适应”的含义
+
+   - 自动发现：可以。
+   - 自动生成Profile并选择已验证路线：可以。
+   - 已登记同型号、同设备指纹、同固件/哈希且所有实时安全门通过后自动运行：可以。
+   - 新型号、固件变化、路线变化或证据不完整时未经验证直接运动：不可以。
+
+（四）当前最终原则
+
+连接不同CD1后，程序先自动识别“它是谁、节点在哪里、反馈是否正常、有哪些候选路线”，
+再根据电脑端能力清单和实时安全门决定是否允许运动。系统的目标不是“猜一条能动的路”，
+而是“只选择已经证明正确且当前仍安全的路”；其余情况全部保持route=none和
+motion_allowed=0。
+
+十、模型档位与主动升级提醒规则
+
+1. 默认档位
+
+   - 后续默认使用gpt-5.6-terra + high，以控制Token消耗。
+   - 普通日志整理、TXT更新、已知代码修改、常规单元测试和回归请求不得建议升级。
+   - 难度高本身不是升级理由；必须出现真正影响实机安全或发送路线、
+     且当前档位无法可靠收敛的具体阻塞。
+
+2. 第一档升级建议
+
+   - 当一般复杂推理不足，但尚未达到协议逆向、反馈链、并发死锁或跨机型控制根因级别时，
+     只允许给出一种具体建议：
+     “Terra：高→极高”。
+   - 提醒时必须附一行触发证据，并说明预计只保持多少轮。
+
+3. 第二档升级建议
+
+   - 当问题涉及协议逆向、反馈链、并发死锁或跨机型控制根因，
+     并且Terra高档已经连续失败时，只允许给出一种具体建议：
+     “Terra→gpt-5.6-sol，并用高”。
+   - 不得同时给多个备选模型或含糊写“提高智能”。
+   - 提醒时必须附一行连续失败或无法判定安全路线的具体证据，
+     并说明预计只保持多少轮。
+
+4. 第三档升级建议
+
+   - 只有gpt-5.6-sol + high仍无法收敛时，才允许给出：
+     “Sol：高→极高”。
+   - 必须说明sol高档未收敛的证据和预计保持轮数。
+
+5. 升级结束
+
+   - 升级只用于解决已说明的阻塞，不得无限期保持。
+   - 阻塞解决、路线重新闭锁或安全结论已经确定后，
+     必须主动建议降回gpt-5.6-terra + high。
+
+6. 本阶段判定
+
+   - 当前兼容层代码、Profile、路线分版、TXT和回归均已有明确结论，
+     没有新增的实机安全/路线阻塞。
+   - 当前不触发模型升级，继续采用gpt-5.6-terra + high即可。

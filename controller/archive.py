@@ -22,9 +22,27 @@ class PayloadMembers:
 
 
 def _payload_members(zf: zipfile.ZipFile) -> PayloadMembers:
-    names = [name for name in zf.namelist() if not name.startswith("__MACOSX/")]
-    binaries = [name for name in names if name.rstrip("/").endswith("/swing_leg_run")]
-    ini_files = [name for name in names if name.rstrip("/").endswith("/swing_leg_run.ini")]
+    # The immutable vendor ZIP was authored on Windows and stores backslashes
+    # in its central-directory member names.  ``zipfile`` normalises those on
+    # Windows but deliberately leaves them unchanged on Linux.  Match against
+    # a portable view while retaining the exact original name for ``ZipFile``
+    # reads; otherwise the same verified package passes locally and is falsely
+    # rejected by Linux CI or a Linux-side inspection tool.
+    names = [
+        (name, name.replace("\\", "/"))
+        for name in zf.namelist()
+        if not name.replace("\\", "/").startswith("__MACOSX/")
+    ]
+    binaries = [
+        original
+        for original, portable in names
+        if portable.rstrip("/").endswith("/swing_leg_run")
+    ]
+    ini_files = [
+        original
+        for original, portable in names
+        if portable.rstrip("/").endswith("/swing_leg_run.ini")
+    ]
     if len(binaries) != 1 or len(ini_files) != 1:
         raise ArchiveError("压缩包必须且只能包含 swing_leg_run 和 swing_leg_run.ini")
     return PayloadMembers(binary=binaries[0], ini=ini_files[0])

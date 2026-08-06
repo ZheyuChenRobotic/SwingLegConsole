@@ -18,7 +18,11 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setFont(QFont("Microsoft YaHei UI", 9))
     app.setStyleSheet(APP_STYLE)
-    window = MainWindow(ROOT / "resources" / "swing-leg-test-260603.zip", ROOT / "test-data")
+    window = MainWindow(
+        ROOT / "resources" / "swing-leg-test-260603.zip",
+        ROOT / "test-data",
+        runtime_package_dir=ROOT.parent / "7",
+    )
     window.resize(1440, 900)
     window.show()
 

@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from controller.archive import inspect_archive, render_ini, validate_parameters
+from controller.archive import (
+    _payload_members,
+    inspect_archive,
+    render_ini,
+    validate_parameters,
+)
 from controller.safety import build_smooth_position_sequence
 
 
@@ -13,6 +18,18 @@ ARCHIVE = ROOT / "resources" / "swing-leg-test-260603.zip"
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_windows_member_separators_are_portable(self) -> None:
+        class RawMemberArchive:
+            @staticmethod
+            def namelist() -> list[str]:
+                # Python's Windows zipfile reader normalises this before a
+                # test can observe it, so model the raw Linux view directly.
+                return [r"vendor\swing_leg_run", r"vendor\swing_leg_run.ini"]
+
+        members = _payload_members(RawMemberArchive())  # type: ignore[arg-type]
+        self.assertEqual(members.binary, r"vendor\swing_leg_run")
+        self.assertEqual(members.ini, r"vendor\swing_leg_run.ini")
+
     def test_archive_is_arm64_payload(self) -> None:
         info = inspect_archive(ARCHIVE)
         self.assertEqual(info["architecture"], "AArch64 / ARM64 Linux")

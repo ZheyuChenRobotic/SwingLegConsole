@@ -16,6 +16,15 @@ def main() -> int:
     try:
         commands = (
             (
+                "ROS_GRAPH",
+                "source /opt/ros/jazzy/setup.bash >/dev/null 2>&1; "
+                "echo SERVICES; ros2 service list -t 2>/dev/null | "
+                "grep -E 'MOTION_SDK_MODE|SDK_MODE' || true; "
+                "echo MOTION_TYPE; ros2 service type /MOTION_SDK_MODE "
+                "2>/dev/null || true; "
+                "echo NAV; ros2 topic info /NAV_CMD 2>/dev/null || true",
+            ),
+            (
                 "LOG_REFERENCES",
                 "grep -RInE 'MOTION_SDK_MODE|SDK_MODE|StartSdk|StopSdk|sdk.control' "
                 "/var/opt/robot/log /opt/robot/share 2>/dev/null | tail -300",
