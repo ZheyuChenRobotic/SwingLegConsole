@@ -9,7 +9,11 @@ creates or edits a robot-side file.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import fcntl
 import math
+import select
 import socket
 import struct
 import time
@@ -17,6 +21,9 @@ import time
 
 JOINT_COUNT = 16
 ETH_P_ALL = 0x0003
+VENDOR_RECV_FLAGS = -0x80000000
+SIOCGIFHWADDR = 0x8927
+SO_ATTACH_FILTER = 26
 FEEDBACK_COMMAND = 0x8921
 FEEDBACK_DATA_OFFSET = 24
 FEEDBACK_PREFIX_SIZE = 40
@@ -24,6 +31,110 @@ JOINT_UNIT_SIZE = 24
 FEEDBACK_UNIT_OFFSET = FEEDBACK_DATA_OFFSET + FEEDBACK_PREFIX_SIZE
 MINIMUM_FEEDBACK_DATA_SIZE = FEEDBACK_PREFIX_SIZE + JOINT_COUNT * JOINT_UNIT_SIZE
 JOINT_UNIT = struct.Struct("<BBBBfffhhHH")
+
+
+class SockaddrLl(ctypes.Structure):
+    _fields_ = (
+        ("sll_family", ctypes.c_ushort),
+        ("sll_protocol", ctypes.c_ushort),
+        ("sll_ifindex", ctypes.c_int),
+        ("sll_hatype", ctypes.c_ushort),
+        ("sll_pkttype", ctypes.c_ubyte),
+        ("sll_halen", ctypes.c_ubyte),
+        ("sll_addr", ctypes.c_ubyte * 8),
+    )
+
+
+class SockFilter(ctypes.Structure):
+    _fields_ = (
+        ("code", ctypes.c_ushort),
+        ("jt", ctypes.c_ubyte),
+        ("jf", ctypes.c_ubyte),
+        ("k", ctypes.c_uint32),
+    )
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = (
+        ("length", ctypes.c_ushort),
+        ("filters", ctypes.POINTER(SockFilter)),
+    )
+
+
+LIBC = ctypes.CDLL(None, use_errno=True)
+LIBC.recvfrom.argtypes = (
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_int,
+    ctypes.POINTER(SockaddrLl),
+    ctypes.POINTER(ctypes.c_uint32),
+)
+LIBC.recvfrom.restype = ctypes.c_ssize_t
+LIBC.setsockopt.argtypes = (
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+)
+LIBC.setsockopt.restype = ctypes.c_int
+
+
+def attach_feedback_filter(descriptor: socket.socket) -> object:
+    """Keep only checksum candidates with the DRDR/0x8921 wire header."""
+    instructions = (SockFilter * 6)(
+        SockFilter(0x20, 0, 0, 12),
+        SockFilter(0x15, 0, 3, 0x44524452),
+        SockFilter(0x28, 0, 0, 18),
+        SockFilter(0x15, 0, 1, 0x2189),
+        SockFilter(0x06, 0, 0, 2048),
+        SockFilter(0x06, 0, 0, 0),
+    )
+    program = SockFprog(len(instructions), instructions)
+    if LIBC.setsockopt(
+        descriptor.fileno(),
+        socket.SOL_SOCKET,
+        SO_ATTACH_FILTER,
+        ctypes.byref(program),
+        ctypes.sizeof(program),
+    ) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, "attach ECAN feedback filter failed")
+    return instructions
+
+
+def receive_vendor_frame(
+    descriptor: socket.socket,
+    *,
+    interface_index: int,
+    source_mac: bytes,
+) -> bytes:
+    """Mirror the vendor SocketRaw recvfrom ABI without sending a packet."""
+    address = SockaddrLl()
+    address.sll_family = socket.AF_PACKET
+    address.sll_ifindex = interface_index
+    address.sll_halen = len(source_mac)
+    for index, value in enumerate(source_mac):
+        address.sll_addr[index] = value
+    address_size = ctypes.c_uint32(ctypes.sizeof(address))
+    storage = ctypes.create_string_buffer(2048)
+    received = LIBC.recvfrom(
+        descriptor.fileno(),
+        storage,
+        len(storage),
+        VENDOR_RECV_FLAGS,
+        ctypes.byref(address),
+        ctypes.byref(address_size),
+    )
+    if received < 0:
+        error_number = ctypes.get_errno()
+        if error_number in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise BlockingIOError(error_number, "vendor ECAN queue is empty")
+        raise OSError(error_number, "vendor ECAN recvfrom failed")
+    if received > len(storage):
+        return b""
+    return storage.raw[:received]
 
 
 def parse_feedback_frame(
@@ -120,12 +231,29 @@ def main() -> int:
         socket.SOCK_RAW,
         socket.htons(ETH_P_ALL),
     )
-    descriptor.bind((args.interface, 0))
-    descriptor.settimeout(0.05)
+    # This CD1 image exposes the ECAN receive queue through the vendor's
+    # non-standard MSG_CMSG_COMPAT bit.  A normal bound AF_PACKET listener
+    # (and libpcap/tcpdump) sees only unrelated Ethernet traffic while the
+    # vendor runtime is active.  Match the proven SocketRaw recvfrom call:
+    # leave the socket unbound and pass the signed 0x80000000 flag.
+    descriptor.setblocking(False)
+    feedback_filter = attach_feedback_filter(descriptor)
+    interface_index = socket.if_nametoindex(args.interface)
+    interface_request = struct.pack(
+        "256s",
+        args.interface.encode("ascii")[:15],
+    )
+    interface_response = fcntl.ioctl(
+        descriptor.fileno(),
+        SIOCGIFHWADDR,
+        interface_request,
+    )
+    source_mac = interface_response[18:24]
     stats = [SlotStats() for _ in range(JOINT_COUNT)]
     packets = 0
     candidates = 0
     frames = 0
+    receive_errors = 0
     started = time.monotonic()
     deadline = started + args.seconds
     next_sample = started
@@ -136,9 +264,22 @@ def main() -> int:
     )
     try:
         while time.monotonic() < deadline:
+            readable, _, _ = select.select([descriptor], [], [], 0.05)
+            if not readable:
+                continue
             try:
-                frame = descriptor.recv(2048)
-            except socket.timeout:
+                frame = receive_vendor_frame(
+                    descriptor,
+                    interface_index=interface_index,
+                    source_mac=source_mac,
+                )
+            except BlockingIOError:
+                continue
+            except OSError:
+                # The vendor kernel may wake the raw descriptor for an
+                # unrelated queue and reject that individual read.  The
+                # production C++ listener treats this as transient too.
+                receive_errors += 1
                 continue
             packets += 1
             if (
@@ -175,10 +316,11 @@ def main() -> int:
                 next_sample = now + args.sample_interval
     finally:
         descriptor.close()
+        del feedback_filter
 
     print(
         f"RAW_FEEDBACK_END packets={packets} candidates={candidates} "
-        f"frames={frames} send_count=0",
+        f"frames={frames} receive_errors={receive_errors} send_count=0",
         flush=True,
     )
     for index, slot in enumerate(stats):

@@ -2,17 +2,20 @@
 setlocal
 cd /d "%~dp0"
 
-set "BUILD_ROOT=%~dp0.build"
-set "DIST_DIR=%~dp0dist_v0.9.0"
+set "BUILD_ROOT=%~dp0.build\release_exe"
+set "DIST_DIR=%~dp0.."
+set "APP_NAME=CD1_SwingLegConsole_20260807"
+rem The whole payload directory is embedded, including cd1_process_memory_temperature.py.
 if not exist "%BUILD_ROOT%" mkdir "%BUILD_ROOT%"
 
 set "APP_PYTHON=python"
 if exist "D:\SwingLegConsoleEnv\Scripts\python.exe" set "APP_PYTHON=D:\SwingLegConsoleEnv\Scripts\python.exe"
+if exist "C:\Python314\python.exe" set "APP_PYTHON=C:\Python314\python.exe"
 
-"%APP_PYTHON%" -m PyInstaller --noconfirm --clean --noconsole --name SwingLegConsole_CD1_20260804_OneClick --icon "%CD%\resources\app.ico" --add-data "%CD%\resources;resources" --paths "%CD%" --workpath "%BUILD_ROOT%\work_oneclick" --specpath "%BUILD_ROOT%\spec_oneclick" --distpath "%DIST_DIR%" "%CD%\app.py"
+"%APP_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --noconsole --name "%APP_NAME%" --icon "%CD%\resources\app.ico" --add-data "%CD%\resources;resources" --add-data "%CD%\payload;payload" --add-data "%CD%\..\7;7" --add-data "%CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb;resources" --paths "%CD%" --workpath "%BUILD_ROOT%\work" --specpath "%BUILD_ROOT%\spec" --distpath "%DIST_DIR%" "%CD%\app.py"
 
 if errorlevel 1 (
     echo Build failed.
     exit /b 1
 )
-echo Build completed: %DIST_DIR%\SwingLegConsole_CD1_20260804_OneClick\SwingLegConsole_CD1_20260804_OneClick.exe
+echo Build completed: %DIST_DIR%\%APP_NAME%.exe

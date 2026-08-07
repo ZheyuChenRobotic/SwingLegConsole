@@ -103,6 +103,44 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertIn("关节3", self.window.motion_summary.text())
         self.assertFalse(self.window._has_unsupported_joint_selection())
 
+    def test_j2_and_j3_remain_independent_user_selections(self) -> None:
+        self.window.joint_buttons[1].click()
+        self.app.processEvents()
+
+        self.assertEqual(self.window._selected_joints(), [2])
+        self.assertFalse(self.window.joint_buttons[2].isChecked())
+
+        self.window.joint_buttons[2].click()
+        self.app.processEvents()
+        self.assertEqual(self.window._selected_joints(), [2, 3])
+
+    def test_ctrl_c_is_reserved_for_copy_and_stop_is_single_flight(self) -> None:
+        self.assertFalse(hasattr(self.window, "ctrl_c_shortcut"))
+        self.assertEqual(self.window.stop_button.text(), "■  停止测试")
+        self.window.remote_dir_edit.setText("/home/user/first")
+        self.window.sudo_edit.setText("captured-password")
+
+        with patch.object(self.window, "_run_task") as run_task:
+            self.window._stop_test()
+            self.window.remote_dir_edit.setText("/home/user/changed")
+            self.window.sudo_edit.setText("changed-password")
+            self.window._stop_test()
+
+        run_task.assert_called_once()
+        stop_call = run_task.call_args.args[1]
+        stop_complete = run_task.call_args.args[2]
+        with patch.object(
+            self.window.robot,
+            "stop_vendor_motion",
+            return_value="VENDOR_CTRL_C_ACKNOWLEDGED",
+        ) as stop_vendor:
+            self.assertEqual(stop_call(), "VENDOR_CTRL_C_ACKNOWLEDGED")
+        stop_vendor.assert_called_once_with(
+            "/home/user/first", "captured-password"
+        )
+        stop_complete("VENDOR_CTRL_C_ACKNOWLEDGED")
+        self.assertFalse(self.window._stop_in_progress)
+
     def test_fixture_defaults_locked_and_explicit_mode_is_visible(self) -> None:
         self.assertEqual(self.default_test_environment, "unconfirmed")
         self.assertFalse(self.window.test_environment_combo.isHidden())
@@ -177,6 +215,19 @@ class MotionSelectionUiTests(unittest.TestCase):
             warning.assert_called_once()
         finally:
             self.window.busy_count = 0
+
+    def test_temperature_session_log_is_created_and_closed_with_connection_lifecycle(self) -> None:
+        self.window._begin_temperature_session_log("10.21.33.103")
+        path = self.window._temperature_session_log.path
+        assert path is not None
+        self.assertTrue(path.is_file())
+        self.assertTrue(self.window._temperature_session_log.is_open)
+        self.assertEqual(self.window.temperature_history_button.text(), "查看历史日志")
+
+        self.window._end_temperature_session_log("test_disconnect")
+        self.assertFalse(self.window._temperature_session_log.is_open)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# close_reason=test_disconnect", text)
 
     def test_second_leg_keeps_explicit_joint_selection_and_never_adds_j4(self) -> None:
         self.window.leg_buttons[1].click()
@@ -272,21 +323,31 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.assertEqual(self.window.limit_status_label.text(), previous)
 
+    def test_runtime7_tap_updates_temperature_without_dds(self) -> None:
+        self.window._temperature_monitor_enabled = True
+        line = "CD1_TEMPERATURE_V1 source_ns=123456789 " + " ".join(
+            f"L{index // 4 + 1}J{index % 4 + 1}="
+            f"{index / 10},0,0,{30 + index / 10},"
+            f"{40 + index / 10},{0 if index == 5 else 1},{100 + index}"
+            for index in range(16)
+        )
+        self.window.robot._append_telemetry(line)  # type: ignore[attr-defined]
+        self.window._poll_state()
+        self.assertIn("角 +0.0°", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("电 30.0°C", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("驱 40.0°C", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("温度+角度 16/16", self.window.temperature_status_label.text())
+
     def test_connected_wifi_entry_uses_profile_companion_for_temperature(self) -> None:
-        class RecordingPool:
-            worker = None
-
-            def start(self, worker) -> None:
-                self.worker = worker
-
-        self.window.thread_pool = RecordingPool()
         self.window.host_edit.setText("10.21.41.1")
         self.window.compatibility_profile = SimpleNamespace(
             identity_canonical_host="10.21.33.103",
             identity_host="10.21.41.1",
             companion_host="10.21.33.106",
         )
-        with patch("ui.main_window.TemperatureStreamClient") as stream:
+        with patch("ui.main_window.TemperatureStreamClient") as stream, patch(
+            "ui.main_window.TemperatureMonitorWorker"
+        ) as worker_type:
             self.window._start_temperature_monitor()
 
         kwargs = stream.call_args.kwargs
@@ -296,7 +357,8 @@ class MotionSelectionUiTests(unittest.TestCase):
             kwargs["fallback_hosts"],
             ("10.21.33.103", "10.21.41.1"),
         )
-        self.assertIsNotNone(self.window.thread_pool.worker)
+        worker_type.assert_called_once_with(stream.return_value)
+        worker_type.return_value.start.assert_called_once_with()
 
     def test_deliverable_has_no_camera_dependency(self) -> None:
         self.assertFalse(hasattr(self.window, "camera_button"))

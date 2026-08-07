@@ -11,6 +11,7 @@ the first complete frame; those changes are not a calibrated external force.
 
 import csv
 import math
+import re
 import struct
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,6 +38,10 @@ from .temperature import (
 
 class JointFeedbackReadError(TemperatureReadError):
     """A complete and structurally valid 16-joint frame was not available."""
+
+
+_TEMPERATURE_TAP_PREFIX = "CD1_TEMPERATURE_V1"
+_TEMPERATURE_TAP_JOINT_RE = re.compile(r"L([1-4])J([1-4])")
 
 
 @dataclass(frozen=True)
@@ -222,6 +227,83 @@ def append_joint_feedback_history(
                     reading.status_word,
                 ]
             )
+
+
+def parse_temperature_tap_line(
+    line: str,
+    control_host: str,
+    frames: int,
+) -> JointFeedbackSnapshot:
+    """Parse one 5 Hz frame copied from the active vendor recvfrom call.
+
+    The preload tap never sends or changes a packet. It mirrors the exact
+    checksum-valid 0x8921 frame already returned to ``swing_leg_run`` so this
+    path remains available when the normal DDS publisher is stopped.
+    """
+    text = line.removeprefix("[stderr] ").strip()
+    fields = text.split()
+    if len(fields) != 18 or fields[0] != _TEMPERATURE_TAP_PREFIX:
+        raise JointFeedbackReadError("进程内温度反馈格式无效")
+    if not fields[1].startswith("source_ns="):
+        raise JointFeedbackReadError("进程内温度反馈缺少源时间")
+    try:
+        source_ns = int(fields[1].split("=", 1)[1])
+    except ValueError as exc:
+        raise JointFeedbackReadError("进程内温度反馈源时间无效") from exc
+    if source_ns <= 0:
+        raise JointFeedbackReadError("进程内温度反馈源时间无效")
+
+    joints: dict[tuple[int, int], JointFeedback] = {}
+    for field in fields[2:]:
+        try:
+            name, raw_values = field.split("=", 1)
+        except ValueError as exc:
+            raise JointFeedbackReadError("进程内温度反馈关节字段无效") from exc
+        match = _TEMPERATURE_TAP_JOINT_RE.fullmatch(name)
+        values = raw_values.split(",")
+        if match is None or len(values) != 7:
+            raise JointFeedbackReadError("进程内温度反馈关节字段无效")
+        key = (int(match.group(1)), int(match.group(2)))
+        if key in joints:
+            raise JointFeedbackReadError("进程内温度反馈包含重复关节")
+        try:
+            position, velocity, torque, motor, driver = map(float, values[:5])
+            status_word, data_id = map(int, values[5:])
+        except ValueError as exc:
+            raise JointFeedbackReadError("进程内温度反馈包含无效数字") from exc
+        _validate_values(
+            leg=key[0],
+            joint=key[1],
+            position=position,
+            velocity=velocity,
+            torque=torque,
+            motor=motor,
+            driver=driver,
+        )
+        if not 0 <= status_word <= 0xFFFF or not 0 <= data_id <= 0xFFFF:
+            raise JointFeedbackReadError("进程内温度反馈状态字段超出范围")
+        joints[key] = JointFeedback(
+            name=name,
+            data_id=data_id,
+            status_word=status_word,
+            position_rad=position,
+            velocity_rad_s=velocity,
+            measured_torque_nm=torque,
+            motor_celsius=motor,
+            driver_celsius=driver,
+        )
+    if len(joints) != 16:
+        raise JointFeedbackReadError(
+            f"进程内温度反馈不是完整16路（joints={len(joints)}/16）"
+        )
+    return JointFeedbackSnapshot(
+        captured_at=datetime.now(timezone.utc),
+        control_host=control_host,
+        frames=frames,
+        source_frame_id=source_ns & 0xFFFFFFFF,
+        source_timestamp_ns=source_ns,
+        joints=joints,
+    )
 
 
 def _joint_name(raw: bytes, leg: int, joint: int) -> str:
@@ -486,6 +568,14 @@ class JointFeedbackStreamClient(TemperatureStreamClient):
         # Matching it avoids treating a recoverable transport loss as a valid
         # continuous displacement/torque trace.
         return "reliable"
+
+    def _parse_process_line(
+        self,
+        line: str,
+        stream_host: str,
+        frames: int,
+    ) -> JointFeedbackSnapshot:
+        return parse_temperature_tap_line(line, stream_host, frames)
 
     def _parse_stream_packet(
         self,

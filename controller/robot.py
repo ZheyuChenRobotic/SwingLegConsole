@@ -76,6 +76,8 @@ COMMAND_SNAPSHOT_SOURCE_SHA256 = (
 COMMAND_SNAPSHOT_HEREDOC = "CD1_COMMAND_SNAPSHOT_PY_9B2D71"
 FACTORY_OUTPUT_MAX_LINE_BYTES = 64 * 1024
 SHARED_FEEDBACK_FRAME_BYTES = 2072
+TEMPERATURE_TAP_LIBRARY_NAME = "libcd1_temperature_tap.so"
+TEMPERATURE_TAP_STAMP_NAME = ".cd1_temperature_tap.source.sha256"
 
 # Field-verified independent-joint runtime.  Deployment of the legacy vendor
 # archive remains unchanged; motion runs from this already-provisioned pair of
@@ -902,11 +904,13 @@ class RobotConnection:
         self,
         known_hosts_path: Path,
         command_snapshot_source_path: Path | None = None,
+        temperature_tap_source_path: Path | None = None,
     ):
         self.known_hosts_path = known_hosts_path
         self._client: paramiko.SSHClient | None = None
         self._host_label = ""
         self._lock = threading.RLock()
+        self._vendor_stop_lock = threading.Lock()
         self._run_channel: paramiko.Channel | None = None
         self._sdk_daemon_channel: paramiko.Channel | None = None
         self._sdk_daemon_ready = threading.Event()
@@ -923,6 +927,8 @@ class RobotConnection:
         self._vendor_startup_event = threading.Event()
         self._logs: deque[tuple[int, str]] = deque(maxlen=4000)
         self._log_sequence = 0
+        self._telemetry: deque[tuple[int, str]] = deque(maxlen=64)
+        self._telemetry_sequence = 0
         self._deployed_dir = ""
         self._runtime_parameter_defaults = dict(MXX5_DEFAULT_PARAMETERS)
         self._connected_host = ""
@@ -955,6 +961,13 @@ class RobotConnection:
             else Path(__file__).resolve().parents[1]
             / "payload"
             / "cd1_raw_command_snapshot.py"
+        )
+        self._temperature_tap_source_path = (
+            Path(temperature_tap_source_path)
+            if temperature_tap_source_path is not None
+            else Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_temperature_tap.cpp"
         )
 
     def _reference_command_snapshot_source(self) -> tuple[str, str]:
@@ -1348,6 +1361,19 @@ class RobotConnection:
             rows = [line for seq, line in self._logs if seq > sequence]
             return self._log_sequence, rows
 
+    def _append_telemetry(self, line: str) -> None:
+        line = line.rstrip("\r\n")
+        if not line.startswith("CD1_TEMPERATURE_V1 "):
+            return
+        with self._lock:
+            self._telemetry_sequence += 1
+            self._telemetry.append((self._telemetry_sequence, line))
+
+    def telemetry_after(self, sequence: int) -> tuple[int, list[str]]:
+        with self._lock:
+            rows = [line for seq, line in self._telemetry if seq > sequence]
+            return self._telemetry_sequence, rows
+
     @staticmethod
     def _reject_remote_persistent_write(operation: str) -> None:
         if not REMOTE_PERSISTENT_WRITES_ENABLED:
@@ -1618,6 +1644,10 @@ class RobotConnection:
         self._append_log(f"[连接] 已连接 {self._host_label}")
         transport = client.get_transport()
         assert transport is not None
+        # A Runtime7 motion may intentionally remain active for hours.  Keep
+        # the controlling SSH transport alive across otherwise quiet network
+        # intervals so an idle NAT/switch entry cannot look like a user stop.
+        transport.set_keepalive(15)
         return {
             "host": self._host_label,
             "fingerprint": _sha256_fingerprint(transport.get_remote_server_key()),
@@ -4356,17 +4386,96 @@ class RobotConnection:
         self._runtime_parameter_defaults = dict(package.parameter_defaults)
         return results
 
+    def ensure_temperature_feedback_tap(
+        self,
+        remote_directory: str = REMOTE_RUNTIME_DIR,
+    ) -> dict[str, str]:
+        """Build/reuse the receive-only Runtime7 telemetry preload library."""
+        if self.running:
+            raise RobotError("测试运行中，不能更新温度反馈旁路")
+        remote_directory = _remote_dir(remote_directory)
+        try:
+            source = self._temperature_tap_source_path.read_bytes()
+        except OSError as exc:
+            raise RobotError("电脑端温度反馈旁路源码不可用") from exc
+        if not source or len(source) > 128 * 1024 or b"\x00" in source:
+            raise RobotError("电脑端温度反馈旁路源码格式无效")
+        source_digest = hashlib.sha256(source).hexdigest()
+        remote_library = f"{remote_directory}/{TEMPERATURE_TAP_LIBRARY_NAME}"
+        remote_stamp = f"{remote_directory}/{TEMPERATURE_TAP_STAMP_NAME}"
+        check = (
+            f"test -s {shlex.quote(remote_library)} && "
+            f"test \"$(cat {shlex.quote(remote_stamp)} 2>/dev/null)\" = "
+            f"{shlex.quote(source_digest)} && "
+            f"file {shlex.quote(remote_library)} | grep -Eq "
+            f"{shlex.quote('ELF 64-bit LSB shared object, ARM aarch64')}"
+        )
+        code, _output = self._run(check, timeout=10)
+        if code == 0:
+            return {TEMPERATURE_TAP_LIBRARY_NAME: "reused"}
+
+        token = secrets.token_hex(8)
+        remote_source = (
+            f"{remote_directory}/.cd1_temperature_tap.{token}.cpp"
+        )
+        remote_temporary = f"{remote_library}.upload.{token}"
+        assert self._client is not None
+        sftp = self._client.open_sftp()
+        try:
+            sftp.put(str(self._temperature_tap_source_path), remote_source)
+            sftp.chmod(remote_source, 0o600)
+        finally:
+            sftp.close()
+        build = (
+            "set -eu; command -v g++ >/dev/null 2>&1 || "
+            "{ echo TEMPERATURE_TAP_COMPILER_MISSING; exit 41; }; "
+            "g++ -std=c++17 -O2 -fPIC -shared "
+            "-Wl,-z,relro,-z,now -Wall -Wextra -Werror "
+            f"{shlex.quote(remote_source)} -o {shlex.quote(remote_temporary)} "
+            "-ldl; "
+            f"test -s {shlex.quote(remote_temporary)}; "
+            f"chmod 0755 {shlex.quote(remote_temporary)}; "
+            f"mv -f -- {shlex.quote(remote_temporary)} "
+            f"{shlex.quote(remote_library)}; "
+            f"printf '%s' {shlex.quote(source_digest)} > "
+            f"{shlex.quote(remote_stamp)}; "
+            f"rm -f -- {shlex.quote(remote_source)}; "
+            f"file {shlex.quote(remote_library)}; "
+            f"sha256sum {shlex.quote(remote_library)}"
+        )
+        code, output = self._run(build, timeout=40)
+        if code != 0:
+            sftp = self._client.open_sftp()
+            try:
+                for path in (remote_source, remote_temporary):
+                    try:
+                        sftp.remove(path)
+                    except OSError:
+                        pass
+            finally:
+                sftp.close()
+            raise RobotError("温度反馈旁路编译失败：" + output)
+        verify_code, verify_output = self._run(check, timeout=10)
+        if verify_code != 0:
+            raise RobotError("温度反馈旁路编译完成但最终校验失败：" + verify_output)
+        self._append_log(
+            "[温度] 已建立Runtime7进程内只读反馈旁路；不发送或修改ECAN帧。"
+        )
+        return {TEMPERATURE_TAP_LIBRARY_NAME: "built"}
+
     def ensure_ecan_runtime(
         self,
         package_path: Path,
         remote_dir: str,
         sudo_password: str,
     ) -> dict[str, str]:
-        """Install the supplied ECAN runtime only when it is absent.
+        """Hash-sync the supplied DEB, then install it only when required.
 
-        The vendor package is uploaded through the already authenticated SFTP
-        channel.  A matching remote package is reused; a different package is
-        never overwritten automatically.
+        The installer itself is always kept in ``/home/user`` (or the explicit
+        validated upload directory) so reconnecting can prove exactly which
+        package is available on the robot.  Uploads use a verified temporary
+        file and atomic rename.  ``dpkg`` is skipped when both the package state
+        and ``libecanmaster.so`` are already healthy.
         """
         if not package_path.is_file():
             raise RobotError(f"找不到 ECAN 安装包: {package_path}")
@@ -4374,6 +4483,68 @@ class RobotConnection:
         package_digest = hashlib.sha256(package_path.read_bytes()).hexdigest()
         remote_package = f"{remote_dir}/{package_path.name}"
         library_path = "/opt/robot/lib/libecanmaster.so"
+        code, output = self._run(f"mkdir -p -- {shlex.quote(remote_dir)}", timeout=15)
+        if code != 0:
+            raise RobotError(f"无法创建 ECAN 上传目录: {output}")
+        code, output = self._run(
+            f"test -r {shlex.quote(remote_package)} && sha256sum {shlex.quote(remote_package)}",
+            timeout=15,
+        )
+        remote_digest = output.split()[0].lower() if code == 0 and output.split() else ""
+        if remote_digest == package_digest:
+            package_state = "reused"
+            self._append_log("[ECAN] 复用/home/user下哈希一致的安装包。")
+        else:
+            assert self._client is not None
+            temporary = remote_package + f".upload.{secrets.token_hex(8)}"
+            sftp = self._client.open_sftp()
+            try:
+                sftp.put(str(package_path), temporary)
+                sftp.chmod(temporary, 0o600)
+                staged_code, staged_output = self._run(
+                    f"sha256sum -- {shlex.quote(temporary)}",
+                    timeout=15,
+                )
+                staged_digest = (
+                    staged_output.split()[0].lower()
+                    if staged_code == 0 and staged_output.split()
+                    else ""
+                )
+                if staged_digest != package_digest:
+                    raise RobotError("ECAN安装包远端临时文件SHA256校验失败")
+                try:
+                    sftp.posix_rename(temporary, remote_package)
+                except OSError:
+                    move_code, move_output = self._run(
+                        f"mv -f -- {shlex.quote(temporary)} {shlex.quote(remote_package)}"
+                    )
+                    if move_code != 0:
+                        raise RobotError(f"ECAN 安装包上传失败: {move_output}")
+                sftp.chmod(remote_package, 0o600)
+            except Exception:
+                try:
+                    sftp.remove(temporary)
+                except OSError:
+                    pass
+                raise
+            finally:
+                sftp.close()
+            verify_code, verify_output = self._run(
+                f"sha256sum -- {shlex.quote(remote_package)}",
+                timeout=15,
+            )
+            verified_digest = (
+                verify_output.split()[0].lower()
+                if verify_code == 0 and verify_output.split()
+                else ""
+            )
+            if verified_digest != package_digest:
+                raise RobotError("ECAN安装包远端最终SHA256校验失败")
+            package_state = "updated" if remote_digest else "uploaded"
+            self._append_log(
+                "[ECAN] 已原子同步并校验安装包：" + remote_package
+            )
+
         status_command = "dpkg-query -W -f='${db:Status-Status}' ecan-master 2>/dev/null || true"
         code, status = self._run(status_command, timeout=15)
         library_check = f"test -r {shlex.quote(library_path)}"
@@ -4388,44 +4559,14 @@ class RobotConnection:
                 timeout=15,
             )
             if code != 0:
-                raise RobotError(
-                    "ecan-master 显示已安装，但缺少 libecanmaster.so；为避免覆盖现有运行时，未自动重装。"
-                )
-            self._append_log("[ECAN] 运行时已安装，跳过上传和安装。\n" + output)
-            return {"status": "installed", "library": library_path}
-
-        code, output = self._run(f"mkdir -p -- {shlex.quote(remote_dir)}", timeout=15)
-        if code != 0:
-            raise RobotError(f"无法创建 ECAN 上传目录: {output}")
-        code, output = self._run(
-            f"test -r {shlex.quote(remote_package)} && sha256sum {shlex.quote(remote_package)}",
-            timeout=15,
-        )
-        remote_digest = output.split()[0].lower() if code == 0 and output.split() else ""
-        if remote_digest == package_digest:
-            self._append_log("[ECAN] 复用已上传且校验一致的安装包。")
-        elif remote_digest:
-            raise RobotError(
-                "远程同名 ECAN 安装包校验不一致；为避免覆盖，请先人工确认后删除或更名。"
-            )
-        else:
-            assert self._client is not None
-            temporary = remote_package + ".upload"
-            sftp = self._client.open_sftp()
-            try:
-                sftp.put(str(package_path), temporary)
-                sftp.chmod(temporary, 0o600)
-                try:
-                    sftp.posix_rename(temporary, remote_package)
-                except OSError:
-                    move_code, move_output = self._run(
-                        f"mv -f -- {shlex.quote(temporary)} {shlex.quote(remote_package)}"
-                    )
-                    if move_code != 0:
-                        raise RobotError(f"ECAN 安装包上传失败: {move_output}")
-            finally:
-                sftp.close()
-            self._append_log("[ECAN] 已自动上传缺失的 ECAN 安装包。")
+                raise RobotError("ecan-master显示已安装，但libecanmaster.so不可读。")
+            self._append_log("[ECAN] 运行时已安装，仅校验/同步DEB，不重复安装。\n" + output)
+            return {
+                "status": "installed",
+                "library": library_path,
+                "package": package_state,
+                "remote_package": remote_package,
+            }
 
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         install_command = "sh -lc " + shlex.quote(
@@ -4445,7 +4586,12 @@ class RobotConnection:
         )
         if code != 0:
             raise RobotError("ECAN 安装完成但未找到 libecanmaster.so。")
-        return {"status": "installed_now", "library": library_path}
+        return {
+            "status": "installed_now",
+            "library": library_path,
+            "package": package_state,
+            "remote_package": remote_package,
+        }
 
     def deploy(
         self,
@@ -4663,6 +4809,9 @@ class RobotConnection:
         self._append_log("[启动] 直接启动本次Runtime7实例。")
         source_binary = f"{runtime_source_dir}/swing_leg_run"
         source_ini = f"{runtime_source_dir}/swing_leg_run.ini"
+        source_temperature_tap = (
+            f"{runtime_source_dir}/{TEMPERATURE_TAP_LIBRARY_NAME}"
+        )
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         set_commands = [
             f"set_key {shlex.quote(name)} {shlex.quote(f'{value:.6g}')}"
@@ -4684,10 +4833,13 @@ class RobotConnection:
             "{ echo 'MXX5_BINARY_MISSING'; exit 42; }; "
             f"test -r {shlex.quote(source_ini)} || "
             "{ echo 'MXX5_INI_MISSING'; exit 43; }; "
+            f"test -r {shlex.quote(source_temperature_tap)} || "
+            "{ echo 'CD1_TEMPERATURE_TAP_MISSING'; exit 44; }; "
             "run_tmp_dir=$(mktemp -d /tmp/cd1-runtime7.XXXXXX); "
             "cleanup() { rm -rf -- \"$run_tmp_dir\"; }; "
             "trap cleanup EXIT HUP TERM; "
-            "cp -a -- \"$src_dir/swing_leg_run\" \"$src_dir/swing_leg_run.ini\" \"$run_tmp_dir/\"; "
+            "cp -a -- \"$src_dir/swing_leg_run\" \"$src_dir/swing_leg_run.ini\" "
+            f"\"$src_dir/{TEMPERATURE_TAP_LIBRARY_NAME}\" \"$run_tmp_dir/\"; "
             "chmod 0755 \"$run_tmp_dir/swing_leg_run\"; "
             "config=\"$run_tmp_dir/swing_leg_run.ini\"; "
             "set_key() { key=$1; value=$2; if grep -Eq \"^[[:space:]]*${key}[[:space:]]*=\" \"$config\"; then sed -i -E \"s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${value}|\" \"$config\"; else printf '%s=%s\\n' \"$key\" \"$value\" >>\"$config\"; fi; }; "
@@ -4700,7 +4852,8 @@ class RobotConnection:
             "printf 'MXX5_CONFIG '; grep '^enable_legs_mask=' \"$config\"; "
             "grep -E '^enable_leg[1-4]_(hipx|hipy|knee|foot)=1$' \"$config\" || true; "
             "cd -- \"$run_tmp_dir\"; "
-            "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib ./swing_leg_run"
+            "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+            f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
         )
         command = "sh -lc " + shlex.quote(
             f"exec {sudo_runner} sh -c {shlex.quote(root_script)}"
@@ -4882,6 +5035,9 @@ class RobotConnection:
             lines = merged.split(b"\n")
             for raw in lines[:-1]:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                    continue
                 if _COUNTDOWN_START_LINE.search(line):
                     with self._lock:
                         self._vendor_countdown_seen = True
@@ -4911,9 +5067,17 @@ class RobotConnection:
                     break
                 time.sleep(0.04)
             if stdout_pending:
-                self._append_log(stdout_pending.decode("utf-8", errors="replace"))
+                line = stdout_pending.decode("utf-8", errors="replace")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                else:
+                    self._append_log(line)
             if stderr_pending:
-                self._append_log("[stderr] " + stderr_pending.decode("utf-8", errors="replace"))
+                line = stderr_pending.decode("utf-8", errors="replace")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                else:
+                    self._append_log("[stderr] " + line)
             code = channel.recv_exit_status()
             with self._lock:
                 started_at = self._vendor_run_started_monotonic
@@ -4949,34 +5113,37 @@ class RobotConnection:
             self._stop_requested.set()
 
     def stop_vendor_motion(self, remote_dir: str, sudo_password: str) -> str:
-        del sudo_password
-        _remote_dir(remote_dir)
-        # This is not a remote signal command.  It writes the literal terminal
-        # control byte generated by Ctrl+C to the exact PTY that started the
-        # vendor program.  There is deliberately no kill/pkill fallback.
-        with self._lock:
-            channel = self._run_channel
-            running = self._running
-        if not running or channel is None or channel.closed:
-            raise RobotError("当前没有可接收Ctrl+C的厂家运行终端")
-        self._stop_requested.set()
-        try:
-            channel.sendall(b"\x03")
-        except Exception as exc:
-            raise RobotError(
-                "运行终端已断开，无法发送真实Ctrl+C；请立即使用实体急停"
-            ) from exc
-        self._append_log("[停止] 已向本次厂家PTY发送真实Ctrl+C（0x03）")
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
+        with self._vendor_stop_lock:
+            del sudo_password
+            _remote_dir(remote_dir)
+            # This is not a remote signal command.  It writes the literal
+            # terminal control byte generated by Ctrl+C to the exact PTY that
+            # started the vendor program.  Serializing the whole operation
+            # prevents two GUI callbacks from writing duplicate stop bytes.
             with self._lock:
-                if not self._running:
-                    return "VENDOR_CTRL_C_ACKNOWLEDGED"
-            time.sleep(0.05)
-        raise RobotError(
-            "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
-            "请立即使用实体急停"
-        )
+                channel = self._run_channel
+                running = self._running
+            if not running or channel is None or channel.closed:
+                raise RobotError("当前没有可接收Ctrl+C的厂家运行终端")
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception as exc:
+                self._stop_requested.clear()
+                raise RobotError(
+                    "运行终端已断开，无法发送真实Ctrl+C；请立即使用实体急停"
+                ) from exc
+            self._append_log("[停止] 已向本次厂家PTY发送真实Ctrl+C（0x03）")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if not self._running:
+                        return "VENDOR_CTRL_C_ACKNOWLEDGED"
+                time.sleep(0.05)
+            raise RobotError(
+                "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
+                "请立即使用实体急停"
+            )
 
     def start(
         self,
@@ -5227,4 +5394,40 @@ class RobotConnection:
         if code != 0:
             raise RobotError(output or "恢复机器人服务失败")
         self._append_log(f"[恢复] {output}")
+        return output
+
+    def ensure_temperature_feedback_services(self, sudo_password: str) -> str:
+        """Keep one real feedback producer available without issuing motion.
+
+        An active vendor ``swing_leg_run`` already owns the ECAN feedback
+        path, so it is left untouched. Otherwise the robot's original
+        ``robot_server`` and ``motion_master`` services are restored. This
+        method never sends a joint command and never stops a process.
+        """
+        if self.running:
+            return "VENDOR_FEEDBACK_ACTIVE owned_by_this_connection=1"
+        sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
+        script = (
+            f"set -e; {sudo_validate}; "
+            "if pgrep -x swing_leg_run >/dev/null 2>&1; then "
+            "echo VENDOR_FEEDBACK_ACTIVE; exit 0; fi; "
+            "sudo -n systemctl start robot_server.service motion_master.service; "
+            "i=0; while test $i -lt 30; do "
+            "m=$(systemctl is-active motion_master.service 2>/dev/null || true); "
+            "r=$(systemctl is-active robot_server.service 2>/dev/null || true); "
+            "test \"$m\" = active && test \"$r\" = active && break; "
+            "sleep 0.5; i=$((i+1)); done; "
+            "m=$(systemctl is-active motion_master.service 2>/dev/null || true); "
+            "r=$(systemctl is-active robot_server.service 2>/dev/null || true); "
+            "test \"$m\" = active && test \"$r\" = active; "
+            "echo STANDARD_FEEDBACK_ACTIVE motion_master=$m robot_server=$r"
+        )
+        code, output = self._run(
+            script,
+            timeout=25,
+            stdin_text=(sudo_password + "\n") if sudo_password else "",
+        )
+        if code != 0:
+            raise RobotError(output or "恢复标准温度反馈服务失败")
+        self._append_log("[温度] " + " ".join(output.split()))
         return output

@@ -85,6 +85,11 @@ def main() -> int:
     app.setFont(QFont("Microsoft YaHei UI", 9))
     app.setStyleSheet(APP_STYLE)
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    application_directory = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
     app.setWindowIcon(QIcon(str(base_dir / "resources" / "app.svg")))
     data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     runtime_debug_ready = install_runtime_debug_safely(data_dir)
@@ -109,6 +114,12 @@ def main() -> int:
         factory_isolator_source_path=base_dir
         / "payload"
         / "cd1_factory_joint_isolator.cpp",
+        temperature_tap_source_path=base_dir
+        / "payload"
+        / "cd1_temperature_tap.cpp",
+        process_temperature_source_path=base_dir
+        / "payload"
+        / "cd1_process_memory_temperature.py",
         ecan_package_path=find_ecan_package(base_dir),
         connection_host_override=os.environ.get(
             "CD1_ROBOT_HOST", CD1_DEFAULT_ROBOT_HOST
@@ -116,9 +127,11 @@ def main() -> int:
         remote_dir_override=os.environ.get(
             "CD1_REMOTE_DIR", CD1_DEFAULT_REMOTE_DIR
         ),
+        application_directory=application_directory,
     )
     window.show()
-    if offline_smoke_test_requested(sys.argv[1:]):
+    offline_smoke = offline_smoke_test_requested(sys.argv[1:])
+    if offline_smoke:
         log_runtime_event(
             "application.offline_smoke_test_armed",
             delay_ms=1500,

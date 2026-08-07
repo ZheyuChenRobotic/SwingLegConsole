@@ -19,19 +19,21 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertFalse(offline_smoke_test_requested([]))
         self.assertFalse(offline_smoke_test_requested(["--help"]))
 
-    def test_release_bundle_uses_cd1_vendor_package_only(self) -> None:
+    def test_release_bundle_is_one_file_and_contains_all_upload_inputs(self) -> None:
         build_script = (
             Path(__file__).resolve().parents[1] / "build_exe.bat"
         ).read_text(encoding="utf-8")
 
-        self.assertIn("SwingLegConsole_CD1_20260804_OneClick", build_script)
+        self.assertIn("CD1_SwingLegConsole_20260807", build_script)
+        self.assertIn("--onefile", build_script)
         self.assertIn("--add-data \"%CD%\\resources;resources\"", build_script)
+        self.assertIn("--add-data \"%CD%\\payload;payload\"", build_script)
+        self.assertIn("--add-data \"%CD%\\..\\7;7\"", build_script)
+        self.assertIn(
+            "ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb;resources",
+            build_script,
+        )
         self.assertIn("--clean", build_script)
-        self.assertNotIn("cd1_factory_joint_isolator.cpp", build_script)
-        self.assertNotIn("cd1_raw_command_snapshot.py", build_script)
-        self.assertNotIn("cd1_joint_motion_test.txt;payload", build_script)
-        self.assertNotIn("cd1_direct_controller.cpp;payload", build_script)
-        self.assertNotIn("cd1_cycle_controller.cpp;payload", build_script)
 
     def test_process_debug_failure_does_not_prevent_gui_startup(self) -> None:
         with patch("app.install_runtime_debug", side_effect=OSError("disk full")):
