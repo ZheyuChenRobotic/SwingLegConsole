@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from app import (
+    ECAN_PACKAGE_NAME,
     OFFLINE_SMOKE_TEST_FLAG,
+    find_cd1_runtime_directory,
+    find_ecan_package,
     install_runtime_debug_safely,
     offline_smoke_test_requested,
 )
@@ -34,6 +40,26 @@ class AppEntryPointTests(unittest.TestCase):
             build_script,
         )
         self.assertIn("--clean", build_script)
+        self.assertIn("..\\7\\swing_leg_run", build_script)
+        self.assertIn("..\\7\\swing_leg_run.ini", build_script)
+
+    def test_frozen_app_finds_only_embedded_upload_inputs(self) -> None:
+        project_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bundle = Path(temp_dir) / "onefile-extracted"
+            (bundle / "resources").mkdir(parents=True)
+            runtime_source = project_root.parent / "7"
+            if not runtime_source.is_dir():
+                runtime_source = project_root / "7"
+            shutil.copytree(runtime_source, bundle / "7")
+            embedded_ecan = bundle / "resources" / ECAN_PACKAGE_NAME
+            embedded_ecan.write_bytes(b"embedded-ecan-test-package")
+            with patch.object(sys, "frozen", True, create=True):
+                self.assertEqual(find_ecan_package(bundle), embedded_ecan)
+                self.assertEqual(
+                    find_cd1_runtime_directory(bundle),
+                    (bundle / "7").resolve(),
+                )
 
     def test_process_debug_failure_does_not_prevent_gui_startup(self) -> None:
         with patch("app.install_runtime_debug", side_effect=OSError("disk full")):

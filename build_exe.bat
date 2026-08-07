@@ -8,6 +8,19 @@ set "APP_NAME=CD1_SwingLegConsole_20260807"
 rem The whole payload directory is embedded, including cd1_process_memory_temperature.py.
 if not exist "%BUILD_ROOT%" mkdir "%BUILD_ROOT%"
 
+if not exist "%CD%\..\7\swing_leg_run" (
+    echo Missing embedded Runtime7 binary: %CD%\..\7\swing_leg_run
+    exit /b 1
+)
+if not exist "%CD%\..\7\swing_leg_run.ini" (
+    echo Missing embedded Runtime7 INI: %CD%\..\7\swing_leg_run.ini
+    exit /b 1
+)
+if not exist "%CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb" (
+    echo Missing embedded ECAN package: %CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb
+    exit /b 1
+)
+
 set "APP_PYTHON=python"
 if exist "D:\SwingLegConsoleEnv\Scripts\python.exe" set "APP_PYTHON=D:\SwingLegConsoleEnv\Scripts\python.exe"
 if exist "C:\Python314\python.exe" set "APP_PYTHON=C:\Python314\python.exe"

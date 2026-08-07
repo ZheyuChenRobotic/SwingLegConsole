@@ -7,9 +7,12 @@ from unittest.mock import patch
 
 from controller.log_directory import (
     DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    LOG_CONTAINER_DIRECTORY_NAME,
+    TEMPERATURE_LOG_SUBDIRECTORY_NAME,
     ensure_writable_log_directory,
     initial_temperature_log_directory,
     migrate_temperature_logs,
+    temperature_log_directory_for_root,
 )
 
 
@@ -29,8 +32,37 @@ class TemperatureLogDirectoryTests(unittest.TestCase):
             target = Path(temp_dir) / "remembered"
             resolved, ready, reason = initial_temperature_log_directory(target)
             self.assertTrue(ready)
-            self.assertEqual(resolved, target.resolve())
+            self.assertEqual(
+                resolved,
+                (
+                    target
+                    / LOG_CONTAINER_DIRECTORY_NAME
+                    / TEMPERATURE_LOG_SUBDIRECTORY_NAME
+                ).resolve(),
+            )
             self.assertEqual(reason, "")
+
+    def test_managed_persisted_directory_is_not_nested_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            managed = (
+                Path(temp_dir)
+                / LOG_CONTAINER_DIRECTORY_NAME
+                / TEMPERATURE_LOG_SUBDIRECTORY_NAME
+            )
+            resolved, ready, reason = initial_temperature_log_directory(managed)
+            self.assertTrue(ready)
+            self.assertEqual(resolved, managed.resolve())
+            self.assertEqual(reason, "")
+
+    def test_operator_root_always_receives_named_log_container(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "operator-selected"
+            self.assertEqual(
+                temperature_log_directory_for_root(root),
+                root
+                / LOG_CONTAINER_DIRECTORY_NAME
+                / TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+            )
 
     def test_unwritable_default_falls_back_to_exe_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -50,7 +82,14 @@ class TemperatureLogDirectoryTests(unittest.TestCase):
                 path, ready, reason = initial_temperature_log_directory(
                     "", fallback, Path(temp_dir) / "safety"
                 )
-        self.assertEqual(path, fallback.resolve())
+        self.assertEqual(
+            path,
+            (
+                fallback
+                / LOG_CONTAINER_DIRECTORY_NAME
+                / TEMPERATURE_LOG_SUBDIRECTORY_NAME
+            ).resolve(),
+        )
         self.assertTrue(ready)
         self.assertEqual(reason, "")
 
@@ -63,7 +102,12 @@ class TemperatureLogDirectoryTests(unittest.TestCase):
             path, ready, reason = initial_temperature_log_directory(
                 "", fallback, Path("C:/final-denied")
             )
-        self.assertEqual(path, Path("C:/final-denied"))
+        self.assertEqual(
+            path,
+            Path("C:/final-denied")
+            / LOG_CONTAINER_DIRECTORY_NAME
+            / TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+        )
         self.assertFalse(ready)
         self.assertIn("directory unavailable", reason)
 

@@ -42,11 +42,14 @@ from controller.connection_defaults import (
 )
 from controller.log_directory import (
     DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
     TEMPERATURE_LOG_DIRECTORY_SETTING,
     TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+    TEMPERATURE_LOG_SUBDIRECTORY_NAME,
     ensure_writable_log_directory,
     initial_temperature_log_directory,
     migrate_temperature_logs,
+    temperature_log_directory_for_root,
 )
 from controller.leg3_calibration import calibration_path, load_profile
 from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
@@ -779,9 +782,33 @@ class MainWindow(QMainWindow):
         ) = initial_temperature_log_directory(
             stored_temperature_log_dir,
             self.application_directory,
-            self.data_dir / "temperature_angle",
+            self.data_dir,
         )
         if self._temperature_log_directory_ready:
+            migration_sources = (
+                stored_temperature_log_dir,
+                self.application_directory,
+                LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+                self.data_dir / TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+            )
+            seen_sources: set[Path] = set()
+            for source in migration_sources:
+                source_text = str(source or "").strip().strip('"')
+                if not source_text:
+                    continue
+                source_path = Path(source_text).resolve()
+                if source_path in seen_sources:
+                    continue
+                seen_sources.add(source_path)
+                try:
+                    migrate_temperature_logs(
+                        source_path,
+                        self.temperature_log_dir,
+                    )
+                except OSError:
+                    # A migration failure must never prevent new logs from
+                    # being written.  The verified source remains untouched.
+                    pass
             self.settings.setValue(
                 TEMPERATURE_LOG_DIRECTORY_SETTING,
                 str(self.temperature_log_dir),
@@ -1527,9 +1554,9 @@ class MainWindow(QMainWindow):
             )
             return False
         initial_dir = (
-            self.temperature_log_dir
+            self.temperature_log_dir.parent.parent
             if self.temperature_log_dir.exists()
-            else DEFAULT_TEMPERATURE_LOG_DIRECTORY.parent
+            else DEFAULT_TEMPERATURE_LOG_DIRECTORY.parent.parent
         )
         selected = choose_folder(
             dialog_parent,
@@ -1538,8 +1565,9 @@ class MainWindow(QMainWindow):
         )
         if not selected:
             return False
+        directory = temperature_log_directory_for_root(selected)
         try:
-            directory = ensure_writable_log_directory(selected)
+            directory = ensure_writable_log_directory(directory)
         except OSError as exc:
             self._temperature_log_directory_ready = False
             self._temperature_log_directory_error = str(exc)
@@ -1547,12 +1575,17 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 dialog_parent,
                 "日志目录不可写",
-                f"无法在所选目录创建温度日志：\n{selected}\n\n{exc}",
+                f"无法在所选目录创建温度日志：\n{directory}\n\n{exc}",
             )
             return False
         previous_directory = self.temperature_log_dir
         try:
             migrated = migrate_temperature_logs(previous_directory, directory)
+            selected_root = Path(selected).resolve()
+            if selected_root != previous_directory.resolve():
+                migrated.extend(
+                    migrate_temperature_logs(selected_root, directory)
+                )
         except OSError as exc:
             QMessageBox.critical(
                 dialog_parent,

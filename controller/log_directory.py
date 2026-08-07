@@ -14,9 +14,34 @@ TEMPERATURE_LOG_DIRECTORY_SETTING = "temperature/log_directory"
 TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING = (
     "temperature/log_directory_user_selected"
 )
-DEFAULT_TEMPERATURE_LOG_DIRECTORY = Path(
+LOG_CONTAINER_DIRECTORY_NAME = "CD1_SwingLegConsole_20260807_log"
+TEMPERATURE_LOG_SUBDIRECTORY_NAME = "temperature_angle"
+DEFAULT_TEMPERATURE_LOG_DIRECTORY = (
+    Path("D:/")
+    / LOG_CONTAINER_DIRECTORY_NAME
+    / TEMPERATURE_LOG_SUBDIRECTORY_NAME
+)
+LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY = Path(
     "D:/CD1关节测试日志/temperature_angle"
 )
+
+
+def temperature_log_directory_for_root(root: str | Path) -> Path:
+    """Return the managed temperature-log directory below an operator root."""
+
+    directory = Path(str(root).strip().strip('"'))
+    if (
+        directory.name == TEMPERATURE_LOG_SUBDIRECTORY_NAME
+        and directory.parent.name == LOG_CONTAINER_DIRECTORY_NAME
+    ):
+        return directory
+    if directory == LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY:
+        return DEFAULT_TEMPERATURE_LOG_DIRECTORY
+    return (
+        directory
+        / LOG_CONTAINER_DIRECTORY_NAME
+        / TEMPERATURE_LOG_SUBDIRECTORY_NAME
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -126,14 +151,14 @@ def initial_temperature_log_directory(
 
     candidates: list[Path] = []
     if stored_text:
-        candidates.append(Path(stored_text))
+        candidates.append(temperature_log_directory_for_root(stored_text))
     if DEFAULT_TEMPERATURE_LOG_DIRECTORY not in candidates:
         candidates.append(DEFAULT_TEMPERATURE_LOG_DIRECTORY)
-    fallback = Path(application_directory)
+    fallback = temperature_log_directory_for_root(application_directory)
     if fallback not in candidates:
         candidates.append(fallback)
     if safety_directory is not None:
-        safety = Path(safety_directory)
+        safety = temperature_log_directory_for_root(safety_directory)
         if safety not in candidates:
             candidates.append(safety)
 

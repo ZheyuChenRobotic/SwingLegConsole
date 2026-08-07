@@ -35,10 +35,13 @@ def find_ecan_package(base_dir: Path) -> Path:
 
 def find_cd1_runtime_directory(base_dir: Path) -> Path:
     """Locate the operator-owned ``7`` folder without silently using a ZIP."""
+    bundled = base_dir / "7"
+    source_tree = base_dir.parent / "7"
+    executable_sidecar = Path(sys.executable).resolve().parent / "7"
     candidates = (
-        base_dir.parent / "7",
-        base_dir / "7",
-        Path(sys.executable).resolve().parent / "7",
+        (bundled, executable_sidecar, source_tree)
+        if getattr(sys, "frozen", False)
+        else (source_tree, bundled, executable_sidecar)
     )
     for candidate in candidates:
         try:
