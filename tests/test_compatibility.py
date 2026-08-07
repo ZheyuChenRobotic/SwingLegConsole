@@ -982,12 +982,13 @@ class CompatibilityMatrixTests(unittest.TestCase):
             robot.select_existing_factory_controller("/home/user/swing-leg-test")
         robot._run.assert_not_called()  # type: ignore[union-attr]
 
-    def test_main_program_rechecks_profile_before_start_and_never_deploys(self) -> None:
+    def test_main_program_hash_syncs_runtime_and_rechecks_profile_before_start(self) -> None:
         source = (ROOT / "ui" / "main_window.py").read_text(encoding="utf-8")
         deploy = source[source.index("    def _deploy("):source.index("    def _start_test(")]
         start = source[source.index("    def _start_test("):source.index("    def _stop_test(")]
-        self.assertIn("detect_compatibility(", deploy)
-        self.assertIn("select_existing_factory_controller(", deploy)
+        self.assertIn("ensure_ecan_runtime(", deploy)
+        self.assertIn("ensure_runtime_directory_uploaded(", deploy)
+        self.assertIn("ensure_temperature_feedback_tap(", deploy)
         self.assertNotIn("self.robot.deploy(", deploy)
         self.assertIn("detect_compatibility(", start)
         self.assertIn("if not profile.motion_allowed:", start)

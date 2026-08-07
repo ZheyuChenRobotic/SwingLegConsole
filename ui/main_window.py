@@ -4,14 +4,16 @@ import html
 import json
 import math
 import re
+import threading
 import time
 import traceback
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from PyQt5.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QCloseEvent, QKeySequence
+from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
     QComboBox,
     QDialog,
@@ -27,7 +29,6 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QShortcut,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
@@ -38,6 +39,17 @@ from controller.connection_defaults import (
     ConnectionDefaultsError,
     derive_cd1_aos_control_host,
     load_cd1_connection_defaults,
+)
+from controller.log_directory import (
+    DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    TEMPERATURE_LOG_DIRECTORY_SETTING,
+    TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+    TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+    ensure_writable_log_directory,
+    initial_temperature_log_directory,
+    migrate_temperature_logs,
+    temperature_log_directory_for_root,
 )
 from controller.leg3_calibration import calibration_path, load_profile
 from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
@@ -72,8 +84,11 @@ from controller.joint_feedback import (
     JointFeedbackStreamClient,
     JointSessionTracker,
     TrackedJointFeedbackSnapshot,
-    append_joint_feedback_history,
+    parse_temperature_tap_line,
 )
+from controller.temperature_session_log import TemperatureSessionLog
+from ui.temperature_log_viewer import TemperatureLogViewerDialog
+from ui.folder_picker import choose_folder
 
 # Retain the historical test/injection name while the implementation now
 # decodes full angle + temperature feedback from the same read-only stream.
@@ -84,6 +99,24 @@ TemperatureStreamClient = JointFeedbackStreamClient
 # only a complete 16-joint snapshot and otherwise shows a clear feedback
 # waiting/error state; it never fills the grid with invented values.
 TEMPERATURE_MONITORING_ENABLED = True
+
+# The ECAN installer is always staged in the operator account's home.  Keep
+# this independent from the editable legacy work-directory field so a user
+# cannot accidentally upload a system package into a motion subdirectory.
+ECAN_REMOTE_UPLOAD_DIR = "/home/user"
+
+
+def _ecan_sync_summary(result: dict[str, str]) -> str:
+    package_state = {
+        "reused": "DEB哈希一致，已复用",
+        "uploaded": "DEB缺失，已上传并校验",
+        "updated": "DEB哈希变化，已更新并校验",
+    }.get(result.get("package", ""), "DEB状态未知")
+    if result.get("status") == "installed_now":
+        runtime_state = "ECAN缺失/损坏，已执行安装并校验libecanmaster.so"
+    else:
+        runtime_state = "ECAN及libecanmaster.so已存在，未重复安装"
+    return f"{package_state}；{runtime_state}"
 
 # M20S baseline supplied for the vendor package.  These are global package
 # gains, not a CA9B/CA9C identity or a per-joint mapping.
@@ -138,31 +171,47 @@ class Worker(QRunnable):
             self.signals.finished.emit()
 
 
-class TemperatureMonitorSignals(QObject):
-    snapshot = pyqtSignal(object)
-    state = pyqtSignal(str)
-    error = pyqtSignal(object)
-    finished = pyqtSignal()
+class TemperatureMonitorWorker:
+    """Run telemetry in Python and let the GUI timer drain a bounded queue.
 
-
-class TemperatureMonitorWorker(QRunnable):
-    """Keep the blocking SSH/ROS stream entirely outside the GUI thread."""
+    Avoiding Qt cross-thread signals is intentional: the field computer's
+    Python 3.13 + legacy PyQt5 5.15.2 combination can terminate inside
+    Qt5Core while delivering a high-rate ``pyqtSignal(object)``.  The SSH
+    stream remains outside the GUI thread and the GUI still updates at 5 Hz.
+    """
 
     def __init__(self, client: JointFeedbackStreamClient):
-        super().__init__()
         self.client = client
-        self.signals = TemperatureMonitorSignals()
+        self._events: deque[tuple[str, object]] = deque(maxlen=128)
+        self._event_lock = threading.Lock()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="cd1-temperature-monitor",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
 
     def stop(self) -> None:
         self.client.stop()
 
-    @pyqtSlot()
-    def run(self) -> None:
+    def drain(self) -> list[tuple[str, object]]:
+        with self._event_lock:
+            events = list(self._events)
+            self._events.clear()
+        return events
+
+    def _emit(self, kind: str, value: object) -> None:
+        with self._event_lock:
+            self._events.append((kind, value))
+
+    def _run(self) -> None:
         try:
             self.client.run(
-                self.signals.snapshot.emit,
-                self.signals.state.emit,
-                self.signals.error.emit,
+                lambda value: self._emit("snapshot", value),
+                lambda value: self._emit("state", value),
+                lambda value: self._emit("error", value),
             )
         except Exception as exc:
             log_runtime_event(
@@ -171,9 +220,9 @@ class TemperatureMonitorWorker(QRunnable):
                 message=str(exc),
                 traceback=traceback.format_exc(),
             )
-            self.signals.error.emit(exc)
+            self._emit("error", exc)
         finally:
-            self.signals.finished.emit()
+            self._emit("finished", None)
 
 
 def _refresh_style(widget: QWidget) -> None:
@@ -638,10 +687,13 @@ class MainWindow(QMainWindow):
         factory_isolator_source_path: Path | None = None,
         factory_binary_path: Path | None = None,
         factory_config_path: Path | None = None,
+        temperature_tap_source_path: Path | None = None,
+        process_temperature_source_path: Path | None = None,
         settings: QSettings | None = None,
         ecan_package_path: Path | None = None,
         connection_host_override: str = "",
         remote_dir_override: str = "",
+        application_directory: Path | None = None,
     ):
         super().__init__()
         self.archive_path = archive_path
@@ -678,10 +730,18 @@ class MainWindow(QMainWindow):
         # loop also skips hardware ownership settling on the live CD1.
         self.factory_binary_path = factory_binary_path
         self.factory_config_path = factory_config_path
+        self.process_temperature_source_path = (
+            process_temperature_source_path
+            or payload_dir / "cd1_process_memory_temperature.py"
+        )
         self.robot = RobotConnection(
             data_dir / "known_hosts",
             command_snapshot_source_path=(
                 payload_dir / "cd1_raw_command_snapshot.py"
+            ),
+            temperature_tap_source_path=(
+                temperature_tap_source_path
+                or payload_dir / "cd1_temperature_tap.cpp"
             ),
         )
         # Installing code capability does not grant motion authority.  Every
@@ -693,6 +753,7 @@ class MainWindow(QMainWindow):
         self.thread_pool = QThreadPool.globalInstance()
         self.settings = settings or QSettings()
         self.busy_count = 0
+        self._stop_in_progress = False
         self.preflight_ok = False
         self.deployed = False
         self.compatibility_profile: CompatibilityProfile | None = None
@@ -701,15 +762,75 @@ class MainWindow(QMainWindow):
         )
         self.log_sequence = 0
         self.data_dir = data_dir
+        self.application_directory = Path(application_directory or data_dir)
         self._motion_log_path: Path | None = None
-        self.temperature_history_path = data_dir / "joint_feedback_history.csv"
+        stored_temperature_log_dir = self.settings.value(
+            TEMPERATURE_LOG_DIRECTORY_SETTING,
+            "",
+            type=str,
+        )
+        if not self.settings.value(
+            TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+            False,
+            type=bool,
+        ):
+            stored_temperature_log_dir = ""
+        (
+            self.temperature_log_dir,
+            self._temperature_log_directory_ready,
+            self._temperature_log_directory_error,
+        ) = initial_temperature_log_directory(
+            stored_temperature_log_dir,
+            self.application_directory,
+            self.data_dir,
+        )
+        if self._temperature_log_directory_ready:
+            migration_sources = (
+                stored_temperature_log_dir,
+                self.application_directory,
+                LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+                self.data_dir / TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+            )
+            seen_sources: set[Path] = set()
+            for source in migration_sources:
+                source_text = str(source or "").strip().strip('"')
+                if not source_text:
+                    continue
+                source_path = Path(source_text).resolve()
+                if source_path in seen_sources:
+                    continue
+                seen_sources.add(source_path)
+                try:
+                    migrate_temperature_logs(
+                        source_path,
+                        self.temperature_log_dir,
+                    )
+                except OSError:
+                    # A migration failure must never prevent new logs from
+                    # being written.  The verified source remains untouched.
+                    pass
+            self.settings.setValue(
+                TEMPERATURE_LOG_DIRECTORY_SETTING,
+                str(self.temperature_log_dir),
+            )
+        self._temperature_session_log = TemperatureSessionLog(
+            self.temperature_log_dir,
+            log_interval_seconds=5.0,
+        )
         self.temperature_warning_celsius = 65.0
         self._temperature_monitor_enabled = False
         self._temperature_worker: TemperatureMonitorWorker | None = None
         self._temperature_last_error = ""
         self._temperature_error_count = 0
-        self._temperature_last_history_write = 0.0
         self._temperature_history_error_reported = False
+        self._temperature_tracker = JointSessionTracker()
+        self._temperature_telemetry_sequence = 0
+        self._temperature_last_tap_monotonic = 0.0
+        self._temperature_monitor_started_monotonic = 0.0
+        self._temperature_last_sample_monotonic = 0.0
+        self._temperature_feedback_restore_in_progress = False
+        self._temperature_last_restore_attempt_monotonic = 0.0
+        self._temperature_previous_robot_running = False
         self.check_rows: list[CheckRow] = []
         self.leg_buttons: list[QToolButton] = []
         self.joint_buttons: list[QToolButton] = []
@@ -724,10 +845,6 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
         self._build_ui()
-        self.ctrl_c_shortcut = QShortcut(QKeySequence("Ctrl+C"), self)
-        self.ctrl_c_shortcut.setContext(Qt.WindowShortcut)
-        self.ctrl_c_shortcut.activated.connect(self._stop_test)
-        self.ctrl_c_shortcut.setEnabled(False)
         self._load_settings()
         if connection_settings_path is not None:
             self._load_connection_defaults(connection_settings_path)
@@ -735,7 +852,10 @@ class MainWindow(QMainWindow):
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._poll_state)
-        self.poll_timer.start(350)
+        # Runtime7's receive-only preload publishes at 5 Hz. Polling at
+        # 100 ms avoids coalescing two real telemetry samples into one GUI
+        # update while keeping all SSH work outside the main thread.
+        self.poll_timer.start(100)
         self._update_controls()
 
     def _build_ui(self) -> None:
@@ -1043,7 +1163,7 @@ class MainWindow(QMainWindow):
             button.toggled.connect(self._motion_selection_changed)
         self._apply_motion_selection_rules()
 
-        self.deploy_button = QPushButton("重新校验并同步7文件夹")
+        self.deploy_button = QPushButton("重新校验并同步ECAN与7文件夹")
         self.deploy_button.setProperty("role", "primary")
         self.deploy_button.clicked.connect(self._deploy)
         self.deploy_button.setVisible(True)
@@ -1317,22 +1437,23 @@ class MainWindow(QMainWindow):
 
         self.start_gate_label = QLabel()
         self.start_gate_label.setWordWrap(True)
-        layout.addWidget(self.start_gate_label)
+        self.start_gate_label.setVisible(False)
 
         self.limit_status_label = QLabel(
             "限位：默认双向搜索；启动后先等待所选关节的真实反馈。"
         )
         self.limit_status_label.setProperty("muted", True)
         self.limit_status_label.setWordWrap(True)
-        layout.addWidget(self.limit_status_label)
+        self.limit_status_label.setVisible(False)
 
         run_row = QHBoxLayout()
         self.start_button = QPushButton("▶  启动测试")
         self.start_button.setProperty("role", "warning")
         self.start_button.clicked.connect(self._start_test)
-        self.stop_button = QPushButton("■  Ctrl+C 停止")
+        self.stop_button = QPushButton("■  停止测试")
         self.stop_button.setToolTip(
-            "只向启动厂家程序的同一SSH PTY发送真实Ctrl+C字符0x03"
+            "点击后只向启动厂家程序的同一SSH PTY发送真实Ctrl+C字符0x03；"
+            "键盘Ctrl+C保留给日志复制，不会停止测试"
         )
         self.stop_button.setProperty("role", "danger")
         self.stop_button.clicked.connect(self._stop_test)
@@ -1347,11 +1468,7 @@ class MainWindow(QMainWindow):
         return card
 
     def _build_temperature_card(self) -> QFrame:
-        card, layout = self._card(
-            "04  温度和角度检测",
-            "每个关节固定显示3个数据：绝对角度、电机温度、驱动器温度；"
-            "相对角度保存在悬浮说明和本地历史。",
-        )
+        card, layout = self._card("04  温度和角度检测")
         row = QHBoxLayout()
         self.temperature_status_label = QLabel("未启动")
         self.temperature_status_label.setProperty("muted", True)
@@ -1360,11 +1477,29 @@ class MainWindow(QMainWindow):
         self.temperature_monitor_button = QPushButton("启动温度和角度检测")
         self.temperature_monitor_button.clicked.connect(self._toggle_temperature_monitor)
         row.addWidget(self.temperature_monitor_button)
+        self.temperature_history_button = QPushButton("查看历史日志")
+        self.temperature_history_button.clicked.connect(self._show_temperature_history)
+        row.addWidget(self.temperature_history_button)
+        self.temperature_log_directory_button = QPushButton("更改日志目录")
+        self.temperature_log_directory_button.clicked.connect(
+            self._choose_temperature_log_directory
+        )
+        row.addWidget(self.temperature_log_directory_button)
         layout.addLayout(row)
+
+        self.temperature_log_directory_label = QLabel()
+        self.temperature_log_directory_label.setWordWrap(False)
+        self.temperature_log_directory_label.setTextInteractionFlags(
+            Qt.TextSelectableByMouse
+        )
+        self.temperature_log_directory_label.setVisible(False)
+        self._refresh_temperature_log_directory_label()
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(7)
-        grid.setVerticalSpacing(5)
+        grid.setVerticalSpacing(1)
+        for column in range(4):
+            grid.setColumnStretch(column, 1)
         self.temperature_labels: dict[tuple[int, int], QLabel] = {}
         for leg in range(1, 5):
             for joint in range(1, 5):
@@ -1374,8 +1509,8 @@ class MainWindow(QMainWindow):
                 )
                 label.setAlignment(Qt.AlignCenter)
                 label.setProperty("muted", True)
-                label.setMinimumWidth(112)
-                label.setMinimumHeight(40)
+                label.setMinimumWidth(88)
+                label.setMinimumHeight(34)
                 label.setToolTip(
                     "主界面数据：绝对角度、电机温度、驱动器温度\n"
                     "相对本次监测首帧的角度变化会显示在这里。"
@@ -1384,6 +1519,115 @@ class MainWindow(QMainWindow):
                 grid.addWidget(label, leg - 1, joint - 1)
         layout.addLayout(grid)
         return card
+
+    def _refresh_temperature_log_directory_label(self) -> None:
+        if not hasattr(self, "temperature_log_directory_label"):
+            return
+        if self._temperature_log_directory_ready:
+            text = f"日志目录：{self.temperature_log_dir}"
+            tooltip = text
+            self.temperature_log_directory_label.setStyleSheet("")
+        else:
+            detail = self._temperature_log_directory_error or "目录不可写"
+            text = "日志目录不可用，请点击“更改日志目录”"
+            tooltip = f"{self.temperature_log_dir}\n{detail}"
+            self.temperature_log_directory_label.setStyleSheet(
+                "color: #FFBE76; font-weight: 600;"
+            )
+        self.temperature_log_directory_label.setText(text)
+        self.temperature_log_directory_label.setToolTip(tooltip)
+        if hasattr(self, "temperature_log_directory_button"):
+            self.temperature_log_directory_button.setToolTip(tooltip)
+
+    def _choose_temperature_log_directory(
+        self,
+        _checked: bool = False,
+        *,
+        parent: QWidget | None = None,
+    ) -> bool:
+        dialog_parent = parent or self
+        if self._temperature_session_log.is_open:
+            QMessageBox.information(
+                dialog_parent,
+                "当前日志正在记录",
+                "请先断开设备，当前会话保存完成后再更改日志目录。",
+            )
+            return False
+        initial_dir = (
+            self.temperature_log_dir.parent.parent
+            if self.temperature_log_dir.exists()
+            else DEFAULT_TEMPERATURE_LOG_DIRECTORY.parent.parent
+        )
+        selected = choose_folder(
+            dialog_parent,
+            "选择温度和角度日志保存目录",
+            initial_dir,
+        )
+        if not selected:
+            return False
+        directory = temperature_log_directory_for_root(selected)
+        try:
+            directory = ensure_writable_log_directory(directory)
+        except OSError as exc:
+            self._temperature_log_directory_ready = False
+            self._temperature_log_directory_error = str(exc)
+            self._refresh_temperature_log_directory_label()
+            QMessageBox.critical(
+                dialog_parent,
+                "日志目录不可写",
+                f"无法在所选目录创建温度日志：\n{directory}\n\n{exc}",
+            )
+            return False
+        previous_directory = self.temperature_log_dir
+        try:
+            migrated = migrate_temperature_logs(previous_directory, directory)
+            selected_root = Path(selected).resolve()
+            if selected_root != previous_directory.resolve():
+                migrated.extend(
+                    migrate_temperature_logs(selected_root, directory)
+                )
+        except OSError as exc:
+            QMessageBox.critical(
+                dialog_parent,
+                "历史日志迁移失败",
+                "新目录可以写入，但旧历史尚未完整迁移，因此保存目录未改变。\n\n"
+                f"原目录：{previous_directory}\n"
+                f"新目录：{directory}\n\n{exc}",
+            )
+            return False
+        self.temperature_log_dir = directory
+        self._temperature_log_directory_ready = True
+        self._temperature_log_directory_error = ""
+        self._temperature_session_log = TemperatureSessionLog(
+            directory,
+            log_interval_seconds=5.0,
+        )
+        self.settings.setValue(
+            TEMPERATURE_LOG_DIRECTORY_SETTING,
+            str(directory),
+        )
+        self.settings.setValue(
+            TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+            True,
+        )
+        self.settings.sync()
+        self._refresh_temperature_log_directory_label()
+        self._append_local_log(
+            "温度日志",
+            f"日志目录已更改为：{directory}；已迁移 {len(migrated)} 个历史文件",
+        )
+        return True
+
+    def _prompt_for_required_temperature_log_directory(self) -> None:
+        if self._temperature_log_directory_ready:
+            return
+        QMessageBox.warning(
+            self,
+            "默认D盘日志目录不可用",
+            "默认日志目录无法写入。请先选择一个可写文件夹；"
+            "未选定前不会连接设备，以免漏记温度日志。",
+        )
+        self._choose_temperature_log_directory()
 
     def _toggle_temperature_monitor(self) -> None:
         if self._temperature_monitor_enabled:
@@ -1403,8 +1647,10 @@ class MainWindow(QMainWindow):
         self._temperature_monitor_enabled = True
         self._temperature_error_count = 0
         self._temperature_last_error = ""
+        self._temperature_monitor_started_monotonic = time.monotonic()
+        self._temperature_last_sample_monotonic = 0.0
         self.temperature_monitor_button.setText("停止温度和角度检测")
-        self.temperature_status_label.setText("正在连接10 Hz温度和角度只读反馈…")
+        self.temperature_status_label.setText("正在连接5 Hz温度和角度反馈…")
         args = self._connection_args(accept_host_key=True)
         configured_host = str(args["host"]).strip()
         profile = self.compatibility_profile
@@ -1446,56 +1692,12 @@ class MainWindow(QMainWindow):
             fallback_hosts=fallback_hosts,
             sample_interval=0.2,
             stale_timeout=3.0,
+            process_tap_source_path=self.process_temperature_source_path,
         )
         worker = TemperatureMonitorWorker(client)
-        tracker = JointSessionTracker()
+        self._temperature_tracker.reset()
         self._temperature_worker = worker
-
-        def received(snapshot: JointFeedbackSnapshot) -> None:
-            if (
-                self._temperature_worker is not worker
-                or not self._temperature_monitor_enabled
-            ):
-                return
-            self._temperature_error_count = 0
-            self._temperature_last_error = ""
-            self._apply_temperature_snapshot(tracker.update(snapshot))
-
-        def state_changed(message: str) -> None:
-            if (
-                self._temperature_worker is worker
-                and self._temperature_monitor_enabled
-            ):
-                self.temperature_status_label.setText(message)
-                if message.startswith("等待设备温度反馈"):
-                    self._clear_temperature_labels()
-
-        def failed(exc: Exception) -> None:
-            if (
-                self._temperature_worker is not worker
-                or not self._temperature_monitor_enabled
-            ):
-                return
-            self._temperature_error_count += 1
-            message = str(exc) or exc.__class__.__name__
-            if (
-                message != self._temperature_last_error
-                or self._temperature_error_count in (1, 3, 6)
-            ):
-                self._append_local_log("反馈", message)
-            self._temperature_last_error = message
-
-        def finished() -> None:
-            if self._temperature_worker is worker:
-                self._temperature_worker = None
-            if self._temperature_monitor_enabled and self.robot.connected:
-                self.temperature_status_label.setText("反馈线程已停止，可重新启动")
-
-        worker.signals.snapshot.connect(received)
-        worker.signals.state.connect(state_changed)
-        worker.signals.error.connect(failed)
-        worker.signals.finished.connect(finished)
-        self.thread_pool.start(worker)
+        worker.start()
         self._append_local_log(
             "反馈",
             "温度和角度检测已启动：自动兼容单机/分体节点，"
@@ -1518,6 +1720,7 @@ class MainWindow(QMainWindow):
     def _apply_temperature_snapshot(
         self, snapshot: TrackedJointFeedbackSnapshot
     ) -> None:
+        self._temperature_last_sample_monotonic = time.monotonic()
         threshold = self.temperature_warning_celsius
         observed_temperatures: list[float] = []
         for key, label in self.temperature_labels.items():
@@ -1559,9 +1762,7 @@ class MainWindow(QMainWindow):
         self.temperature_status_label.setText(
             f"{snapshot.control_host} · 温度+角度 16/16 · 5 Hz · {local_time}"
         )
-        if time.monotonic() - self._temperature_last_history_write >= 10.0:
-            self._temperature_last_history_write = time.monotonic()
-            self._append_temperature_history(snapshot)
+        self._append_temperature_history(snapshot)
 
     def _clear_temperature_labels(self) -> None:
         for (leg, joint), label in self.temperature_labels.items():
@@ -1576,15 +1777,79 @@ class MainWindow(QMainWindow):
         self, snapshot: TrackedJointFeedbackSnapshot
     ) -> None:
         try:
-            append_joint_feedback_history(self.temperature_history_path, snapshot)
+            self._temperature_session_log.record_if_due(snapshot)
             self._temperature_history_error_reported = False
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not self._temperature_history_error_reported:
                 self._append_local_log("反馈", f"温度和角度历史写入失败：{exc}")
                 self._temperature_history_error_reported = True
 
+    def _begin_temperature_session_log(self, control_host: str) -> bool:
+        if self._temperature_session_log.is_open:
+            self._end_temperature_session_log("new_connection")
+        try:
+            path = self._temperature_session_log.start(control_host)
+            self._temperature_history_error_reported = False
+            self._append_local_log(
+                "温度日志",
+                f"连接后已自动创建：{path}；5 Hz检测，每5秒记录完整16路。",
+            )
+            return True
+        except OSError as exc:
+            self._temperature_history_error_reported = True
+            self._temperature_log_directory_ready = False
+            self._temperature_log_directory_error = str(exc)
+            self._refresh_temperature_log_directory_label()
+            self._append_local_log("温度日志", f"会话日志创建失败：{exc}")
+            try:
+                self.robot.disconnect()
+            except Exception as disconnect_exc:
+                self._append_local_log(
+                    "温度日志",
+                    f"日志失败后的自动断开也失败：{disconnect_exc}",
+                )
+            self.deployed = False
+            self.preflight_ok = False
+            self._update_controls()
+            QMessageBox.critical(
+                self,
+                "无法创建温度日志",
+                "连接已自动断开，避免出现未记录的检测会话。\n\n"
+                f"当前目录：{self.temperature_log_dir}\n{exc}\n\n"
+                "请选择新的日志目录后重新连接。",
+            )
+            return False
+
+    def _end_temperature_session_log(self, reason: str) -> None:
+        if not self._temperature_session_log.is_open:
+            return
+        path = self._temperature_session_log.path
+        try:
+            self._temperature_session_log.close(reason)
+            self._append_local_log(
+                "温度日志",
+                f"会话日志已保存：{path}",
+            )
+        except OSError as exc:
+            self._append_local_log("温度日志", f"会话日志收尾失败：{exc}")
+
+    def _show_temperature_history(self) -> None:
+        def choose_directory(parent: QWidget) -> Path | None:
+            if self._choose_temperature_log_directory(parent=parent):
+                return self.temperature_log_dir
+            return None
+
+        dialog = TemperatureLogViewerDialog(
+            self.temperature_log_dir,
+            self,
+            warning_threshold_celsius=self.temperature_warning_celsius,
+            choose_directory=choose_directory,
+        )
+        dialog.showMaximized()
+        dialog.exec_()
+
     def _build_log_card(self) -> QFrame:
-        card, layout = self._card("实时日志", "来自 SSH 会话的 UTF-8 输出；最多保留最近 4000 行。")
+        card, layout = self._card("实时日志")
         self.log_view = QTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
@@ -1796,17 +2061,49 @@ class MainWindow(QMainWindow):
         accept_host_key: bool,
         accept_companion_host_key: bool = False,
     ) -> None:
+        if (
+            not self._temperature_log_directory_ready
+            and not self._choose_temperature_log_directory()
+        ):
+            QMessageBox.warning(
+                self,
+                "需要日志目录",
+                "未选择可写日志目录，本次不会连接设备。",
+            )
+            return
         self._reset_test_environment_acknowledgement("new_connection_attempt")
         args = self._connection_args(accept_host_key)
+        sudo_password = self.sudo_edit.text()
 
-        def connect_read_only() -> dict[str, Any]:
+        def connect_and_sync() -> dict[str, Any]:
             connection_args = dict(args)
             result: dict[str, Any] = self.robot.connect(**connection_args)
             if self.runtime_package is None:
                 raise RobotError(self.runtime_package_error or "CD1/7运行包不可用")
+            if self.ecan_package_path is None or not self.ecan_package_path.is_file():
+                raise RobotError(
+                    "找不到ECAN安装包："
+                    + str(self.ecan_package_path or "<未配置>")
+                )
+            # ECAN is idempotent: an installed package with a readable
+            # libecanmaster.so is reused without uploading or reinstalling.
+            # Only an absent/broken runtime stages the supplied DEB in
+            # /home/user and invokes dpkg.  Runtime7 is then hash-synchronised
+            # independently into /home/user/7.
+            result["ecan_result"] = self.robot.ensure_ecan_runtime(
+                self.ecan_package_path,
+                ECAN_REMOTE_UPLOAD_DIR,
+                sudo_password,
+            )
             result["upload_results"] = self.robot.ensure_runtime_directory_uploaded(
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
+            )
+            result["upload_results"].update(
+                self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
+            )
+            result["temperature_feedback_source"] = (
+                self.robot.ensure_temperature_feedback_services(sudo_password)
             )
             result["fast_upload_only"] = True
             result["runtime_dir"] = REMOTE_RUNTIME_DIR
@@ -1823,6 +2120,14 @@ class MainWindow(QMainWindow):
                 )
                 self._save_settings()
                 self.host_edit.setText(str(result["identity_host"]))
+                ecan_result = result.get("ecan_result", {})
+                self._append_local_log("ECAN", _ecan_sync_summary(ecan_result))
+                self._append_local_log(
+                    "温度",
+                    " ".join(
+                        str(result.get("temperature_feedback_source", "")).split()
+                    ),
+                )
                 uploaded = result.get("upload_results", {})
                 self._append_local_log(
                     "上传",
@@ -1837,10 +2142,12 @@ class MainWindow(QMainWindow):
                 self.compatibility_label.setText(
                     "运行包：/home/user/7 已逐文件校验；参数只写/tmp临时副本"
                 )
-                self.temperature_status_label.setText(
-                    "未启动；点击按钮后读取温度和角度"
-                )
                 self._update_controls()
+                if not self._begin_temperature_session_log(
+                    str(result["identity_host"])
+                ):
+                    return
+                self._start_temperature_monitor()
                 return
             self.preflight_ok = False
             self.deployed = result.get("controller_ready") == "1"
@@ -1900,12 +2207,9 @@ class MainWindow(QMainWindow):
                     + result.get("controller_detail", ""),
                 )
             self._update_controls()
-            # Temperature telemetry is opt-in.  Connecting to the robot must
-            # not create a second SSH reader until the operator clicks the
-            # visible combined feedback button.
-            self.temperature_status_label.setText(
-                "未启动；点击“启动温度和角度检测”后开始只读采集"
-            )
+            if not self._begin_temperature_session_log(profile.identity_host):
+                return
+            self._start_temperature_monitor()
 
         def failed(exc: Exception) -> None:
             if isinstance(exc, HostKeyConfirmationRequired):
@@ -1924,17 +2228,25 @@ class MainWindow(QMainWindow):
                         accept_companion_host_key=companion_confirmation,
                     )
                 else:
+                    self._end_temperature_session_log("host_key_rejected")
                     self.robot.disconnect()
                     self.compatibility_profile = None
                     self.deployed = False
                     self._update_controls()
                 return
+            self._stop_temperature_monitor(silent=True)
+            self._end_temperature_session_log("connection_failed")
             self.robot.disconnect()
             self.compatibility_profile = None
             self.deployed = False
             self._show_error(exc)
 
-        self._run_task("正在连接并校验 /home/user/7…", connect_read_only, connected, failed)
+        self._run_task(
+            "正在连接并按需准备ECAN、校验/home/user/7…",
+            connect_and_sync,
+            connected,
+            failed,
+        )
 
     def _disconnect_robot(self) -> None:
         if self.robot.running:
@@ -1942,6 +2254,7 @@ class MainWindow(QMainWindow):
             return
         self._reset_test_environment_acknowledgement("disconnect")
         self._stop_temperature_monitor(silent=True)
+        self._end_temperature_session_log("user_disconnect")
         self.robot.disconnect()
         self.preflight_ok = False
         self.deployed = False
@@ -2020,7 +2333,7 @@ class MainWindow(QMainWindow):
         if not self.robot.connected:
             QMessageBox.warning(self, "尚未连接", "请先连接 CD1。")
             return
-        remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
         if self.runtime_package is None:
             QMessageBox.critical(
                 self, "CD1运行包不可用", self.runtime_package_error
@@ -2031,67 +2344,60 @@ class MainWindow(QMainWindow):
             local_dir=str(self.runtime_package.directory),
             remote_dir=REMOTE_RUNTIME_DIR,
         )
-        self._append_local_log("操作", "正在逐文件校验并同步 /home/user/7…")
+        if self.ecan_package_path is None or not self.ecan_package_path.is_file():
+            QMessageBox.critical(
+                self,
+                "ECAN安装包不可用",
+                "找不到ECAN安装包：" + str(self.ecan_package_path or "<未配置>"),
+            )
+            return
+        self._append_local_log(
+            "操作",
+            "正在按需校验ECAN安装状态，并逐文件同步/home/user/7…",
+        )
 
-        def deploy_m20s() -> dict[str, str]:
-            return self.robot.ensure_runtime_directory_uploaded(
+        def deploy_packages() -> dict[str, Any]:
+            ecan_result = self.robot.ensure_ecan_runtime(
+                self.ecan_package_path,
+                ECAN_REMOTE_UPLOAD_DIR,
+                sudo_password,
+            )
+            runtime_result = self.robot.ensure_runtime_directory_uploaded(
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
             )
+            runtime_result.update(
+                self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
+            )
+            return {"ecan": ecan_result, "runtime": runtime_result}
 
-        def deployed_m20s(result: dict[str, str]) -> None:
+        def deployed_packages(result: dict[str, Any]) -> None:
             self.deployed = True
+            ecan_result = result["ecan"]
+            runtime_result = result["runtime"]
             log_runtime_event(
                 "cd1.runtime7.sync_completed",
                 remote_dir=REMOTE_RUNTIME_DIR,
-                results=result,
+                ecan=ecan_result,
+                results=runtime_result,
+            )
+            self._append_local_log(
+                "ECAN",
+                _ecan_sync_summary(ecan_result),
             )
             self._append_local_log(
                 "上传",
                 "/home/user/7 已就绪："
-                + ", ".join(f"{name}={state}" for name, state in result.items()),
-            )
-            self._update_controls()
-
-        self._run_task("正在同步 /home/user/7…", deploy_m20s, deployed_m20s)
-        return
-
-        def verify_read_only() -> dict[str, Any]:
-            deployment = self.robot.deploy(self.archive_path, remote_dir, {})
-            profile = self.robot.detect_compatibility(
-                self.pc_network_profile,
-                remote_dir,
-            )
-            paths = write_profile_bundle(
-                profile,
-                self.data_dir / "compatibility",
-            )
-            if not profile.motion_allowed:
-                raise RobotError(
-                    "CompatibilityProfile未选出安全发送路线：" + profile.block_reason
-                )
-            controller = self.robot.select_existing_factory_controller(remote_dir)
-            return {
-                "profile": profile,
-                "paths": paths,
-                "controller": controller,
-                "deployment": deployment,
-            }
-
-        def complete(payload: dict[str, Any]) -> None:
-            self.compatibility_profile = payload["profile"]
-            self.deployed = True
-            result = payload["controller"]
-            self._append_local_log(
-                "核验",
-                f"厂家包已上传并解压：{result['remote_dir']}；依赖核验通过",
+                + ", ".join(
+                    f"{name}={state}" for name, state in runtime_result.items()
+                ),
             )
             self._update_controls()
 
         self._run_task(
-            "正在只读复核…",
-            verify_read_only,
-            complete,
+            "正在校验并同步ECAN与/home/user/7…",
+            deploy_packages,
+            deployed_packages,
         )
 
     def _start_test(self) -> None:
@@ -2101,6 +2407,7 @@ class MainWindow(QMainWindow):
         legs = self._selected_legs()
         joints = self._selected_joints()
         remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
         params = self._parameters()
         try:
             self._begin_local_motion_log(legs, joints, params)
@@ -2140,10 +2447,11 @@ class MainWindow(QMainWindow):
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
             )
+            self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
             self.robot.start_vendor_motion(
                 remote_dir,
                 legs,
-                self.sudo_edit.text(),
+                sudo_password,
                 vendor_parameters=params,
                 joints=joints,
             )
@@ -2283,7 +2591,7 @@ class MainWindow(QMainWindow):
                 limit_plan=limit_plan,
                 wheel_plan=wheel_plan,
                 parameters=params,
-                sudo_password=self.sudo_edit.text(),
+                sudo_password=sudo_password,
                 trace=trace,
             )
             return profile
@@ -2300,12 +2608,25 @@ class MainWindow(QMainWindow):
         )
 
     def _stop_test(self) -> None:
+        if self._stop_in_progress:
+            return
+        remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
+        self._stop_in_progress = True
+
+        def stop_complete(_: str) -> None:
+            self._stop_in_progress = False
+            self._update_controls()
+
+        def stop_failed(exc: Exception) -> None:
+            self._stop_in_progress = False
+            self._show_error(exc)
+
         self._run_task(
             "正在向当前厂家终端发送 Ctrl+C…",
-            lambda: self.robot.stop_vendor_motion(
-                self.remote_dir_edit.text(), self.sudo_edit.text()
-            ),
-            lambda _: self._update_controls(),
+            lambda: self.robot.stop_vendor_motion(remote_dir, sudo_password),
+            stop_complete,
+            stop_failed,
         )
 
     def _restore_services(self) -> None:
@@ -2319,9 +2640,10 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.Yes:
             return
+        sudo_password = self.sudo_edit.text()
         self._run_task(
             "正在恢复服务…",
-            lambda: self.robot.restore_services(self.sudo_edit.text()),
+            lambda: self.robot.restore_services(sudo_password),
             lambda output: QMessageBox.information(self, "服务已恢复", str(output)),
         )
 
@@ -2381,6 +2703,27 @@ class MainWindow(QMainWindow):
             self._motion_log_path = None
 
     def _poll_state(self) -> None:
+        self._drain_temperature_worker()
+        telemetry_sequence, telemetry_lines = self.robot.telemetry_after(
+            self._temperature_telemetry_sequence
+        )
+        self._temperature_telemetry_sequence = telemetry_sequence
+        if self._temperature_monitor_enabled:
+            for line in telemetry_lines:
+                try:
+                    snapshot = parse_temperature_tap_line(
+                        line,
+                        self.robot.host_label or self.host_edit.text().strip(),
+                        telemetry_sequence,
+                    )
+                    self._temperature_last_tap_monotonic = time.monotonic()
+                    self._apply_temperature_snapshot(
+                        self._temperature_tracker.update(snapshot)
+                    )
+                except Exception as exc:
+                    self._append_local_log(
+                        "反馈", f"进程内温度反馈校验失败：{exc}"
+                    )
         sequence, lines = self.robot.logs_after(self.log_sequence)
         self.log_sequence = sequence
         for line in lines:
@@ -2390,7 +2733,116 @@ class MainWindow(QMainWindow):
         if lines:
             bar = self.log_view.verticalScrollBar()
             bar.setValue(bar.maximum())
+        self._maintain_temperature_feedback_source()
         self._update_controls()
+
+    def _maintain_temperature_feedback_source(self) -> None:
+        """Restore the standard producer whenever vendor feedback is absent."""
+        running = self.robot.running
+        motion_just_ended = self._temperature_previous_robot_running and not running
+        self._temperature_previous_robot_running = running
+        if (
+            running
+            or not self.robot.connected
+            or not self._temperature_monitor_enabled
+            or self.busy_count > 0
+            or self._temperature_feedback_restore_in_progress
+        ):
+            return
+        now = time.monotonic()
+        last_feedback = (
+            self._temperature_last_sample_monotonic
+            or self._temperature_monitor_started_monotonic
+        )
+        feedback_stale = last_feedback > 0.0 and now - last_feedback >= 6.0
+        if not motion_just_ended and not feedback_stale:
+            return
+        if now - self._temperature_last_restore_attempt_monotonic < 8.0:
+            return
+        self._temperature_last_restore_attempt_monotonic = now
+        self._temperature_feedback_restore_in_progress = True
+        self.busy_count += 1
+        self.status_pill.set_state("busy", "正在恢复实时温度反馈…")
+        self._update_controls()
+        sudo_password = self.sudo_edit.text()
+        worker = Worker(
+            lambda: self.robot.ensure_temperature_feedback_services(
+                sudo_password
+            )
+        )
+
+        def restored(output: str) -> None:
+            compact = " ".join(str(output).split())
+            self._append_local_log(
+                "温度",
+                "厂家反馈结束后已恢复标准反馈服务：" + compact,
+            )
+
+        def failed(exc: Exception) -> None:
+            self._append_local_log(
+                "温度",
+                "自动恢复标准反馈失败，将继续重试兼容路径：" + str(exc),
+            )
+
+        def finished() -> None:
+            self._temperature_feedback_restore_in_progress = False
+            self.busy_count = max(0, self.busy_count - 1)
+            self._update_controls()
+
+        worker.signals.result.connect(restored)
+        worker.signals.error.connect(failed)
+        worker.signals.finished.connect(finished)
+        self.thread_pool.start(worker)
+
+    def _drain_temperature_worker(self) -> None:
+        worker = self._temperature_worker
+        if worker is None:
+            return
+        for kind, value in worker.drain():
+            if kind == "snapshot":
+                if not self._temperature_monitor_enabled:
+                    continue
+                snapshot = value
+                if not isinstance(snapshot, JointFeedbackSnapshot):
+                    continue
+                self._temperature_error_count = 0
+                self._temperature_last_error = ""
+                if time.monotonic() - self._temperature_last_tap_monotonic < 1.0:
+                    continue
+                try:
+                    self._apply_temperature_snapshot(
+                        self._temperature_tracker.update(snapshot)
+                    )
+                except Exception as exc:
+                    self._append_local_log("反馈", f"温度反馈应用失败：{exc}")
+            elif kind == "state":
+                if not self._temperature_monitor_enabled:
+                    continue
+                message = str(value)
+                self.temperature_status_label.setText(message)
+                if (
+                    message.startswith("等待")
+                    and time.monotonic() - self._temperature_last_tap_monotonic
+                    >= 1.0
+                ):
+                    self._clear_temperature_labels()
+            elif kind == "error":
+                if not self._temperature_monitor_enabled:
+                    continue
+                exc = value
+                self._temperature_error_count += 1
+                message = str(exc) or exc.__class__.__name__
+                if (
+                    message != self._temperature_last_error
+                    or self._temperature_error_count in (1, 3, 6)
+                ):
+                    self._append_local_log("反馈", message)
+                self._temperature_last_error = message
+            elif kind == "finished":
+                if self._temperature_worker is worker:
+                    self._temperature_worker = None
+                if self._temperature_monitor_enabled and self.robot.connected:
+                    self.temperature_status_label.setText("反馈线程已停止，可重新启动")
 
     def _update_limit_status_from_log(self, line: str) -> None:
         """Surface only verified limit-search milestones on the main page."""
@@ -2474,19 +2926,25 @@ class MainWindow(QMainWindow):
             and not busy
         )
         self.deploy_button.setToolTip(
-            "按SHA256比较电脑CD1/7与机器人/home/user/7，仅上传缺失或变化文件"
+            "按需检查ECAN并将缺失DEB上传到/home/user；同时按SHA256同步电脑CD1/7到/home/user/7"
         )
         self.start_button.setToolTip(
             "从/home/user/7创建临时副本，运行后只允许真实Ctrl+C停止"
             if motion_supported
             else gate_text
         )
-        # Stop remains available while the startup worker waits for the 5 s
-        # countdown; it is the GUI equivalent of Ctrl+C.
-        self.stop_button.setEnabled(connected and running)
-        self.ctrl_c_shortcut.setEnabled(connected and running)
+        # Keep one explicit stop path available while the startup worker waits
+        # for the countdown, but disable it after the first request so two
+        # callbacks cannot race on the same PTY.
+        self.stop_button.setEnabled(
+            connected and running and not self._stop_in_progress
+        )
         self.restore_button.setEnabled(connected and not running and not busy)
         self.temperature_monitor_button.setEnabled(True)
+        self.temperature_history_button.setEnabled(True)
+        self.temperature_log_directory_button.setEnabled(
+            not self._temperature_session_log.is_open and not busy
+        )
         selectors_enabled = not running and not busy
         for button in self.leg_buttons:
             button.setEnabled(selectors_enabled)
@@ -2529,6 +2987,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._stop_temperature_monitor(silent=True)
+        self._end_temperature_session_log("application_close")
         self._save_settings()
         self.robot.disconnect()
         event.accept()

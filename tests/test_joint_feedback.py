@@ -11,6 +11,7 @@ from controller.joint_feedback import (
     parse_joint_feedback_cdr_payload,
     parse_joint_feedback_rtps_packet,
     parse_raw_joint_feedback_frame,
+    parse_temperature_tap_line,
 )
 from tools.live_joint_feedback import (
     StreamStatistics,
@@ -99,6 +100,35 @@ def raw_frame() -> bytes:
 
 
 class JointFeedbackParsingTests(unittest.TestCase):
+    def test_temperature_tap_accepts_complete_zero_status_joint(self) -> None:
+        fields = []
+        for index in range(16):
+            leg, joint = index // 4 + 1, index % 4 + 1
+            status = 0 if index == 5 else 1
+            fields.append(
+                f"L{leg}J{joint}="
+                f"{index / 10:.1f},0,0,{30 + index / 10:.1f},"
+                f"{40 + index / 10:.1f},{status},{100 + index}"
+            )
+        snapshot = parse_temperature_tap_line(
+            "CD1_TEMPERATURE_V1 source_ns=123456789 " + " ".join(fields),
+            "10.21.33.103",
+            7,
+        )
+        self.assertEqual(len(snapshot.joints), 16)
+        self.assertFalse(snapshot.all_status_ok)
+        self.assertEqual(snapshot.joints[(2, 2)].status_word, 0)
+        self.assertEqual(snapshot.joints[(2, 2)].velocity_rad_s, 0.0)
+        self.assertEqual(snapshot.source_timestamp_ns, 123456789)
+
+    def test_temperature_tap_rejects_partial_or_implausible_data(self) -> None:
+        with self.assertRaises(JointFeedbackReadError):
+            parse_temperature_tap_line(
+                "CD1_TEMPERATURE_V1 source_ns=1 L1J1=0,0,0,30,40,1,1",
+                "host",
+                1,
+            )
+
     def test_cdr_preserves_all_reported_joint_fields_exactly(self) -> None:
         snapshot = parse_joint_feedback_cdr_payload(
             cdr_payload(),

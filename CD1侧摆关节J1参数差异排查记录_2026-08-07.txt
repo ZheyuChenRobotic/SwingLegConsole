@@ -1,0 +1,96 @@
+CD1 侧摆关节 J1 参数差异排查记录
+日期：2026-08-07
+
+一、问题现象
+
+使用电脑端摆腿关节测试程序测试侧摆关节 J1（HipX）时，曾出现关节不能正常往复、运动到一段位置后基本不动的情况；直接在 MobaXterm 中运行厂家程序时往复运动正常。
+
+二、最终结论
+
+问题不是主循环超时，也不是本次 Ctrl+C 急停修改造成的。根因是电脑上同时存在两份程序，旧版程序使用的 J1 轨迹参数与 MobaXterm 正常运行时的参数不一致。
+
+异常时启动的是旧版程序：
+C:\Users\01-05-0322\Desktop\关节M20S\SwingLegConsole_CD1_20260804
+
+恢复正常时启动的是当前 Runtime7 程序：
+C:\Users\01-05-0322\Desktop\CD1\SwingLegConsole_CD1
+
+当前 Runtime7 从以下目录读取用户提供的运行包：
+C:\Users\01-05-0322\Desktop\CD1\7
+
+机器人端运行源目录为：
+/home/user/7
+
+三、关键参数差异
+
+旧版 GUI 实际使用的 J1 参数：
+amplitude0=0.7
+offset0=1.69
+phase0=0.0
+
+旧版目标范围：
+[offset0-amplitude0, offset0+amplitude0] = [0.99, 2.39] rad
+
+MobaXterm 正常运行及 Runtime7 当前使用的 J1 参数：
+amplitude0=1.3
+offset0=0.5
+phase0=0.0
+
+正确目标范围：
+[offset0-amplitude0, offset0+amplitude0] = [-0.8, 1.8] rad
+
+当前 Runtime7 使用的其他相关参数：
+kp_hipx=80.0
+kd_hipx=40.0
+kp_foot=50.0
+kd_foot=5.0
+swing_frequency=0.2
+
+四、日志证据
+
+旧版异常日志目录：
+C:\Users\01-05-0322\AppData\Local\SwingLegRobotTools\SwingLegConsoleCD1_20260804\logs
+
+旧版 2026-08-07 11:33 至 11:35 的多次运行日志均显示：
+amplitude0=0.7
+offset0=1.69
+
+腿1 J1 运行时，反馈位置曾停留在约 1.23 rad，速度接近 0，扭矩最高约 9.1 Nm；程序主循环仍在继续，说明不是主循环停止，而是错误的目标中心和范围使关节进入高负载/接近机械行程的位置，无法正常完成目标往复。
+
+Runtime7 正常运行日志：
+C:\Users\01-05-0322\AppData\Local\SwingLegRobotTools\SwingLegConsoleCD1_Runtime7\logs\cd1-runtime7-20260807-114337.log
+
+该日志确认实际下发：
+amplitude0=1.3
+offset0=0.5
+phase0=0.0
+kp_hipx=80.0
+kd_hipx=40.0
+swing_frequency=0.2
+
+本轮由用户观察确认侧摆 J1 已能够正常往复。
+
+五、处理结果
+
+1. 已确认当前 Runtime7 的参数与 MobaXterm 正常运行配置一致。
+2. 本次排查没有修改代码、运行参数或机器人文件。
+3. 当前恢复正常的原因是启动了正确的 Runtime7 程序，不是参数临时自行恢复。
+4. Runtime7 运行时只修改 /tmp/cd1-runtime7.* 临时副本，不修改 /home/user/7 下的源 INI。
+5. 软件停止仍只向当前厂家运行终端发送真实 Ctrl+C 字符（0x03），不使用 kill、kill -INT 或 pkill 代替。
+
+六、后续使用要求
+
+1. 后续只启动：
+   C:\Users\01-05-0322\Desktop\CD1\SwingLegConsole_CD1
+
+2. 不再启动旧目录：
+   C:\Users\01-05-0322\Desktop\关节M20S\SwingLegConsole_CD1_20260804
+
+3. 每次正式测试前检查运行日志开头的参数快照，J1 必须显示：
+   amplitude0=1.3
+   offset0=0.5
+   phase0=0.0
+
+4. 若再次出现 J1 不往复，先检查实际启动程序路径和日志参数，不要立即判断为主循环崩溃或关节硬件故障。
+
+5. 当前短时运行只能证明参数和运动路径已经恢复正确。若要证明一小时持续运行稳定，仍需用当前 Runtime7 版本完成独立的一小时实机测试，并保存完整运行日志。
