@@ -10,11 +10,22 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import QSettings
-from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QLabel,
+    QMessageBox,
+    QSizePolicy,
+)
 
 from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
 from controller.robot import RobotError
-from ui.main_window import MainWindow, Worker
+from ui.main_window import (
+    JointHardFuseDialog,
+    MainWindow,
+    TemperatureAlarmDialog,
+    Worker,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,6 +96,33 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window.close()
         self.temp_dir.cleanup()
 
+    def test_operator_facing_leg_and_joint_names_are_descriptive(self) -> None:
+        self.assertEqual(
+            [button.text() for button in self.window.leg_buttons],
+            ["左前腿", "右前腿", "左后腿", "右后腿"],
+        )
+        self.assertEqual(
+            [button.text() for button in self.window.joint_buttons],
+            ["侧摆关节", "髋关节", "膝关节", "轮关节"],
+        )
+        self.assertTrue(
+            all(
+                button.sizePolicy().horizontalPolicy() == QSizePolicy.Ignored
+                for button in self.window.leg_buttons + self.window.joint_buttons
+            )
+        )
+        self.assertEqual(
+            self.window.windowTitle(), "CD1 Runtime7 · 关节测试控制台"
+        )
+        title = self.window.findChild(QLabel, "Title")
+        self.assertIsNotNone(title)
+        assert title is not None
+        self.assertEqual(title.text(), "CD1 关节测试工具")
+        self.assertIn(
+            "左前 侧摆",
+            self.window.temperature_labels[(1, 1)].text(),
+        )
+
     def test_single_leg_can_select_one_or_multiple_joints_directly(self) -> None:
         self.assertFalse(self.window.joint_choice_panel.isHidden())
         self.assertEqual(self.window._selected_legs(), [1])
@@ -99,9 +137,47 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(self.window.motion_mode_combo.currentData(), "multi_joint")
         self.assertEqual(self.window._selected_legs(), [1])
         self.assertEqual(self.window._selected_joints(), [1, 3, 4])
-        self.assertIn("腿1", self.window.motion_summary.text())
-        self.assertIn("关节3", self.window.motion_summary.text())
+        self.assertIn("左前腿", self.window.motion_summary.text())
+        self.assertIn("膝关节", self.window.motion_summary.text())
         self.assertFalse(self.window._has_unsupported_joint_selection())
+
+    def test_j2_and_j3_remain_independent_user_selections(self) -> None:
+        self.window.joint_buttons[1].click()
+        self.app.processEvents()
+
+        self.assertEqual(self.window._selected_joints(), [2])
+        self.assertFalse(self.window.joint_buttons[2].isChecked())
+
+        self.window.joint_buttons[2].click()
+        self.app.processEvents()
+        self.assertEqual(self.window._selected_joints(), [2, 3])
+
+    def test_ctrl_c_is_reserved_for_copy_and_stop_is_single_flight(self) -> None:
+        self.assertFalse(hasattr(self.window, "ctrl_c_shortcut"))
+        self.assertEqual(self.window.stop_button.text(), "■  停止测试")
+        self.window.remote_dir_edit.setText("/home/user/first")
+        self.window.sudo_edit.setText("captured-password")
+
+        with patch.object(self.window, "_run_task") as run_task:
+            self.window._stop_test()
+            self.window.remote_dir_edit.setText("/home/user/changed")
+            self.window.sudo_edit.setText("changed-password")
+            self.window._stop_test()
+
+        run_task.assert_called_once()
+        stop_call = run_task.call_args.args[1]
+        stop_complete = run_task.call_args.args[2]
+        with patch.object(
+            self.window.robot,
+            "stop_vendor_motion",
+            return_value="VENDOR_CTRL_C_ACKNOWLEDGED",
+        ) as stop_vendor:
+            self.assertEqual(stop_call(), "VENDOR_CTRL_C_ACKNOWLEDGED")
+        stop_vendor.assert_called_once_with(
+            "/home/user/first", "captured-password"
+        )
+        stop_complete("VENDOR_CTRL_C_ACKNOWLEDGED")
+        self.assertFalse(self.window._stop_in_progress)
 
     def test_fixture_defaults_locked_and_explicit_mode_is_visible(self) -> None:
         self.assertEqual(self.default_test_environment, "unconfirmed")
@@ -151,6 +227,59 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.assertIn("unconfirmed", self.window._motion_block_reason())
 
+    def test_hard_fuse_defaults_to_all_sixteen_available_and_is_not_saved(self) -> None:
+        self.assertEqual(self.window._hard_fused_joints, set())
+        self.assertIn("16/16关节可用", self.window.hard_fuse_summary.text())
+
+        self.window._hard_fused_joints = {(2, 3), (4, 1)}
+        self.window._save_settings()
+        self.assertFalse(
+            any("fuse" in key.lower() for key in self.window.settings.allKeys())
+        )
+
+    def test_hard_fuse_dialog_exposes_sixteen_independent_axes(self) -> None:
+        dialog = JointHardFuseDialog({(2, 3)}, self.window)
+        self.assertEqual(len(dialog.joint_buttons), 16)
+        self.assertTrue(dialog.joint_buttons[(2, 3)].isChecked())
+        self.assertIn("右前 膝", dialog.joint_buttons[(2, 3)].text())
+        self.assertIn(
+            "右前腿 膝关节", dialog.joint_buttons[(2, 3)].toolTip()
+        )
+        self.assertFalse(dialog.joint_buttons[(1, 1)].isChecked())
+        dialog.joint_buttons[(1, 1)].click()
+        self.assertEqual(dialog.fused_joints(), {(1, 1), (2, 3)})
+        dialog.deleteLater()
+
+    def test_disconnect_clears_the_non_persistent_hard_fuse_set(self) -> None:
+        self.window._hard_fused_joints = {(2, 3)}
+        self.window._refresh_hard_fuse_summary()
+        self.window._disconnect_robot()
+        self.assertEqual(self.window._hard_fused_joints, set())
+        self.assertIn("16/16关节可用", self.window.hard_fuse_summary.text())
+
+    def test_unexpected_transport_loss_also_clears_hard_fuses(self) -> None:
+        self.window._hard_fused_joints = {(3, 4)}
+        self.window._last_robot_connected = True
+        self.assertFalse(self.window.robot.connected)
+        self.window._poll_state()
+        self.assertEqual(self.window._hard_fused_joints, set())
+        self.assertFalse(self.window._last_robot_connected)
+
+    def test_all_requested_axes_hard_fused_blocks_start(self) -> None:
+        self.window.leg_buttons[0].setChecked(True)
+        self.window.joint_buttons[0].setChecked(True)
+        self.window._hard_fused_joints = {(1, 1)}
+        self.assertIn("全部处于硬熔断", self.window._motion_block_reason())
+
+    def test_motion_summary_reports_fifteen_effective_axes(self) -> None:
+        for button in self.window.leg_buttons + self.window.joint_buttons:
+            button.setChecked(True)
+        self.window._hard_fused_joints = {(2, 3)}
+        self.window._refresh_motion_summary()
+        self.assertIn("硬熔断覆盖1路", self.window.motion_summary.text())
+        self.assertIn("实际运行15路", self.window.motion_summary.text())
+        self.assertIn("右前腿 膝关节", self.window.motion_summary.text())
+
     def test_fixture_acknowledgement_is_scoped_to_the_exact_axis_selection(self) -> None:
         self.assertEqual(
             self.window.test_environment_combo.currentData(),
@@ -177,6 +306,19 @@ class MotionSelectionUiTests(unittest.TestCase):
             warning.assert_called_once()
         finally:
             self.window.busy_count = 0
+
+    def test_temperature_session_log_is_created_and_closed_with_connection_lifecycle(self) -> None:
+        self.window._begin_temperature_session_log("10.21.33.103")
+        path = self.window._temperature_session_log.path
+        assert path is not None
+        self.assertTrue(path.is_file())
+        self.assertTrue(self.window._temperature_session_log.is_open)
+        self.assertEqual(self.window.temperature_history_button.text(), "查看历史日志")
+
+        self.window._end_temperature_session_log("test_disconnect")
+        self.assertFalse(self.window._temperature_session_log.is_open)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# close_reason=test_disconnect", text)
 
     def test_second_leg_keeps_explicit_joint_selection_and_never_adds_j4(self) -> None:
         self.window.leg_buttons[1].click()
@@ -260,11 +402,25 @@ class MotionSelectionUiTests(unittest.TestCase):
 
     def test_main_page_shows_limit_and_temperature_status(self) -> None:
         self.assertFalse(self.window.temperature_card.isHidden())
+        self.assertEqual(self.window.temperature_alarm_button.text(), "高温报警 65°C")
+        dialog = TemperatureAlarmDialog(self.window)
+        self.assertEqual(
+            dialog.threshold_spin.minimum(), 50
+        )
+        self.assertEqual(
+            dialog.threshold_spin.maximum(), 120
+        )
+        dialog.restore(49.0, True)
+        self.assertEqual(dialog.threshold_spin.value(), 50)
+        dialog.restore(121.0, True)
+        self.assertEqual(dialog.threshold_spin.value(), 120)
+        self.assertTrue(dialog.auto_stop_check.isChecked())
+        dialog.deleteLater()
         self.assertIn("默认双向", self.window.limit_status_label.text())
         self.window._update_limit_status_from_log(
             "[stderr] LIMIT_CONTACT leg=3 joint=2 hit=1"
         )
-        self.assertIn("腿3 关节2", self.window.limit_status_label.text())
+        self.assertIn("左后腿 髋关节", self.window.limit_status_label.text())
         self.assertIn("第1侧", self.window.limit_status_label.text())
         previous = self.window.limit_status_label.text()
         self.window._update_limit_status_from_log(
@@ -272,21 +428,154 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.assertEqual(self.window.limit_status_label.text(), previous)
 
+    def test_visible_runtime_log_uses_descriptive_axis_names(self) -> None:
+        self.window.robot._append_log(  # type: ignore[attr-defined]
+            "[反馈] 腿2 J3异常；L4J1离线"
+        )
+        self.window._poll_state()
+        visible = self.window.log_view.toPlainText()
+        self.assertIn("右前腿 膝关节异常", visible)
+        self.assertIn("右后腿 侧摆关节离线", visible)
+        self.assertNotIn("腿2 J3", visible)
+
+    def test_temperature_alarm_settings_are_saved_from_the_title_button(self) -> None:
+        dialog = TemperatureAlarmDialog(self.window)
+
+        def edit_and_accept() -> int:
+            dialog.threshold_spin.setValue(120)
+            dialog.auto_stop_check.setChecked(False)
+            return QDialog.Accepted
+
+        with patch(
+            "ui.main_window.TemperatureAlarmDialog", return_value=dialog
+        ), patch.object(dialog, "exec_", side_effect=edit_and_accept):
+            self.window.temperature_alarm_button.click()
+
+        self.assertEqual(self.window.temperature_warning_celsius, 120.0)
+        self.assertFalse(self.window.temperature_alarm_auto_stop)
+        self.assertEqual(self.window.temperature_alarm_button.text(), "高温报警 120°C")
+        self.assertEqual(
+            self.window.settings.value(
+                "temperature_alarm/threshold_celsius", 0.0, type=float
+            ),
+            120.0,
+        )
+        self.assertFalse(
+            self.window.settings.value(
+                "temperature_alarm/auto_stop", True, type=bool
+            )
+        )
+
+    def test_temperature_alarm_marks_joint_red_button_and_stops_only_once(self) -> None:
+        self.window._temperature_monitor_enabled = True
+
+        def telemetry(source_ns: int, motor_temperature: float) -> str:
+            return "CD1_TEMPERATURE_V1 " + f"source_ns={source_ns} " + " ".join(
+                f"L{index // 4 + 1}J{index % 4 + 1}="
+                f"{index / 10},0,0,"
+                f"{motor_temperature if index == 0 else 40.0},41.0,1,{100 + index}"
+                for index in range(16)
+            )
+
+        self.window.robot._running = True  # type: ignore[attr-defined]
+        try:
+            with patch.object(self.window, "_stop_test") as stop_test:
+                self.window.robot._append_telemetry(  # type: ignore[attr-defined]
+                    telemetry(1_000_000_000, 65.0)
+                )
+                self.window._poll_state()
+                self.window.robot._append_telemetry(  # type: ignore[attr-defined]
+                    telemetry(1_200_000_000, 66.0)
+                )
+                self.window._poll_state()
+
+                stop_test.assert_called_once_with()
+                self.assertTrue(self.window._temperature_alarm_active)
+                self.assertEqual(
+                    self.window.temperature_alarm_button.property("role"), "danger"
+                )
+                self.assertIn("66.0°C", self.window.temperature_alarm_button.text())
+                self.assertIn(
+                    "#F3B65A", self.window.temperature_labels[(1, 1)].styleSheet()
+                )
+
+                self.window.robot._append_telemetry(  # type: ignore[attr-defined]
+                    telemetry(1_400_000_000, 64.9)
+                )
+                self.window._poll_state()
+
+            self.assertFalse(self.window._temperature_alarm_active)
+            self.assertEqual(self.window.temperature_alarm_button.property("role"), "")
+            self.assertEqual(self.window.temperature_alarm_button.text(), "高温报警 65°C")
+            self.assertEqual(self.window.temperature_labels[(1, 1)].styleSheet(), "")
+        finally:
+            self.window.robot._running = False  # type: ignore[attr-defined]
+
+    def test_temperature_alarm_can_warn_without_stopping(self) -> None:
+        self.window.temperature_warning_celsius = 70.0
+        self.window.temperature_alarm_auto_stop = False
+        self.window.robot._running = True  # type: ignore[attr-defined]
+        try:
+            with patch.object(self.window, "_stop_test") as stop_test:
+                self.window._update_temperature_alarm(
+                    [70.0] + [40.0] * 31,
+                    ["腿1 J1 电机 70.0°C"],
+                )
+            stop_test.assert_not_called()
+            self.assertTrue(self.window._temperature_alarm_active)
+            self.assertEqual(
+                self.window.temperature_alarm_button.property("role"), "danger"
+            )
+        finally:
+            self.window.robot._running = False  # type: ignore[attr-defined]
+
+    def test_temperature_alarm_remains_single_flight_during_sustained_heat(self) -> None:
+        self.window.robot._running = True  # type: ignore[attr-defined]
+        try:
+            with patch.object(self.window, "_stop_test") as stop_test:
+                for index in range(500):
+                    temperature = 65.0 + (index % 20) / 10.0
+                    self.window._update_temperature_alarm(
+                        [temperature] + [40.0] * 31,
+                        [f"腿1 J1 电机 {temperature:.1f}°C"],
+                    )
+                    if index % 50 == 0:
+                        self.app.processEvents()
+                stop_test.assert_called_once_with()
+                self.assertTrue(self.window._temperature_alarm_active)
+
+                self.window._update_temperature_alarm([64.9] * 32, [])
+
+            self.assertFalse(self.window._temperature_alarm_active)
+            self.assertEqual(self.window.temperature_alarm_button.property("role"), "")
+        finally:
+            self.window.robot._running = False  # type: ignore[attr-defined]
+
+    def test_runtime7_tap_updates_temperature_without_dds(self) -> None:
+        self.window._temperature_monitor_enabled = True
+        line = "CD1_TEMPERATURE_V1 source_ns=123456789 " + " ".join(
+            f"L{index // 4 + 1}J{index % 4 + 1}="
+            f"{index / 10},0,0,{30 + index / 10},"
+            f"{40 + index / 10},{0 if index == 5 else 1},{100 + index}"
+            for index in range(16)
+        )
+        self.window.robot._append_telemetry(line)  # type: ignore[attr-defined]
+        self.window._poll_state()
+        self.assertIn("角 +0.0°", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("电 30.0°C", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("驱 40.0°C", self.window.temperature_labels[(1, 1)].text())
+        self.assertIn("温度+角度 16/16", self.window.temperature_status_label.text())
+
     def test_connected_wifi_entry_uses_profile_companion_for_temperature(self) -> None:
-        class RecordingPool:
-            worker = None
-
-            def start(self, worker) -> None:
-                self.worker = worker
-
-        self.window.thread_pool = RecordingPool()
         self.window.host_edit.setText("10.21.41.1")
         self.window.compatibility_profile = SimpleNamespace(
             identity_canonical_host="10.21.33.103",
             identity_host="10.21.41.1",
             companion_host="10.21.33.106",
         )
-        with patch("ui.main_window.TemperatureStreamClient") as stream:
+        with patch("ui.main_window.TemperatureStreamClient") as stream, patch(
+            "ui.main_window.TemperatureMonitorWorker"
+        ) as worker_type:
             self.window._start_temperature_monitor()
 
         kwargs = stream.call_args.kwargs
@@ -296,7 +585,8 @@ class MotionSelectionUiTests(unittest.TestCase):
             kwargs["fallback_hosts"],
             ("10.21.33.103", "10.21.41.1"),
         )
-        self.assertIsNotNone(self.window.thread_pool.worker)
+        worker_type.assert_called_once_with(stream.return_value)
+        worker_type.return_value.start.assert_called_once_with()
 
     def test_deliverable_has_no_camera_dependency(self) -> None:
         self.assertFalse(hasattr(self.window, "camera_button"))
@@ -593,8 +883,11 @@ class MotionSelectionUiTests(unittest.TestCase):
             self.assertEqual(restored.motion_mode_combo.currentData(), "multi_leg")
             self.assertEqual(restored._selected_legs(), [1, 2, 3])
             self.assertEqual(restored._selected_joints(), [1, 2, 3, 4])
-            self.assertIn("腿1、腿2、腿3", restored.motion_summary.text())
-            self.assertIn("每腿 关节1、关节2、关节3、关节4（轮）", restored.motion_summary.text())
+            self.assertIn("左前腿、右前腿、左后腿", restored.motion_summary.text())
+            self.assertIn(
+                "每腿 侧摆关节、髋关节、膝关节、轮关节",
+                restored.motion_summary.text(),
+            )
         finally:
             restored.close()
 

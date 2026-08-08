@@ -53,15 +53,25 @@ def _exact_process_leaks(
     try:
         checks: list[str] = []
         if capture_pid is not None and capture_interface:
-            checks.append(
-                f"pid={capture_pid}; iface={shlex.quote(capture_interface)}; "
-                "exe=$(readlink \"/proc/$pid/exe\" 2>/dev/null || true); "
-                "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" "
-                "2>/dev/null || true); "
-                "if test \"${exe##*/}\" = tcpdump; then "
-                "case \"$cmd\" in *\"-i $iface\"*\"-w -\"*) "
-                "printf 'capture:%s\\n' \"$cmd\";; esac; fi"
-            )
+            if capture_interface == "proc":
+                checks.append(
+                    f"pid={capture_pid}; "
+                    "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" "
+                    "2>/dev/null || true); "
+                    "case \"$cmd\" in "
+                    "*'python3 -u - --duration 86400'*'--startup-timeout 3'*) "
+                    "printf 'process:%s\\n' \"$cmd\";; esac"
+                )
+            else:
+                checks.append(
+                    f"pid={capture_pid}; iface={shlex.quote(capture_interface)}; "
+                    "exe=$(readlink \"/proc/$pid/exe\" 2>/dev/null || true); "
+                    "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" "
+                    "2>/dev/null || true); "
+                    "if test \"${exe##*/}\" = tcpdump; then "
+                    "case \"$cmd\" in *\"-i $iface\"*\"-w -\"*) "
+                    "printf 'capture:%s\\n' \"$cmd\";; esac; fi"
+                )
         if trigger_pid is not None:
             checks.append(
                 f"pid={trigger_pid}; "
@@ -103,7 +113,9 @@ def main() -> int:
         parser.error("--seconds must be between 10 and 300")
 
     defaults = load_cd1_connection_defaults()
+    print("UI_STAGE defaults_loaded", flush=True)
     app = QApplication.instance() or QApplication([])
+    print("UI_STAGE qapplication_ready", flush=True)
 
     def report_message(kind: str, _parent, title: str, message: str, *args):
         compact = " ".join(str(message).split())
@@ -144,6 +156,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="swing-leg-temperature-ui-") as directory:
         data_dir = Path(directory)
+        print(f"UI_STAGE creating_window data_dir={data_dir}", flush=True)
         window = MainWindow(
             archive_path=ROOT / "resources" / "swing-leg-test-260603.zip",
             data_dir=data_dir,
@@ -153,6 +166,7 @@ def main() -> int:
                 QSettings.IniFormat,
             ),
         )
+        print("UI_STAGE window_ready", flush=True)
         original_apply = window._apply_temperature_snapshot
 
         def record(snapshot) -> None:
@@ -164,10 +178,18 @@ def main() -> int:
             hottest = max(
                 hottest,
                 max(
-                    max(value.motor_celsius, value.driver_celsius)
+                    max(
+                        value.raw.motor_celsius,
+                        value.raw.driver_celsius,
+                    )
                     for value in snapshot.joints.values()
                 ),
             )
+            if snapshots <= 3 or snapshots % 25 == 0:
+                print(
+                    f"UI_STAGE snapshot count={snapshots} joints={len(snapshot.joints)}",
+                    flush=True,
+                )
             original_apply(snapshot)
 
         window._apply_temperature_snapshot = record
@@ -216,12 +238,22 @@ def main() -> int:
                     flush=True,
                 )
         else:
+            window._begin_temperature_session_log(str(defaults["identity_host"]))
+            print("UI_STAGE session_log_ready", flush=True)
             window._start_temperature_monitor()
+            print("UI_STAGE temperature_worker_started", flush=True)
         started_at = time.monotonic()
         deadline = started_at + args.seconds
         try:
+            last_progress = started_at
             while time.monotonic() < deadline:
                 app.processEvents()
+                if time.monotonic() - last_progress >= 1.0:
+                    last_progress = time.monotonic()
+                    print(
+                        f"UI_STAGE loop samples={snapshots} status={window.temperature_status_label.text()!r}",
+                        flush=True,
+                    )
                 status = window.temperature_status_label.text()
                 if snapshots > 0 and status.startswith("等待设备温度反馈"):
                     feedback_lost = True
@@ -246,7 +278,10 @@ def main() -> int:
                 if client is not None
                 else str(defaults["host"])
             )
+            live_label_text = window.temperature_labels[(1, 1)].text()
             window._stop_temperature_monitor(silent=True)
+            history_path = window._temperature_session_log.path
+            window._end_temperature_session_log("acceptance_complete")
             cleanup_deadline = time.monotonic() + 8.0
             while (
                 window._temperature_worker is not None
@@ -275,10 +310,22 @@ def main() -> int:
                 else max(0, snapshots - 1) / active_seconds
             )
             history_size = (
-                window.temperature_history_path.stat().st_size
-                if window.temperature_history_path.exists()
+                history_path.stat().st_size
+                if history_path is not None and history_path.exists()
                 else 0
             )
+            history_rows = 0
+            if history_path is not None and history_path.exists():
+                history_rows = sum(
+                    1
+                    for line in history_path.read_text(
+                        encoding="utf-8",
+                        errors="replace",
+                    ).splitlines()
+                    if line[:4].isdigit()
+                )
+            label_text = live_label_text
+            label_valid = "°C" in label_text and "--" not in label_text
             print(
                 f"UI_TEMPERATURE_SUMMARY elapsed={elapsed:.2f}s "
                 f"samples={snapshots} active_rate={active_rate:.2f}Hz "
@@ -288,7 +335,8 @@ def main() -> int:
                 f"controller_verified={int(window.deployed)} "
                 f"worker_alive={int(worker_alive)} "
                 f"remote_process_leak={int(bool(leaks))} "
-                f"history_bytes={history_size}",
+                f"history_bytes={history_size} history_rows={history_rows} "
+                f"label_valid={int(label_valid)} label={label_text!r}",
                 flush=True,
             )
             for leak in leaks:
@@ -299,6 +347,8 @@ def main() -> int:
                 and not feedback_lost
                 and not worker_alive
                 and not leaks
+                and history_rows >= 32
+                and label_valid
                 else 3
             )
         finally:

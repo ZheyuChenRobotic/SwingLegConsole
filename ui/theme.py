@@ -141,6 +141,17 @@ QToolButton#SelectionButton:checked {
     background: #63DEC9;
     border-color: #80EBD8;
 }
+QToolButton#HardFuseButton {
+    min-width: 108px;
+    min-height: 48px;
+    background: #0B1220;
+    color: #B9C7DA;
+}
+QToolButton#HardFuseButton:checked {
+    color: #FFF4F5;
+    background: #9F2943;
+    border-color: #FF6078;
+}
 QLabel#SelectionSummary {
     color: #E8F4FF;
     background: #0B1220;

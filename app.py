@@ -12,15 +12,18 @@ from PyQt5.QtWidgets import QApplication
 
 from ui.main_window import MainWindow
 from ui.theme import APP_STYLE
-from controller.connection_defaults import DEFAULT_CONNECTION_SETTINGS_PATH
+from controller.connection_defaults import (
+    BUILTIN_CD1_CONNECTION_DEFAULTS,
+    DEFAULT_CONNECTION_SETTINGS_PATH,
+)
 from controller.runtime_debug import install_runtime_debug, log_runtime_event
 from controller.runtime_package import RuntimePackageError, inspect_runtime_package
 
 
 OFFLINE_SMOKE_TEST_FLAG = "--offline-smoke-test"
 ECAN_PACKAGE_NAME = "ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb"
-CD1_DEFAULT_ROBOT_HOST = "10.21.33.103"
-CD1_DEFAULT_REMOTE_DIR = "/home/user"
+CD1_DEFAULT_ROBOT_HOST = str(BUILTIN_CD1_CONNECTION_DEFAULTS["identity_host"])
+CD1_DEFAULT_REMOTE_DIR = str(BUILTIN_CD1_CONNECTION_DEFAULTS["remote_dir"])
 
 
 def find_ecan_package(base_dir: Path) -> Path:
@@ -35,10 +38,13 @@ def find_ecan_package(base_dir: Path) -> Path:
 
 def find_cd1_runtime_directory(base_dir: Path) -> Path:
     """Locate the operator-owned ``7`` folder without silently using a ZIP."""
+    bundled = base_dir / "7"
+    source_tree = base_dir.parent / "7"
+    executable_sidecar = Path(sys.executable).resolve().parent / "7"
     candidates = (
-        base_dir.parent / "7",
-        base_dir / "7",
-        Path(sys.executable).resolve().parent / "7",
+        (bundled, executable_sidecar, source_tree)
+        if getattr(sys, "frozen", False)
+        else (source_tree, bundled, executable_sidecar)
     )
     for candidate in candidates:
         try:
@@ -85,6 +91,11 @@ def main() -> int:
     app.setFont(QFont("Microsoft YaHei UI", 9))
     app.setStyleSheet(APP_STYLE)
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    application_directory = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
     app.setWindowIcon(QIcon(str(base_dir / "resources" / "app.svg")))
     data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     runtime_debug_ready = install_runtime_debug_safely(data_dir)
@@ -109,6 +120,12 @@ def main() -> int:
         factory_isolator_source_path=base_dir
         / "payload"
         / "cd1_factory_joint_isolator.cpp",
+        temperature_tap_source_path=base_dir
+        / "payload"
+        / "cd1_temperature_tap.cpp",
+        process_temperature_source_path=base_dir
+        / "payload"
+        / "cd1_process_memory_temperature.py",
         ecan_package_path=find_ecan_package(base_dir),
         connection_host_override=os.environ.get(
             "CD1_ROBOT_HOST", CD1_DEFAULT_ROBOT_HOST
@@ -116,9 +133,11 @@ def main() -> int:
         remote_dir_override=os.environ.get(
             "CD1_REMOTE_DIR", CD1_DEFAULT_REMOTE_DIR
         ),
+        application_directory=application_directory,
     )
     window.show()
-    if offline_smoke_test_requested(sys.argv[1:]):
+    offline_smoke = offline_smoke_test_requested(sys.argv[1:])
+    if offline_smoke:
         log_runtime_event(
             "application.offline_smoke_test_armed",
             delay_ms=1500,

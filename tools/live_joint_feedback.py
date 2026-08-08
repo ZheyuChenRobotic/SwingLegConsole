@@ -308,6 +308,9 @@ def main() -> int:
             0.095 if args.rate >= 9.5 else 1.0 / args.rate
         ),
         stale_timeout=3.0,
+        process_tap_source_path=(
+            ROOT / "payload" / "cd1_process_memory_temperature.py"
+        ),
     )
 
     def received(snapshot: JointFeedbackSnapshot) -> None:

@@ -5,6 +5,7 @@ import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 from unittest.mock import MagicMock, patch
 
@@ -14,11 +15,13 @@ from controller.temperature import (
     TemperatureSnapshot,
     TemperatureStreamClient,
     _PcapStreamDecoder,
+    _SnapshotRateLimiter,
     append_temperature_history,
     parse_temperature_capture,
     parse_temperature_cdr_payload,
     parse_temperature_csv_line,
     parse_raw_temperature_frame,
+    parse_process_temperature_line,
     parse_temperature_rtps_packet,
     parse_temperature_snapshot_line,
     read_temperature_snapshot,
@@ -26,6 +29,86 @@ from controller.temperature import (
 
 
 class TemperatureParsingTests(unittest.TestCase):
+    def test_source_timestamp_limiter_keeps_five_hz_when_packets_arrive_in_bursts(self) -> None:
+        limiter = _SnapshotRateLimiter(0.2)
+        emitted = []
+        for index in range(10):
+            snapshot = SimpleNamespace(
+                source_timestamp_ns=1_000_000_000 + index * 100_000_000
+            )
+            if limiter.should_emit(snapshot, arrival=2.0 + index * 0.01):
+                emitted.append(index)
+        self.assertEqual(emitted, [0, 2, 4, 6, 8])
+
+    def test_source_timestamp_limiter_keeps_jittered_five_hz_samples(self) -> None:
+        limiter = _SnapshotRateLimiter(0.2)
+        emitted = []
+        source_ns = 1_000_000_000
+        for index, delta_ns in enumerate(
+            (0, 190_000_000, 205_000_000, 180_000_000, 220_000_000)
+        ):
+            source_ns += delta_ns
+            snapshot = SimpleNamespace(source_timestamp_ns=source_ns)
+            if limiter.should_emit(snapshot, arrival=4.0 + index * 0.03):
+                emitted.append(index)
+        self.assertEqual(emitted, [0, 1, 2, 3, 4])
+
+    def test_arrival_limiter_handles_legacy_snapshot_without_source_timestamp(self) -> None:
+        limiter = _SnapshotRateLimiter(0.2)
+        snapshot = SimpleNamespace()
+        emitted = [
+            arrival
+            for arrival in (0.0, 0.01, 0.02, 0.21, 0.22, 0.41)
+            if limiter.should_emit(snapshot, arrival)
+        ]
+        self.assertEqual(emitted, [0.0, 0.21, 0.41])
+
+    def test_process_memory_line_accepts_all_16_temperatures(self) -> None:
+        fields = []
+        for index in range(16):
+            leg, joint = index // 4 + 1, index % 4 + 1
+            fields.append(
+                f"L{leg}J{joint}=0,0,0,{30 + index / 10:.1f},"
+                f"{40 + index / 10:.1f},0,{index}"
+            )
+        snapshot = parse_process_temperature_line(
+            "CD1_TEMPERATURE_V1 source_ns=123 " + " ".join(fields),
+            "10.21.33.103",
+            4,
+        )
+        self.assertEqual(len(snapshot.joints), 16)
+        self.assertEqual(snapshot.frames, 4)
+        self.assertAlmostEqual(snapshot.joints[(4, 4)].motor_celsius, 31.5)
+        self.assertAlmostEqual(snapshot.joints[(4, 4)].driver_celsius, 41.5)
+
+    def test_process_memory_tap_is_opt_in_and_precedes_network_fallbacks(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+        )
+        self.assertEqual(
+            [(profile.host, profile.mode) for profile in stream._profiles],
+            [
+                ("10.21.33.103", "process"),
+                ("10.21.33.106", "rtps"),
+                ("10.21.33.103", "ecan"),
+            ],
+        )
+
     @staticmethod
     def _csv_line() -> str:
         fields = ["657000", "692", "951342627"]

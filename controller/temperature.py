@@ -130,6 +130,52 @@ def parse_temperature_snapshot_line(
     )
 
 
+def parse_process_temperature_line(
+    line: str,
+    control_host: str,
+    frames: int,
+) -> TemperatureSnapshot:
+    """Parse a checksum-validated frame copied from vendor process memory."""
+    fields = line.strip().split()
+    if len(fields) != 18 or fields[0] != "CD1_TEMPERATURE_V1":
+        raise TemperatureReadError("旧进程温度旁路返回了无法识别的数据")
+    if not fields[1].startswith("source_ns="):
+        raise TemperatureReadError("旧进程温度旁路缺少源时间")
+    joints: dict[tuple[int, int], JointTemperature] = {}
+    for field in fields[2:]:
+        try:
+            name, raw_values = field.split("=", 1)
+            values = raw_values.split(",")
+            match = re.fullmatch(r"L([1-4])J([1-4])", name)
+            if match is None or len(values) != 7:
+                raise ValueError
+            key = (int(match.group(1)), int(match.group(2)))
+            motor = float(values[3])
+            driver = float(values[4])
+        except (ValueError, IndexError) as exc:
+            raise TemperatureReadError("旧进程温度旁路关节字段无效") from exc
+        if key in joints:
+            raise TemperatureReadError("旧进程温度旁路包含重复关节")
+        if not (
+            math.isfinite(motor)
+            and math.isfinite(driver)
+            and _MIN_PLAUSIBLE_CELSIUS <= motor <= _MAX_PLAUSIBLE_CELSIUS
+            and _MIN_PLAUSIBLE_CELSIUS <= driver <= _MAX_PLAUSIBLE_CELSIUS
+        ):
+            raise TemperatureReadError("旧进程温度旁路包含无效温度")
+        joints[key] = JointTemperature(motor, driver)
+    if len(joints) != 16:
+        raise TemperatureReadError(
+            f"旧进程温度旁路不是完整16路（joints={len(joints)}/16）"
+        )
+    return TemperatureSnapshot(
+        captured_at=datetime.now(timezone.utc),
+        control_host=control_host,
+        frames=frames,
+        joints=joints,
+    )
+
+
 def parse_temperature_csv_line(
     line: str,
     control_host: str,
@@ -513,6 +559,49 @@ class _CaptureProfile:
     capture_filter: str
 
 
+class _SnapshotRateLimiter:
+    """Keep a nominal sample rate without dropping network-buffered frames."""
+
+    def __init__(self, sample_interval: float) -> None:
+        self.sample_interval = float(sample_interval)
+        self.last_arrival: float | None = None
+        self.last_source_ns: int | None = None
+
+    def should_emit(self, snapshot: object, arrival: float) -> bool:
+        source_ns = getattr(snapshot, "source_timestamp_ns", None)
+        if isinstance(source_ns, int) and source_ns > 0:
+            elapsed = (
+                None
+                if self.last_source_ns is None
+                else source_ns - self.last_source_ns
+            )
+            emit = (
+                elapsed is None
+                or elapsed <= 0
+                or elapsed
+                >= int(self.sample_interval * 1_000_000_000 * 0.75)
+            )
+            if emit:
+                self.last_source_ns = source_ns
+                self.last_arrival = arrival
+            return emit
+
+        elapsed = (
+            None
+            if self.last_arrival is None
+            else arrival - self.last_arrival
+        )
+        emit = (
+            elapsed is None
+            or elapsed <= 0
+            or elapsed >= self.sample_interval * 0.75
+        )
+        if emit:
+            self.last_arrival = arrival
+            self.last_source_ns = None
+        return emit
+
+
 class TemperatureStreamClient:
     """One bounded-memory, reconnecting SSH stream for all 16 temperatures.
 
@@ -536,6 +625,7 @@ class TemperatureStreamClient:
         fallback_hosts: tuple[str, ...] = (),
         sample_interval: float = 0.2,
         stale_timeout: float = 3.0,
+        process_tap_source_path: Path | None = None,
     ) -> None:
         host = identity_host.strip()
         if not host:
@@ -563,6 +653,21 @@ class TemperatureStreamClient:
         self.known_hosts_path = known_hosts_path
         self.sample_interval = float(sample_interval)
         self.stale_timeout = float(stale_timeout)
+        self._process_tap_source: str | None = None
+        if process_tap_source_path is not None:
+            try:
+                process_source = Path(process_tap_source_path).read_text(
+                    encoding="utf-8"
+                )
+            except OSError as exc:
+                raise TemperatureReadError(
+                    "电脑端旧进程温度兼容脚本不可用"
+                ) from exc
+            if not process_source.startswith("from __future__ import annotations"):
+                raise TemperatureReadError("电脑端旧进程温度兼容脚本格式无效")
+            if len(process_source.encode("utf-8")) > 128 * 1024:
+                raise TemperatureReadError("电脑端旧进程温度兼容脚本过大")
+            self._process_tap_source = process_source
         self._stop_event = threading.Event()
         self._resource_lock = threading.Lock()
         self._client: paramiko.SSHClient | None = None
@@ -590,14 +695,24 @@ class TemperatureStreamClient:
             source_address = ""
         if source_address:
             rtps_filter += f" and src host {source_address}"
-        profiles = [
+        profiles: list[_CaptureProfile] = []
+        if self._process_tap_source is not None and self.source_identity_host:
+            profiles.append(
+                _CaptureProfile(
+                    host=self.source_identity_host,
+                    interface="proc",
+                    mode="process",
+                    capture_filter="",
+                )
+            )
+        profiles.append(
             _CaptureProfile(
                 host=self.host,
                 interface="eth0",
                 mode="rtps",
                 capture_filter=rtps_filter,
             )
-        ]
+        )
         for fallback in fallback_hosts:
             fallback = fallback.strip()
             if not fallback or fallback == self.host:
@@ -653,7 +768,11 @@ class TemperatureStreamClient:
             received_this_attempt = 0
             try:
                 if on_state is not None:
-                    source_label = "DDS数据包" if profile.mode == "rtps" else "ECAN反馈"
+                    source_label = {
+                        "process": "旧进程只读旁路",
+                        "rtps": "DDS数据包",
+                        "ecan": "ECAN反馈",
+                    }.get(profile.mode, profile.mode)
                     on_state(
                         f"正在连接温度反馈（{attempt_host} "
                         f"{source_label}）…"
@@ -690,8 +809,27 @@ class TemperatureStreamClient:
                     on_error(error)
                 if on_state is not None:
                     on_state(f"温度反馈中断，{retry_delay:g} 秒后自动重连")
-                if received_this_attempt == 0 and len(self._profiles) > 1:
-                    profile_index = (profile_index + 1) % len(self._profiles)
+                if len(self._profiles) > 1:
+                    preferred_mode = None
+                    if received_this_attempt > 0 and profile.mode == "rtps":
+                        preferred_mode = "process"
+                    elif received_this_attempt > 0 and profile.mode == "process":
+                        preferred_mode = "rtps"
+                    if preferred_mode is not None:
+                        preferred_index = next(
+                            (
+                                index
+                                for index, candidate in enumerate(self._profiles)
+                                if candidate.mode == preferred_mode
+                            ),
+                            None,
+                        )
+                        if preferred_index is not None:
+                            profile_index = preferred_index
+                        else:
+                            profile_index = (profile_index + 1) % len(self._profiles)
+                    else:
+                        profile_index = (profile_index + 1) % len(self._profiles)
                 if self._stop_event.wait(retry_delay):
                     break
                 retry_delay = min(5.0, retry_delay * 2.0)
@@ -727,6 +865,14 @@ class TemperatureStreamClient:
 
     def _trigger_qos_reliability(self) -> str:
         return "best_effort"
+
+    def _parse_process_line(
+        self,
+        line: str,
+        stream_host: str,
+        frames: int,
+    ) -> TemperatureSnapshot:
+        return parse_process_temperature_line(line, stream_host, frames)
 
     def _stream_once(
         self,
@@ -765,6 +911,14 @@ class TemperatureStreamClient:
         channel.set_combine_stderr(False)
         with self._resource_lock:
             self._channel = channel
+
+        if profile.mode == "process":
+            return self._stream_process_memory(
+                channel,
+                on_snapshot,
+                on_state,
+                stream_host=stream_host,
+            )
 
         # tcpdump is already part of the robot image. It only mirrors existing
         # packets to stdout; decoding, validation and history all stay on the
@@ -823,7 +977,7 @@ class TemperatureStreamClient:
         source_frames = 0
         started_at = time.monotonic()
         last_snapshot_at: float | None = None
-        next_emit_at = 0.0
+        emission_limiter = _SnapshotRateLimiter(self.sample_interval)
         waiting_reported = False
         while not self._stop_event.is_set():
             got_bytes = False
@@ -919,13 +1073,17 @@ class TemperatureStreamClient:
                                     f"{source_label}，16/16）"
                                 )
                             waiting_reported = False
-                        if snapshot_at >= next_emit_at:
+                        # The robot may deliver several already timestamped
+                        # DDS samples in one SSH read. Throttling by their PC
+                        # processing time drops valid 5 Hz points whenever a
+                        # network buffer releases a burst. Prefer the robot's
+                        # monotonic source timestamp when the full-joint
+                        # decoder exposes it; fall back to arrival time for
+                        # legacy temperature-only/raw ECAN snapshots. A small
+                        # tolerance absorbs normal scheduler jitter while a
+                        # 10 Hz producer is still reduced to about 5 Hz.
+                        if emission_limiter.should_emit(snapshot, snapshot_at):
                             received += 1
-                            if next_emit_at <= 0.0:
-                                next_emit_at = snapshot_at + self.sample_interval
-                            else:
-                                while next_emit_at <= snapshot_at:
-                                    next_emit_at += self.sample_interval
                             on_snapshot(snapshot)
 
             now = time.monotonic()
@@ -953,6 +1111,14 @@ class TemperatureStreamClient:
                     "正在尝试兼容路径"
                 )
             if (
+                last_snapshot_at is not None
+                and silence >= max(3.0, self.stale_timeout * 2.0)
+            ):
+                raise TemperatureReadError(
+                    f"{stream_host} 完整16路温度反馈已中断 {silence:.1f} 秒，"
+                    "正在切换实时反馈源"
+                )
+            if (
                 channel.exit_status_ready()
                 and not channel.recv_ready()
                 and not channel.recv_stderr_ready()
@@ -978,6 +1144,128 @@ class TemperatureStreamClient:
                 self._stop_event.wait(0.02)
         return received
 
+    def _stream_process_memory(
+        self,
+        channel: paramiko.Channel,
+        on_snapshot: Callable[[TemperatureSnapshot], None],
+        on_state: Callable[[str], None] | None,
+        *,
+        stream_host: str,
+    ) -> int:
+        source = self._process_tap_source
+        if source is None:
+            raise TemperatureReadError("旧进程温度兼容脚本未配置")
+        sudo_runner = "sudo -S -p ''" if self.sudo_password else "sudo -n"
+        command = (
+            f"exec {sudo_runner} python3 -u - --duration 86400 "
+            f"--interval {self.sample_interval:g} --startup-timeout 3"
+        )
+        channel.exec_command("bash -lc " + shlex.quote(command))
+        stdin_payload = (
+            ((self.sudo_password + "\n") if self.sudo_password else "")
+            + source
+        ).encode("utf-8")
+        channel.sendall(stdin_payload)
+        channel.shutdown_write()
+
+        stdout_pending = bytearray()
+        stderr_pending = bytearray()
+        diagnostics: list[str] = []
+        received = 0
+        started_at = time.monotonic()
+        last_snapshot_at: float | None = None
+        waiting_reported = False
+        while not self._stop_event.is_set():
+            got_bytes = False
+            while channel.recv_stderr_ready():
+                chunk = channel.recv_stderr(4096)
+                if not chunk:
+                    break
+                got_bytes = True
+                stderr_pending.extend(chunk)
+                if len(stderr_pending) > 65536:
+                    del stderr_pending[:-65536]
+                while b"\n" in stderr_pending:
+                    raw_line, _, remainder = stderr_pending.partition(b"\n")
+                    stderr_pending = bytearray(remainder)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    match = re.fullmatch(r"PROCESS_TAP_HELPER_PID=(\d+)", line)
+                    if match is not None:
+                        with self._resource_lock:
+                            self._remote_pid = int(match.group(1))
+                            self._remote_interface = "proc"
+                            self._remote_mode = "process"
+                    elif line:
+                        diagnostics.append(line)
+                        del diagnostics[:-8]
+
+            while channel.recv_ready():
+                chunk = channel.recv(16384)
+                if not chunk:
+                    break
+                got_bytes = True
+                stdout_pending.extend(chunk)
+                if len(stdout_pending) > 262144:
+                    raise TemperatureReadError("旧进程温度旁路输出异常增长")
+                while b"\n" in stdout_pending:
+                    raw_line, _, remainder = stdout_pending.partition(b"\n")
+                    stdout_pending = bytearray(remainder)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if not line.startswith("CD1_TEMPERATURE_V1 "):
+                        diagnostics.append(line)
+                        del diagnostics[:-8]
+                        continue
+                    candidate_frames = received + 1
+                    snapshot = self._parse_process_line(
+                        line,
+                        stream_host,
+                        candidate_frames,
+                    )
+                    received = candidate_frames
+                    last_snapshot_at = time.monotonic()
+                    if waiting_reported or received == 1:
+                        if on_state is not None:
+                            on_state(
+                                f"温度实时反馈已连接（{stream_host} "
+                                "旧进程只读旁路，16/16）"
+                            )
+                        waiting_reported = False
+                    on_snapshot(snapshot)
+
+            now = time.monotonic()
+            silence = (
+                now - started_at
+                if last_snapshot_at is None
+                else now - last_snapshot_at
+            )
+            if silence >= self.stale_timeout and not waiting_reported:
+                if on_state is not None:
+                    on_state("等待旧运动进程的完整16路温度反馈")
+                waiting_reported = True
+            if (
+                last_snapshot_at is not None
+                and silence >= max(3.0, self.stale_timeout * 2.0)
+            ):
+                raise TemperatureReadError(
+                    f"旧进程温度反馈已中断 {silence:.1f} 秒，正在尝试兼容路径"
+                )
+            if (
+                channel.exit_status_ready()
+                and not channel.recv_ready()
+                and not channel.recv_stderr_ready()
+            ):
+                code = channel.recv_exit_status()
+                detail = "；".join(diagnostics[-8:])
+                raise TemperatureReadError(
+                    f"旧进程温度旁路退出，exit={code}"
+                    + (f"：{detail}" if detail else "")
+                )
+            if not got_bytes:
+                self._stop_event.wait(0.02)
+        return received
+
     def _terminate_remote_process(
         self,
         client: paramiko.SSHClient,
@@ -985,26 +1273,41 @@ class TemperatureStreamClient:
         with self._resource_lock:
             remote_pid = self._remote_pid
             remote_interface = self._remote_interface
-        if remote_pid is None or not remote_interface:
+            remote_mode = self._remote_mode
+        if remote_pid is None or not remote_interface or not remote_mode:
             return
         try:
             # Only terminate the exact PID created by this instance, after
             # verifying both its executable and capture arguments. Never use a
             # broad name match or touch another tcpdump session.
-            root_kill = (
-                f"pid={remote_pid}; "
-                f"iface={shlex.quote(remote_interface)}; "
-                "valid_capture() { "
-                "exe=$(readlink \"/proc/$pid/exe\" 2>/dev/null || true); "
-                "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" 2>/dev/null || true); "
-                "test \"${exe##*/}\" = tcpdump || return 1; "
-                "case \"$cmd\" in *\"-i $iface\"*\"-w -\"*) return 0;; esac; "
-                "return 1; }; "
-                "valid_capture && kill -TERM \"$pid\" 2>/dev/null || true; "
-                "i=0; while kill -0 \"$pid\" 2>/dev/null && test $i -lt 20; do "
-                "sleep 0.1; i=$((i+1)); done; "
-                "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true"
-            )
+            if remote_mode == "process":
+                root_kill = (
+                    f"pid={remote_pid}; "
+                    "valid_capture() { "
+                    "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" 2>/dev/null || true); "
+                    "case \"$cmd\" in "
+                    "*\"python3 -u - --duration 86400\"*\"--startup-timeout 3\"*) return 0;; "
+                    "esac; return 1; }; "
+                    "valid_capture && kill -TERM \"$pid\" 2>/dev/null || true; "
+                    "i=0; while kill -0 \"$pid\" 2>/dev/null && test $i -lt 20; do "
+                    "sleep 0.1; i=$((i+1)); done; "
+                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true"
+                )
+            else:
+                root_kill = (
+                    f"pid={remote_pid}; "
+                    f"iface={shlex.quote(remote_interface)}; "
+                    "valid_capture() { "
+                    "exe=$(readlink \"/proc/$pid/exe\" 2>/dev/null || true); "
+                    "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" 2>/dev/null || true); "
+                    "test \"${exe##*/}\" = tcpdump || return 1; "
+                    "case \"$cmd\" in *\"-i $iface\"*\"-w -\"*) return 0;; esac; "
+                    "return 1; }; "
+                    "valid_capture && kill -TERM \"$pid\" 2>/dev/null || true; "
+                    "i=0; while kill -0 \"$pid\" 2>/dev/null && test $i -lt 20; do "
+                    "sleep 0.1; i=$((i+1)); done; "
+                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true"
+                )
             sudo_runner = "sudo -S -p ''" if self.sudo_password else "sudo -n"
             kill_command = (
                 "bash -lc "

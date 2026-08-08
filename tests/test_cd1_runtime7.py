@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from controller.robot import MXX5_DEFAULT_PARAMETERS, RobotConnection
 from controller.runtime_package import (
@@ -11,6 +13,7 @@ from controller.runtime_package import (
     RuntimePackageError,
     inspect_runtime_package,
 )
+from ui.main_window import ECAN_REMOTE_UPLOAD_DIR, MainWindow
 
 
 PACKAGE_DIR = Path(__file__).resolve().parents[2] / "7"
@@ -59,6 +62,157 @@ class _Client:
 
 
 class Runtime7Tests(unittest.TestCase):
+    def test_long_running_transport_enables_ssh_keepalive(self) -> None:
+        source = inspect.getsource(RobotConnection.connect)
+        self.assertIn("transport.set_keepalive(15)", source)
+
+    def test_existing_vendor_temperature_tap_is_read_only_and_pc_owned(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        path = root / "payload" / "cd1_process_memory_temperature.py"
+        source = path.read_text(encoding="utf-8")
+        self.assertIn('os.open(f"/proc/{pid}/mem", os.O_RDONLY)', source)
+        self.assertIn("os.pread", source)
+        self.assertIn("valid_feedback", source)
+        self.assertIn("FEEDBACK_COMMAND = 0x8921", source)
+        self.assertNotIn("sendto(", source)
+        self.assertNotIn("socket(", source)
+        self.assertNotIn("ptrace(", source)
+        self.assertNotIn("subprocess", source)
+        self.assertIn("cd1_process_memory_temperature.py", (
+            root / "build_exe.bat"
+        ).read_text(encoding="utf-8"))
+
+    def test_connect_flow_prepares_ecan_then_syncs_runtime7(self) -> None:
+        source = inspect.getsource(MainWindow._connect_robot)
+        ecan_call = source.index("self.robot.ensure_ecan_runtime(")
+        runtime_call = source.index("self.robot.ensure_runtime_directory_uploaded(")
+        self.assertLess(ecan_call, runtime_call)
+        self.assertIn("ECAN_REMOTE_UPLOAD_DIR", source)
+        self.assertIn('self.sudo_edit.text()', source)
+        self.assertEqual(ECAN_REMOTE_UPLOAD_DIR, "/home/user")
+
+    def test_manual_resync_prepares_ecan_then_syncs_runtime7(self) -> None:
+        source = inspect.getsource(MainWindow._deploy)
+        ecan_call = source.index("self.robot.ensure_ecan_runtime(")
+        runtime_call = source.index("self.robot.ensure_runtime_directory_uploaded(")
+        self.assertLess(ecan_call, runtime_call)
+        self.assertIn("ECAN_REMOTE_UPLOAD_DIR", source)
+        self.assertIn('self.sudo_edit.text()', source)
+        self.assertIn('"ecan": ecan_result', source)
+        self.assertIn('"runtime": runtime_result', source)
+
+    def test_ecan_runtime_reuses_a_complete_installed_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "ecan-master.test.deb"
+            package.write_bytes(b"test-deb")
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            responses = iter(
+                [
+                    (0, ""),
+                    (0, digest + "  remote"),
+                    (0, "installed"),
+                    (0, ""),
+                    (0, "-rw-r--r-- libecanmaster.so"),
+                ]
+            )
+            robot = RobotConnection(Path(temporary) / "known_hosts")
+            robot._run = lambda *args, **kwargs: next(responses)  # type: ignore[method-assign]
+            result = robot.ensure_ecan_runtime(package, "/home/user", "ignored")
+        self.assertEqual(result["status"], "installed")
+        self.assertEqual(result["package"], "reused")
+        self.assertEqual(result["library"], "/opt/robot/lib/libecanmaster.so")
+
+    def test_ecan_deb_is_uploaded_even_when_runtime_is_already_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "ecan-master.test.deb"
+            package.write_bytes(b"test-deb")
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            responses = iter(
+                [
+                    (0, ""),
+                    (1, ""),
+                    (0, digest + "  staged"),
+                    (0, digest + "  final"),
+                    (0, "installed"),
+                    (0, ""),
+                    (0, "-rw-r--r-- libecanmaster.so"),
+                ]
+            )
+            calls: list[str] = []
+            robot = RobotConnection(Path(temporary) / "known_hosts")
+            sftp = _Sftp()
+            robot._client = _Client(sftp)  # type: ignore[assignment]
+
+            def run(command: str, **kwargs: object) -> tuple[int, str]:
+                calls.append(command)
+                return next(responses)
+
+            robot._run = run  # type: ignore[method-assign]
+            result = robot.ensure_ecan_runtime(package, "/home/user", "unused")
+        self.assertEqual(result["status"], "installed")
+        self.assertEqual(result["package"], "uploaded")
+        self.assertEqual(len(sftp.puts), 1)
+        self.assertTrue(
+            sftp.puts[0][1].startswith(
+                "/home/user/ecan-master.test.deb.upload."
+            )
+        )
+        self.assertFalse(any("dpkg -i" in command for command in calls))
+
+    def test_ecan_runtime_uploads_and_installs_only_when_missing(self) -> None:
+        calls: list[tuple[str, dict[str, object]]] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "ecan-master.test.deb"
+            package.write_bytes(b"test-deb")
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            responses = iter(
+                [
+                    (0, ""),
+                    (1, ""),
+                    (0, digest + "  staged"),
+                    (0, digest + "  final"),
+                    (0, ""),
+                    (1, ""),
+                    (0, "dpkg installed"),
+                    (0, "-rw-r--r-- libecanmaster.so"),
+                ]
+            )
+            robot = RobotConnection(Path(temporary) / "known_hosts")
+            sftp = _Sftp()
+            robot._client = _Client(sftp)  # type: ignore[assignment]
+
+            def run(command: str, **kwargs: object) -> tuple[int, str]:
+                calls.append((command, kwargs))
+                return next(responses)
+
+            robot._run = run  # type: ignore[method-assign]
+            result = robot.ensure_ecan_runtime(
+                package,
+                "/home/user",
+                "sudo-secret",
+            )
+        self.assertEqual(result["status"], "installed_now")
+        self.assertEqual(result["package"], "uploaded")
+        self.assertEqual(
+            sftp.puts[0][0],
+            str(package),
+        )
+        self.assertTrue(
+            sftp.puts[0][1].startswith(
+                "/home/user/ecan-master.test.deb.upload."
+            )
+        )
+        self.assertIn(
+            (
+                sftp.puts[0][1],
+                "/home/user/ecan-master.test.deb",
+            ),
+            sftp.renames,
+        )
+        install_calls = [call for call in calls if "dpkg -i" in call[0]]
+        self.assertEqual(len(install_calls), 1)
+        self.assertEqual(install_calls[0][1].get("stdin_text"), "sudo-secret\n")
+
     def test_real_package_defaults_are_read_from_cd1_7(self) -> None:
         package = inspect_runtime_package(PACKAGE_DIR)
         self.assertEqual(package.directory, PACKAGE_DIR.resolve())
@@ -148,6 +302,97 @@ class Runtime7Tests(unittest.TestCase):
         )
         self.assertNotIn("ACTIVE_VENDOR", compatibility_source)
         self.assertNotIn("self._run(", compatibility_source)
+
+    def test_runtime7_tap_reads_feedback_and_hard_fuses_selected_command_slots(self) -> None:
+        start_source = inspect.getsource(RobotConnection.start_vendor_motion)
+        reader_source = inspect.getsource(RobotConnection._read_vendor_output)
+        tap_source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_temperature_tap.cpp"
+        ).read_text(encoding="utf-8")
+        self.assertIn("LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME}", start_source)
+        self.assertIn("self._append_telemetry(line)", reader_source)
+        self.assertIn('extern "C" ssize_t recvfrom(', tap_source)
+        self.assertIn("function(descriptor, buffer, size, flags", tap_source)
+        self.assertIn('extern "C" ssize_t sendto(', tap_source)
+        self.assertIn('std::getenv("CD1_HARD_FUSE_MASK")', tap_source)
+        self.assertIn("unit.velocity = 0.0F", tap_source)
+        self.assertIn("unit.torque = 0.0F", tap_source)
+        self.assertIn("unit.kp = 0", tap_source)
+        self.assertIn("unit.kd = 0", tap_source)
+        self.assertIn("unit.control = 1", tap_source)
+        self.assertIn("CD1_HARD_FUSE_FRAME", tap_source)
+        self.assertIn("CD1_HARD_FUSE_FAIL_CLOSED", tap_source)
+        self.assertIn("CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X}", start_source)
+        self.assertIn("_vendor_hard_fuse_event.wait(12.0)", start_source)
+
+    def test_temperature_telemetry_is_separate_from_operator_logs(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        line = "CD1_TEMPERATURE_V1 source_ns=1 " + " ".join(
+            f"L{index // 4 + 1}J{index % 4 + 1}=0,0,0,30,40,1,0"
+            for index in range(16)
+        )
+        robot._append_telemetry(line)  # type: ignore[attr-defined]
+        sequence, rows = robot.telemetry_after(0)
+        self.assertEqual(sequence, 1)
+        self.assertEqual(rows, [line])
+        self.assertEqual(robot.logs_after(0), (0, []))
+
+    def test_runtime7_reader_accepts_only_the_expected_hard_fuse_frame_mask(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        channel = Mock()
+        channel.recv_ready.side_effect = [True, False]
+        channel.recv.return_value = b"CD1_HARD_FUSE_FRAME mask=0x0040 verified=1\n"
+        channel.recv_stderr_ready.return_value = False
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+        robot._vendor_hard_fuse_expected_mask = 0x0040  # type: ignore[attr-defined]
+        robot._running = True  # type: ignore[attr-defined]
+        robot._run_channel = channel  # type: ignore[assignment]
+
+        robot._read_vendor_output(channel)  # type: ignore[attr-defined]
+
+        self.assertTrue(robot._vendor_hard_fuse_frame_seen)  # type: ignore[attr-defined]
+        self.assertTrue(robot._vendor_hard_fuse_event.is_set())  # type: ignore[attr-defined]
+
+    def test_runtime7_start_carries_one_axis_fuse_to_ini_and_frame_filter(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        channel = Mock()
+        transport = Mock()
+        transport.is_active.return_value = True
+        transport.open_session.return_value = channel
+        client = Mock()
+        client.get_transport.return_value = transport
+        robot._client = client  # type: ignore[assignment]
+        robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+
+        class ImmediateSafetyThread:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+
+            def start(self) -> None:
+                robot._vendor_hard_fuse_frame_seen = True  # type: ignore[attr-defined]
+                robot._vendor_hard_fuse_event.set()  # type: ignore[attr-defined]
+                robot._vendor_startup_event.set()  # type: ignore[attr-defined]
+
+        with patch("controller.robot.threading.Thread", ImmediateSafetyThread):
+            robot.start_vendor_motion(
+                REMOTE_RUNTIME_DIR,
+                [1, 2, 3, 4],
+                "",
+                vendor_parameters={"mxx5_runtime_dir": REMOTE_RUNTIME_DIR},
+                joints=[1, 2, 3, 4],
+                hard_fused_joints=[(2, 3)],
+            )
+
+        command = channel.exec_command.call_args.args[0]
+        self.assertIn("CD1_HARD_FUSE_MASK=0x0040", command)
+        self.assertIn("enable_leg2_knee 0", command)
+        self.assertIn("enable_leg1_knee 1", command)
+        self.assertIn("CD1_HARD_FUSE_READY mask=0x0040", command)
+        self.assertEqual(robot._vendor_hard_fuse_expected_mask, 0x0040)  # type: ignore[attr-defined]
+        robot._running = False  # type: ignore[attr-defined]
 
     def test_directory_sync_stages_hashes_and_sets_safe_modes(self) -> None:
         package = inspect_runtime_package(PACKAGE_DIR)

@@ -4,15 +4,18 @@ import html
 import json
 import math
 import re
+import threading
 import time
 import traceback
+from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from PyQt5.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QCloseEvent, QKeySequence
+from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -26,8 +29,8 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
-    QShortcut,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
@@ -35,9 +38,21 @@ from PyQt5.QtWidgets import (
 )
 
 from controller.connection_defaults import (
+    BUILTIN_CD1_CONNECTION_DEFAULTS,
     ConnectionDefaultsError,
     derive_cd1_aos_control_host,
     load_cd1_connection_defaults,
+)
+from controller.log_directory import (
+    DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+    TEMPERATURE_LOG_DIRECTORY_SETTING,
+    TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+    TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+    ensure_writable_log_directory,
+    initial_temperature_log_directory,
+    migrate_temperature_logs,
+    temperature_log_directory_for_root,
 )
 from controller.leg3_calibration import calibration_path, load_profile
 from controller.existing_factory_runtime import ExistingFactoryReferenceAdapter
@@ -54,6 +69,7 @@ from controller.robot import (
 )
 from controller.runtime_package import (
     FALLBACK_PARAMETERS,
+    PARAMETER_LIMITS,
     REMOTE_RUNTIME_DIR,
     RuntimePackage,
     RuntimePackageError,
@@ -72,8 +88,22 @@ from controller.joint_feedback import (
     JointFeedbackStreamClient,
     JointSessionTracker,
     TrackedJointFeedbackSnapshot,
-    append_joint_feedback_history,
+    parse_temperature_tap_line,
 )
+from controller.joint_display_names import (
+    axis_display_name,
+    compact_axis_display_name,
+    format_joint_names,
+    format_leg_names,
+    humanize_runtime_text,
+    joint_display_name,
+    joint_short_name,
+    leg_display_name,
+    leg_short_name,
+)
+from controller.temperature_session_log import TemperatureSessionLog
+from ui.temperature_log_viewer import TemperatureLogViewerDialog
+from ui.folder_picker import choose_folder
 
 # Retain the historical test/injection name while the implementation now
 # decodes full angle + temperature feedback from the same read-only stream.
@@ -84,6 +114,30 @@ TemperatureStreamClient = JointFeedbackStreamClient
 # only a complete 16-joint snapshot and otherwise shows a clear feedback
 # waiting/error state; it never fills the grid with invented values.
 TEMPERATURE_MONITORING_ENABLED = True
+
+TEMPERATURE_ALARM_THRESHOLD_SETTING = "temperature_alarm/threshold_celsius"
+TEMPERATURE_ALARM_AUTO_STOP_SETTING = "temperature_alarm/auto_stop"
+TEMPERATURE_ALARM_DEFAULT_CELSIUS = 65.0
+TEMPERATURE_ALARM_MINIMUM_CELSIUS = 50.0
+TEMPERATURE_ALARM_MAXIMUM_CELSIUS = 120.0
+
+# The ECAN installer is always staged in the operator account's home.  Keep
+# this independent from the editable legacy work-directory field so a user
+# cannot accidentally upload a system package into a motion subdirectory.
+ECAN_REMOTE_UPLOAD_DIR = "/home/user"
+
+
+def _ecan_sync_summary(result: dict[str, str]) -> str:
+    package_state = {
+        "reused": "DEB哈希一致，已复用",
+        "uploaded": "DEB缺失，已上传并校验",
+        "updated": "DEB哈希变化，已更新并校验",
+    }.get(result.get("package", ""), "DEB状态未知")
+    if result.get("status") == "installed_now":
+        runtime_state = "ECAN缺失/损坏，已执行安装并校验libecanmaster.so"
+    else:
+        runtime_state = "ECAN及libecanmaster.so已存在，未重复安装"
+    return f"{package_state}；{runtime_state}"
 
 # M20S baseline supplied for the vendor package.  These are global package
 # gains, not a CA9B/CA9C identity or a per-joint mapping.
@@ -138,31 +192,47 @@ class Worker(QRunnable):
             self.signals.finished.emit()
 
 
-class TemperatureMonitorSignals(QObject):
-    snapshot = pyqtSignal(object)
-    state = pyqtSignal(str)
-    error = pyqtSignal(object)
-    finished = pyqtSignal()
+class TemperatureMonitorWorker:
+    """Run telemetry in Python and let the GUI timer drain a bounded queue.
 
-
-class TemperatureMonitorWorker(QRunnable):
-    """Keep the blocking SSH/ROS stream entirely outside the GUI thread."""
+    Avoiding Qt cross-thread signals is intentional: the field computer's
+    Python 3.13 + legacy PyQt5 5.15.2 combination can terminate inside
+    Qt5Core while delivering a high-rate ``pyqtSignal(object)``.  The SSH
+    stream remains outside the GUI thread and the GUI still updates at 5 Hz.
+    """
 
     def __init__(self, client: JointFeedbackStreamClient):
-        super().__init__()
         self.client = client
-        self.signals = TemperatureMonitorSignals()
+        self._events: deque[tuple[str, object]] = deque(maxlen=128)
+        self._event_lock = threading.Lock()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="cd1-temperature-monitor",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
 
     def stop(self) -> None:
         self.client.stop()
 
-    @pyqtSlot()
-    def run(self) -> None:
+    def drain(self) -> list[tuple[str, object]]:
+        with self._event_lock:
+            events = list(self._events)
+            self._events.clear()
+        return events
+
+    def _emit(self, kind: str, value: object) -> None:
+        with self._event_lock:
+            self._events.append((kind, value))
+
+    def _run(self) -> None:
         try:
             self.client.run(
-                self.signals.snapshot.emit,
-                self.signals.state.emit,
-                self.signals.error.emit,
+                lambda value: self._emit("snapshot", value),
+                lambda value: self._emit("state", value),
+                lambda value: self._emit("error", value),
             )
         except Exception as exc:
             log_runtime_event(
@@ -171,15 +241,192 @@ class TemperatureMonitorWorker(QRunnable):
                 message=str(exc),
                 traceback=traceback.format_exc(),
             )
-            self.signals.error.emit(exc)
+            self._emit("error", exc)
         finally:
-            self.signals.finished.emit()
+            self._emit("finished", None)
 
 
 def _refresh_style(widget: QWidget) -> None:
     widget.style().unpolish(widget)
     widget.style().polish(widget)
     widget.update()
+
+
+class TemperatureAlarmDialog(QDialog):
+    """Edit the PC-side alarm threshold without touching robot parameters."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("高温报警设置")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(14)
+
+        title = QLabel("32路温度报警")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "实时检查16个关节的电机温度和驱动器温度。任一温度达到或超过阈值时，"
+            "对应关节变黄，主界面报警按钮变红。"
+        )
+        hint.setProperty("muted", True)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        threshold_row = QHBoxLayout()
+        threshold_row.addWidget(QLabel("报警温度"))
+        threshold_row.addStretch(1)
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(
+            int(TEMPERATURE_ALARM_MINIMUM_CELSIUS),
+            int(TEMPERATURE_ALARM_MAXIMUM_CELSIUS),
+        )
+        self.threshold_spin.setSuffix(" °C")
+        self.threshold_spin.setValue(int(TEMPERATURE_ALARM_DEFAULT_CELSIUS))
+        threshold_row.addWidget(self.threshold_spin)
+        layout.addLayout(threshold_row)
+
+        self.auto_stop_check = QCheckBox("达到或超过报警温度时直接停止测试")
+        self.auto_stop_check.setChecked(True)
+        self.auto_stop_check.setToolTip(
+            "勾选后，高温报警会调用与“停止测试”按钮相同的Ctrl+C停止入口。"
+        )
+        layout.addWidget(self.auto_stop_check)
+
+        notice = QLabel(
+            "自动停止属于软件保护，不替代现场实体急停；温度恢复后不会自动重新启动测试。"
+        )
+        notice.setObjectName("WarningBox")
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Save | QDialogButtonBox.Cancel
+        )
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def restore(self, threshold_celsius: float, auto_stop: bool) -> None:
+        self.threshold_spin.setValue(int(round(threshold_celsius)))
+        self.auto_stop_check.setChecked(bool(auto_stop))
+
+    def values(self) -> tuple[float, bool]:
+        return float(self.threshold_spin.value()), self.auto_stop_check.isChecked()
+
+
+class JointHardFuseDialog(QDialog):
+    """Edit the non-persistent per-connection hard-fuse set."""
+
+    def __init__(
+        self,
+        fused_joints: set[tuple[int, int]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("关节硬熔断（仅本次连接）")
+        self.setModal(True)
+        self.setMinimumWidth(760)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(14)
+
+        title = QLabel("16关节临时硬熔断")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "默认16个关节全部可用。点亮红色按钮后，该关节在本次连接中强制使用"
+            "零增益、零力矩、被动控制状态；断联后自动恢复全部可用。"
+        )
+        hint.setProperty("muted", True)
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        for column, text in enumerate(
+            (joint_short_name(joint) for joint in range(1, 5)), 1
+        ):
+            label = QLabel(text)
+            label.setAlignment(Qt.AlignCenter)
+            label.setProperty("muted", True)
+            grid.addWidget(label, 0, column)
+
+        self.joint_buttons: dict[tuple[int, int], QToolButton] = {}
+        for leg in range(1, 5):
+            leg_label = QLabel(leg_short_name(leg))
+            leg_label.setAlignment(Qt.AlignCenter)
+            grid.addWidget(leg_label, leg, 0)
+            for joint in range(1, 5):
+                button = QToolButton()
+                button.setObjectName("HardFuseButton")
+                button.setCheckable(True)
+                button.setChecked((leg, joint) in fused_joints)
+                button.setMinimumHeight(52)
+                button.toggled.connect(
+                    lambda _checked, current=button, axis=(leg, joint):
+                    self._refresh_button(current, axis)
+                )
+                self.joint_buttons[(leg, joint)] = button
+                self._refresh_button(button, (leg, joint))
+                grid.addWidget(button, leg, joint)
+        layout.addLayout(grid)
+
+        restore_all = QPushButton("全部恢复可用")
+        restore_all.clicked.connect(self._restore_all)
+        layout.addWidget(restore_all)
+
+        notice = QLabel(
+            "硬熔断优先于腿/关节勾选。温度和角度反馈仍保持只读采集，不会被屏蔽。"
+        )
+        notice.setObjectName("WarningBox")
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
+        buttons.button(QDialogButtonBox.Ok).setText("应用到本次连接")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _refresh_button(
+        button: QToolButton,
+        axis: tuple[int, int],
+    ) -> None:
+        leg, joint = axis
+        button.setText(
+            f"{compact_axis_display_name(leg, joint)}\n"
+            + ("硬熔断" if button.isChecked() else "可用")
+        )
+        button.setToolTip(
+            f"{axis_display_name(leg, joint)}：本次连接强制零增益、零力矩、被动控制"
+            if button.isChecked()
+            else f"{axis_display_name(leg, joint)}：当前可由普通腿/关节选择启用"
+        )
+
+    def _restore_all(self) -> None:
+        for button in self.joint_buttons.values():
+            button.setChecked(False)
+
+    def fused_joints(self) -> set[tuple[int, int]]:
+        return {
+            axis
+            for axis, button in self.joint_buttons.items()
+            if button.isChecked()
+        }
 
 
 class StatusPill(QFrame):
@@ -360,14 +607,14 @@ class MotionParameterDialog(QDialog):
         vendor_grid.setHorizontalSpacing(12)
         vendor_grid.setVerticalSpacing(8)
         vendor_fields = (
-            ("关节1 HipX Kp", self.kp_hipx_spin, 0, 0),
-            ("关节1 HipX Kd", self.kd_hipx_spin, 0, 1),
-            ("关节2 HipY Kp", self.kp_hipy_spin, 1, 0),
-            ("关节2 HipY Kd", self.kd_hipy_spin, 1, 1),
-            ("关节3 Knee Kp", self.kp_knee_spin, 2, 0),
-            ("关节3 Knee Kd", self.kd_knee_spin, 2, 1),
-            ("关节4 Foot Kp", self.kp_foot_spin, 3, 0),
-            ("关节4 Foot Kd", self.kd_foot_spin, 3, 1),
+            ("侧摆关节 Kp", self.kp_hipx_spin, 0, 0),
+            ("侧摆关节 Kd", self.kd_hipx_spin, 0, 1),
+            ("髋关节 Kp", self.kp_hipy_spin, 1, 0),
+            ("髋关节 Kd", self.kd_hipy_spin, 1, 1),
+            ("膝关节 Kp", self.kp_knee_spin, 2, 0),
+            ("膝关节 Kd", self.kd_knee_spin, 2, 1),
+            ("轮关节 Kp", self.kp_foot_spin, 3, 0),
+            ("轮关节 Kd", self.kd_foot_spin, 3, 1),
             ("摆动频率（Hz）", self.freq_spin, 0, 2),
         )
         for label_text, widget, row, column in vendor_fields:
@@ -401,9 +648,9 @@ class MotionParameterDialog(QDialog):
             setattr(self, f"phase{row}_spin", phase_spin)
             for column, (label_text, widget) in enumerate(
                 (
-                    (f"J{row + 1} {name} 幅值", amplitude_spin),
-                    (f"J{row + 1} {name} 中心", offset_spin),
-                    (f"J{row + 1} {name} 相位", phase_spin),
+                    (f"{joint_display_name(row + 1)}幅值", amplitude_spin),
+                    (f"{joint_display_name(row + 1)}中心", offset_spin),
+                    (f"{joint_display_name(row + 1)}相位", phase_spin),
                 )
             ):
                 field = QVBoxLayout()
@@ -450,9 +697,9 @@ class MotionParameterDialog(QDialog):
         self.segment_pause_spin = self._spin(5.0, 1.0, 1, 0.0, 600.0)
         self.maximum_hours_spin = self._spin(8.0, 0.5, 1, 0.1, 24.0)
         safety_fields = (
-            ("J1-J3最大半行程（rad）", self.amplitude_spin, 0, 0),
-            ("J1-J3接近速度（rad/s）", self.limit_speed_spin, 0, 1),
-            ("J1-J3加速度（rad/s²）", self.limit_acceleration_spin, 0, 2),
+            ("侧摆/髋/膝关节最大半行程（rad）", self.amplitude_spin, 0, 0),
+            ("侧摆/髋/膝关节接近速度（rad/s）", self.limit_speed_spin, 0, 1),
+            ("侧摆/髋/膝关节加速度（rad/s²）", self.limit_acceleration_spin, 0, 2),
             ("腿关节接触扭矩（N·m）", self.torque_limit_spin, 1, 0),
             ("轮关节接触扭矩（N·m）", self.wheel_torque_limit_spin, 1, 1),
             ("连续确认帧数", self.contact_samples_spin, 1, 2),
@@ -461,7 +708,7 @@ class MotionParameterDialog(QDialog):
             ("反馈超时（s）", self.feedback_timeout_spin, 2, 2),
             ("温度上限（°C）", self.temperature_limit_spin, 3, 0),
             ("旧路线单循环时长（厂家摆腿忽略）", self.motion_seconds_spin, 3, 1),
-            ("J4共同目标速度（rad/s）", self.wheel_speed_spin, 3, 2),
+            ("轮关节共同目标速度（rad/s）", self.wheel_speed_spin, 3, 2),
             ("总循环次数", self.cycle_count_spin, 4, 0),
             ("每段循环数", self.segment_cycles_spin, 4, 1),
             ("段间暂停（s）", self.segment_pause_spin, 4, 2),
@@ -478,7 +725,7 @@ class MotionParameterDialog(QDialog):
 
         self.safety_notice = QLabel(
             "保存后，参数只保存在电脑，并写入本次运行的临时 INI；/home/user/7 下的源 INI"
-            "不会被修改。关节1/2/3/4分别对应 HipX/HipY/Knee/Foot；"
+            "不会被修改。四类关节依次为侧摆关节、髋关节、膝关节和轮关节；"
             "停止只向启动程序的同一PTY发送真实Ctrl+C字符0x03。"
         )
         self.safety_notice.setObjectName("WarningBox")
@@ -571,7 +818,9 @@ class MotionParameterDialog(QDialog):
         try:
             self.values()
         except ValueError as exc:
-            QMessageBox.warning(self, "限位参数无效", str(exc))
+            QMessageBox.warning(
+                self, "限位参数无效", humanize_runtime_text(str(exc))
+            )
             return
         super().accept()
 
@@ -638,10 +887,13 @@ class MainWindow(QMainWindow):
         factory_isolator_source_path: Path | None = None,
         factory_binary_path: Path | None = None,
         factory_config_path: Path | None = None,
+        temperature_tap_source_path: Path | None = None,
+        process_temperature_source_path: Path | None = None,
         settings: QSettings | None = None,
         ecan_package_path: Path | None = None,
         connection_host_override: str = "",
         remote_dir_override: str = "",
+        application_directory: Path | None = None,
     ):
         super().__init__()
         self.archive_path = archive_path
@@ -678,10 +930,18 @@ class MainWindow(QMainWindow):
         # loop also skips hardware ownership settling on the live CD1.
         self.factory_binary_path = factory_binary_path
         self.factory_config_path = factory_config_path
+        self.process_temperature_source_path = (
+            process_temperature_source_path
+            or payload_dir / "cd1_process_memory_temperature.py"
+        )
         self.robot = RobotConnection(
             data_dir / "known_hosts",
             command_snapshot_source_path=(
                 payload_dir / "cd1_raw_command_snapshot.py"
+            ),
+            temperature_tap_source_path=(
+                temperature_tap_source_path
+                or payload_dir / "cd1_temperature_tap.cpp"
             ),
         )
         # Installing code capability does not grant motion authority.  Every
@@ -693,6 +953,7 @@ class MainWindow(QMainWindow):
         self.thread_pool = QThreadPool.globalInstance()
         self.settings = settings or QSettings()
         self.busy_count = 0
+        self._stop_in_progress = False
         self.preflight_ok = False
         self.deployed = False
         self.compatibility_profile: CompatibilityProfile | None = None
@@ -701,18 +962,98 @@ class MainWindow(QMainWindow):
         )
         self.log_sequence = 0
         self.data_dir = data_dir
+        self.application_directory = Path(application_directory or data_dir)
         self._motion_log_path: Path | None = None
-        self.temperature_history_path = data_dir / "joint_feedback_history.csv"
-        self.temperature_warning_celsius = 65.0
+        stored_temperature_log_dir = self.settings.value(
+            TEMPERATURE_LOG_DIRECTORY_SETTING,
+            "",
+            type=str,
+        )
+        (
+            self.temperature_log_dir,
+            self._temperature_log_directory_ready,
+            self._temperature_log_directory_error,
+        ) = initial_temperature_log_directory(
+            stored_temperature_log_dir,
+            self.application_directory,
+            self.data_dir,
+        )
+        if self._temperature_log_directory_ready:
+            migration_sources = (
+                stored_temperature_log_dir,
+                self.application_directory,
+                LEGACY_DEFAULT_TEMPERATURE_LOG_DIRECTORY,
+                self.data_dir / TEMPERATURE_LOG_SUBDIRECTORY_NAME,
+            )
+            seen_sources: set[Path] = set()
+            for source in migration_sources:
+                source_text = str(source or "").strip().strip('"')
+                if not source_text:
+                    continue
+                source_path = Path(source_text).resolve()
+                if source_path in seen_sources:
+                    continue
+                seen_sources.add(source_path)
+                try:
+                    migrate_temperature_logs(
+                        source_path,
+                        self.temperature_log_dir,
+                    )
+                except OSError:
+                    # A migration failure must never prevent new logs from
+                    # being written.  The verified source remains untouched.
+                    pass
+            self.settings.setValue(
+                TEMPERATURE_LOG_DIRECTORY_SETTING,
+                str(self.temperature_log_dir),
+            )
+            self.settings.sync()
+        self._temperature_session_log = TemperatureSessionLog(
+            self.temperature_log_dir,
+            log_interval_seconds=5.0,
+        )
+        try:
+            stored_temperature_warning = float(
+                self.settings.value(
+                    TEMPERATURE_ALARM_THRESHOLD_SETTING,
+                    TEMPERATURE_ALARM_DEFAULT_CELSIUS,
+                    type=float,
+                )
+            )
+        except (TypeError, ValueError):
+            stored_temperature_warning = TEMPERATURE_ALARM_DEFAULT_CELSIUS
+        self.temperature_warning_celsius = max(
+            TEMPERATURE_ALARM_MINIMUM_CELSIUS,
+            min(TEMPERATURE_ALARM_MAXIMUM_CELSIUS, stored_temperature_warning),
+        )
+        self.temperature_alarm_auto_stop = self.settings.value(
+            TEMPERATURE_ALARM_AUTO_STOP_SETTING,
+            True,
+            type=bool,
+        )
+        self._temperature_alarm_active = False
+        self._temperature_alarm_max_celsius: float | None = None
+        self._temperature_alarm_stop_requested = False
         self._temperature_monitor_enabled = False
         self._temperature_worker: TemperatureMonitorWorker | None = None
         self._temperature_last_error = ""
         self._temperature_error_count = 0
-        self._temperature_last_history_write = 0.0
         self._temperature_history_error_reported = False
+        self._temperature_tracker = JointSessionTracker()
+        self._temperature_telemetry_sequence = 0
+        self._temperature_last_tap_monotonic = 0.0
+        self._temperature_monitor_started_monotonic = 0.0
+        self._temperature_last_sample_monotonic = 0.0
+        self._temperature_feedback_restore_in_progress = False
+        self._temperature_last_restore_attempt_monotonic = 0.0
+        self._temperature_previous_robot_running = False
         self.check_rows: list[CheckRow] = []
         self.leg_buttons: list[QToolButton] = []
         self.joint_buttons: list[QToolButton] = []
+        # This set is deliberately session-only.  It is never loaded from or
+        # written to QSettings and is cleared at every connection boundary.
+        self._hard_fused_joints: set[tuple[int, int]] = set()
+        self._last_robot_connected = False
         self._updating_motion_selection = False
         self._fixture_selection_signature: (
             tuple[tuple[int, ...], tuple[int, ...]] | None
@@ -720,22 +1061,20 @@ class MainWindow(QMainWindow):
         self._fixture_acknowledged_signature: (
             tuple[str, tuple[int, ...], tuple[int, ...]] | None
         ) = None
-        self.setWindowTitle("CD1 Runtime7 · 独立关节测试控制台")
+        self.setWindowTitle("CD1 Runtime7 · 关节测试控制台")
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
         self._build_ui()
-        self.ctrl_c_shortcut = QShortcut(QKeySequence("Ctrl+C"), self)
-        self.ctrl_c_shortcut.setContext(Qt.WindowShortcut)
-        self.ctrl_c_shortcut.activated.connect(self._stop_test)
-        self.ctrl_c_shortcut.setEnabled(False)
         self._load_settings()
-        if connection_settings_path is not None:
-            self._load_connection_defaults(connection_settings_path)
+        self._load_connection_defaults(connection_settings_path)
         self._load_archive_info()
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self._poll_state)
-        self.poll_timer.start(350)
+        # Runtime7's receive-only preload publishes at 5 Hz. Polling at
+        # 100 ms avoids coalescing two real telemetry samples into one GUI
+        # update while keeping all SSH work outside the main thread.
+        self.poll_timer.start(100)
         self._update_controls()
 
     def _build_ui(self) -> None:
@@ -749,7 +1088,7 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("CD1 独立关节测试工具")
+        title = QLabel("CD1 关节测试工具")
         title.setObjectName("Title")
         title_box.addWidget(title)
         self.payload_label = QLabel("Runtime7 · 正在校验电脑CD1\\7")
@@ -785,6 +1124,7 @@ class MainWindow(QMainWindow):
         middle = QVBoxLayout()
         middle.setSpacing(14)
         middle.addWidget(self._build_parameter_card())
+        middle.addWidget(self._build_joint_hard_fuse_card())
         middle.addStretch(1)
         middle_holder = QWidget()
         middle_holder.setLayout(middle)
@@ -827,7 +1167,10 @@ class MainWindow(QMainWindow):
         return label
 
     def _build_connection_card(self) -> QFrame:
-        card, layout = self._card("01  连接与权限", "SSH 和 sudo 放在一起，密码只保留在当前窗口。")
+        card, layout = self._card(
+            "01  连接与权限",
+            "连接成功后记住全部连接参数；下次启动优先使用上次成功配置。",
+        )
         self.connection_source_label = QLabel("连接配置：手动输入")
         self.connection_source_label.setProperty("muted", True)
         layout.addWidget(self.connection_source_label)
@@ -947,15 +1290,17 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self._field_label("选择摆动腿（可多选）"))
         legs = QHBoxLayout()
+        legs.setSpacing(8)
         for index in range(4):
             button = QToolButton()
             button.setObjectName("LegButton")
-            button.setText(f"腿 {index + 1}")
+            button.setText(leg_display_name(index + 1))
             button.setCheckable(True)
             button.setChecked(False)
-            button.setToolTip(f"选择腿 {index + 1}")
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button.setToolTip(f"选择{leg_display_name(index + 1)}")
             self.leg_buttons.append(button)
-            legs.addWidget(button)
+            legs.addWidget(button, 1)
         layout.addLayout(legs)
 
         self.joint_choice_label = self._field_label("选择关节（单腿时可多选）")
@@ -967,13 +1312,12 @@ class MainWindow(QMainWindow):
         for index in range(4):
             button = QToolButton()
             button.setObjectName("SelectionButton")
-            button.setText(
-                f"关节 {index + 1}" if index < 3 else "关节 4（轮）"
-            )
+            button.setText(joint_display_name(index + 1))
             button.setCheckable(True)
             button.setChecked(False)
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             button.setMinimumHeight(40)
-            button.setToolTip(f"选择关节 {index + 1}")
+            button.setToolTip(f"选择{joint_display_name(index + 1)}")
             self.joint_buttons.append(button)
             joints.addWidget(button, 1)
         layout.addWidget(self.joint_choice_panel)
@@ -993,10 +1337,10 @@ class MainWindow(QMainWindow):
             "未确认：保持动作闭锁", "unconfirmed"
         )
         self.test_environment_combo.addItem(
-            "关节支架：机身固定，J1-J3全行程净空", "body_joint_fixture"
+            "关节支架：机身固定，侧摆/髋/膝关节全行程净空", "body_joint_fixture"
         )
         self.test_environment_combo.addItem(
-            "轮子支架：机身固定，所选J4全部悬空", "wheel_fixture"
+            "轮子支架：机身固定，所选轮关节全部悬空", "wheel_fixture"
         )
         self.test_environment_combo.addItem(
             "全净空支架：机身固定，所选关节与轮子均无干涉",
@@ -1043,12 +1387,140 @@ class MainWindow(QMainWindow):
             button.toggled.connect(self._motion_selection_changed)
         self._apply_motion_selection_rules()
 
-        self.deploy_button = QPushButton("重新校验并同步7文件夹")
+        self.deploy_button = QPushButton("重新校验并同步ECAN与7文件夹")
         self.deploy_button.setProperty("role", "primary")
         self.deploy_button.clicked.connect(self._deploy)
         self.deploy_button.setVisible(True)
         layout.addWidget(self.deploy_button)
         return card
+
+    def _build_joint_hard_fuse_card(self) -> QFrame:
+        card, layout = self._card(
+            "关节硬熔断（仅本次连接）",
+            "默认16关节全部可用；断联后自动清空，不保存。",
+        )
+        self.hard_fuse_summary = QLabel()
+        self.hard_fuse_summary.setObjectName("SelectionSummary")
+        self.hard_fuse_summary.setWordWrap(True)
+        layout.addWidget(self.hard_fuse_summary)
+
+        self.hard_fuse_button = QPushButton("设置16关节硬熔断…")
+        self.hard_fuse_button.setMinimumHeight(40)
+        self.hard_fuse_button.setToolTip(
+            "熔断关节强制零增益、零力矩、被动控制；仅对当前连接有效"
+        )
+        self.hard_fuse_button.clicked.connect(self._open_joint_hard_fuses)
+        layout.addWidget(self.hard_fuse_button)
+        self._refresh_hard_fuse_summary()
+        return card
+
+    @staticmethod
+    def _hard_fuse_label(axis: tuple[int, int]) -> str:
+        leg, joint = axis
+        return axis_display_name(leg, joint)
+
+    def _hard_fuse_mask(self) -> int:
+        return sum(
+            1 << ((leg - 1) * 4 + joint - 1)
+            for leg, joint in self._hard_fused_joints
+        )
+
+    def _requested_joint_axes(self) -> set[tuple[int, int]]:
+        return {
+            (leg, joint)
+            for leg in self._selected_legs()
+            for joint in self._selected_joints()
+        }
+
+    def _effective_joint_axes(self) -> set[tuple[int, int]]:
+        return self._requested_joint_axes() - self._hard_fused_joints
+
+    def _refresh_hard_fuse_summary(self) -> None:
+        if not hasattr(self, "hard_fuse_summary"):
+            return
+        fused = sorted(self._hard_fused_joints)
+        if not fused:
+            self.hard_fuse_summary.setText("16/16关节可用 · 当前没有硬熔断")
+            self.hard_fuse_button.setProperty("role", "")
+        else:
+            labels = "、".join(self._hard_fuse_label(axis) for axis in fused)
+            self.hard_fuse_summary.setText(
+                f"{16 - len(fused)}/16关节可用 · 已硬熔断：{labels}"
+            )
+            self.hard_fuse_button.setProperty("role", "danger")
+        _refresh_style(self.hard_fuse_button)
+
+    def _open_joint_hard_fuses(self) -> None:
+        if not self.robot.connected:
+            QMessageBox.warning(
+                self,
+                "尚未连接",
+                "硬熔断只对当前连接有效，请先连接机器狗。",
+            )
+            return
+        if self.robot.running or self.busy_count:
+            QMessageBox.warning(
+                self,
+                "当前不能修改",
+                "测试运行或后台操作期间不能修改硬熔断清单。",
+            )
+            return
+        dialog = JointHardFuseDialog(set(self._hard_fused_joints), self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        updated = dialog.fused_joints()
+        released = sorted(self._hard_fused_joints - updated)
+        if released:
+            labels = "、".join(self._hard_fuse_label(axis) for axis in released)
+            answer = QMessageBox.question(
+                self,
+                "确认解除硬熔断",
+                f"将恢复以下关节的运动权限：{labels}\n\n确认继续吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        if updated == self._hard_fused_joints:
+            return
+        self._hard_fused_joints = updated
+        self._reset_test_environment_acknowledgement("hard_fuse_changed")
+        labels = [self._hard_fuse_label(axis) for axis in sorted(updated)]
+        log_runtime_event(
+            "joint_hard_fuse.changed",
+            mask=f"0x{self._hard_fuse_mask():04X}",
+            fused=labels,
+            persistence="connection_only",
+        )
+        self._append_local_log(
+            "硬熔断",
+            "本次连接：" + ("、".join(labels) if labels else "全部解除"),
+        )
+        self._refresh_hard_fuse_summary()
+        self._refresh_motion_summary()
+        self._update_controls()
+
+    def _reset_joint_hard_fuses(self, reason: str) -> None:
+        if not self._hard_fused_joints:
+            self._refresh_hard_fuse_summary()
+            return
+        previous = [
+            self._hard_fuse_label(axis)
+            for axis in sorted(self._hard_fused_joints)
+        ]
+        self._hard_fused_joints.clear()
+        log_runtime_event(
+            "joint_hard_fuse.reset",
+            reason=reason,
+            previous=previous,
+            restored_available=16,
+        )
+        self._append_local_log(
+            "硬熔断",
+            f"{reason}：临时清单已清空，16/16关节恢复可用。",
+        )
+        self._refresh_hard_fuse_summary()
+        self._refresh_motion_summary()
 
     def _open_motion_parameters(self) -> None:
         before = self.parameter_dialog.values()
@@ -1112,22 +1584,26 @@ class MainWindow(QMainWindow):
                 acknowledged=True,
             )
         except ReferenceRuntimeError as exc:
-            QMessageBox.warning(self, "支架工况无效", str(exc))
+            QMessageBox.warning(
+                self, "支架工况无效", humanize_runtime_text(str(exc))
+            )
             return
         if not policy.execution_allowed:
             QMessageBox.warning(
                 self,
                 "支架与所选轴不匹配",
-                policy.blocked_reason,
+                humanize_runtime_text(policy.blocked_reason),
             )
             return
-        requirements = "\n".join(f"- {item}" for item in policy.requirements)
+        requirements = "\n".join(
+            f"- {humanize_runtime_text(item)}" for item in policy.requirements
+        )
         answer = QMessageBox.question(
             self,
             "确认本次支架与净空",
             "本次确认仅适用于：\n"
-            f"腿：{','.join(map(str, selection.legs))}\n"
-            f"关节：{','.join(map(str, selection.joints))}\n\n"
+            f"腿：{format_leg_names(selection.legs)}\n"
+            f"关节：{format_joint_names(selection.joints)}\n\n"
             "请现场逐项确认：\n"
             f"{requirements}\n\n"
             "以上条件全部真实满足吗？",
@@ -1232,9 +1708,15 @@ class MainWindow(QMainWindow):
         self._refresh_motion_summary()
 
     def _refresh_motion_summary(self) -> None:
-        selected_legs = [button.text().replace(" ", "") for button in self.leg_buttons if button.isChecked()]
+        selected_legs = [
+            leg_display_name(index + 1)
+            for index, button in enumerate(self.leg_buttons)
+            if button.isChecked()
+        ]
         selected_joints = [
-            button.text().replace(" ", "") for button in self.joint_buttons if button.isChecked()
+            joint_display_name(index + 1)
+            for index, button in enumerate(self.joint_buttons)
+            if button.isChecked()
         ]
         if not selected_legs:
             self.motion_summary.setText(
@@ -1281,7 +1763,9 @@ class MainWindow(QMainWindow):
         block_reason = self._motion_block_reason()
         if block_reason:
             self.mode_notice.setObjectName("WarningBox")
-            self.mode_notice.setText("保护锁定：" + block_reason)
+            self.mode_notice.setText(
+                "保护锁定：" + humanize_runtime_text(block_reason)
+            )
         else:
             self.mode_notice.setObjectName("CardHint")
             if mode == "multi_leg":
@@ -1291,11 +1775,20 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self.mode_notice.setText(
-                    "关节1/2/3/4分别映射 HipX/HipY/Knee/Foot；"
+                    "四类关节依次为侧摆关节、髋关节、膝关节和轮关节；"
                     "只有当前勾选的腿×关节组合写为1。"
                 )
         _refresh_style(self.mode_notice)
-        self.motion_summary.setText(f"当前选择：{selection_text}")
+        requested = self._requested_joint_axes()
+        blocked = sorted(requested & self._hard_fused_joints)
+        effective = requested - self._hard_fused_joints
+        fuse_suffix = ""
+        if blocked:
+            fuse_suffix = (
+                f"\n硬熔断覆盖{len(blocked)}路，实际运行{len(effective)}路："
+                + "、".join(self._hard_fuse_label(axis) for axis in blocked)
+            )
+        self.motion_summary.setText(f"当前选择：{selection_text}{fuse_suffix}")
 
     def _build_preflight_card(self) -> QFrame:
         card, layout = self._card("设备预检")
@@ -1317,22 +1810,23 @@ class MainWindow(QMainWindow):
 
         self.start_gate_label = QLabel()
         self.start_gate_label.setWordWrap(True)
-        layout.addWidget(self.start_gate_label)
+        self.start_gate_label.setVisible(False)
 
         self.limit_status_label = QLabel(
             "限位：默认双向搜索；启动后先等待所选关节的真实反馈。"
         )
         self.limit_status_label.setProperty("muted", True)
         self.limit_status_label.setWordWrap(True)
-        layout.addWidget(self.limit_status_label)
+        self.limit_status_label.setVisible(False)
 
         run_row = QHBoxLayout()
         self.start_button = QPushButton("▶  启动测试")
         self.start_button.setProperty("role", "warning")
         self.start_button.clicked.connect(self._start_test)
-        self.stop_button = QPushButton("■  Ctrl+C 停止")
+        self.stop_button = QPushButton("■  停止测试")
         self.stop_button.setToolTip(
-            "只向启动厂家程序的同一SSH PTY发送真实Ctrl+C字符0x03"
+            "点击后只向启动厂家程序的同一SSH PTY发送真实Ctrl+C字符0x03；"
+            "键盘Ctrl+C保留给日志复制，不会停止测试"
         )
         self.stop_button.setProperty("role", "danger")
         self.stop_button.clicked.connect(self._stop_test)
@@ -1347,11 +1841,25 @@ class MainWindow(QMainWindow):
         return card
 
     def _build_temperature_card(self) -> QFrame:
-        card, layout = self._card(
-            "04  温度和角度检测",
-            "每个关节固定显示3个数据：绝对角度、电机温度、驱动器温度；"
-            "相对角度保存在悬浮说明和本地历史。",
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 20)
+        layout.setSpacing(12)
+
+        title_row = QHBoxLayout()
+        title = QLabel("04  温度和角度检测")
+        title.setObjectName("SectionTitle")
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        self.temperature_alarm_button = QPushButton()
+        self.temperature_alarm_button.clicked.connect(
+            self._show_temperature_alarm_settings
         )
+        title_row.addWidget(self.temperature_alarm_button)
+        layout.addLayout(title_row)
+        self._refresh_temperature_alarm_button()
+
         row = QHBoxLayout()
         self.temperature_status_label = QLabel("未启动")
         self.temperature_status_label.setProperty("muted", True)
@@ -1360,22 +1868,40 @@ class MainWindow(QMainWindow):
         self.temperature_monitor_button = QPushButton("启动温度和角度检测")
         self.temperature_monitor_button.clicked.connect(self._toggle_temperature_monitor)
         row.addWidget(self.temperature_monitor_button)
+        self.temperature_history_button = QPushButton("查看历史日志")
+        self.temperature_history_button.clicked.connect(self._show_temperature_history)
+        row.addWidget(self.temperature_history_button)
+        self.temperature_log_directory_button = QPushButton("更改日志目录")
+        self.temperature_log_directory_button.clicked.connect(
+            self._choose_temperature_log_directory
+        )
+        row.addWidget(self.temperature_log_directory_button)
         layout.addLayout(row)
+
+        self.temperature_log_directory_label = QLabel()
+        self.temperature_log_directory_label.setWordWrap(False)
+        self.temperature_log_directory_label.setTextInteractionFlags(
+            Qt.TextSelectableByMouse
+        )
+        self.temperature_log_directory_label.setVisible(False)
+        self._refresh_temperature_log_directory_label()
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(7)
-        grid.setVerticalSpacing(5)
+        grid.setVerticalSpacing(1)
+        for column in range(4):
+            grid.setColumnStretch(column, 1)
         self.temperature_labels: dict[tuple[int, int], QLabel] = {}
         for leg in range(1, 5):
             for joint in range(1, 5):
                 label = QLabel(
-                    f"腿{leg} J{joint}  角 --°\n"
+                    f"{compact_axis_display_name(leg, joint)}  角 --°\n"
                     "电 --°C  驱 --°C"
                 )
                 label.setAlignment(Qt.AlignCenter)
                 label.setProperty("muted", True)
-                label.setMinimumWidth(112)
-                label.setMinimumHeight(40)
+                label.setMinimumWidth(88)
+                label.setMinimumHeight(34)
                 label.setToolTip(
                     "主界面数据：绝对角度、电机温度、驱动器温度\n"
                     "相对本次监测首帧的角度变化会显示在这里。"
@@ -1384,6 +1910,168 @@ class MainWindow(QMainWindow):
                 grid.addWidget(label, leg - 1, joint - 1)
         layout.addLayout(grid)
         return card
+
+    def _show_temperature_alarm_settings(self) -> None:
+        dialog = TemperatureAlarmDialog(self)
+        dialog.restore(
+            self.temperature_warning_celsius,
+            self.temperature_alarm_auto_stop,
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        threshold, auto_stop = dialog.values()
+        self.temperature_warning_celsius = max(
+            TEMPERATURE_ALARM_MINIMUM_CELSIUS,
+            min(TEMPERATURE_ALARM_MAXIMUM_CELSIUS, threshold),
+        )
+        self.temperature_alarm_auto_stop = bool(auto_stop)
+        self._temperature_alarm_stop_requested = False
+        self.settings.setValue(
+            TEMPERATURE_ALARM_THRESHOLD_SETTING,
+            self.temperature_warning_celsius,
+        )
+        self.settings.setValue(
+            TEMPERATURE_ALARM_AUTO_STOP_SETTING,
+            self.temperature_alarm_auto_stop,
+        )
+        self.settings.sync()
+        self._refresh_temperature_alarm_button()
+        self._append_local_log(
+            "高温保护",
+            f"报警阈值已设置为 {self.temperature_warning_celsius:.0f}°C；"
+            f"超温自动停止={'开启' if self.temperature_alarm_auto_stop else '关闭'}",
+        )
+
+    def _refresh_temperature_alarm_button(self) -> None:
+        if not hasattr(self, "temperature_alarm_button"):
+            return
+        if self._temperature_alarm_active:
+            maximum = self._temperature_alarm_max_celsius
+            value_text = f" {maximum:.1f}°C" if maximum is not None else ""
+            self.temperature_alarm_button.setText(f"高温报警{value_text}")
+            self.temperature_alarm_button.setProperty("role", "danger")
+            prefix = "当前检测到高温。"
+        else:
+            self.temperature_alarm_button.setText(
+                f"高温报警 {self.temperature_warning_celsius:.0f}°C"
+            )
+            self.temperature_alarm_button.setProperty("role", "")
+            prefix = ""
+        auto_stop_text = "已开启" if self.temperature_alarm_auto_stop else "已关闭"
+        self.temperature_alarm_button.setToolTip(
+            f"{prefix}点击设置60～80°C报警阈值；"
+            f"达到或超过阈值即报警。超温自动停止：{auto_stop_text}。"
+        )
+        _refresh_style(self.temperature_alarm_button)
+
+    def _refresh_temperature_log_directory_label(self) -> None:
+        if not hasattr(self, "temperature_log_directory_label"):
+            return
+        if self._temperature_log_directory_ready:
+            text = f"日志目录：{self.temperature_log_dir}"
+            tooltip = text
+            self.temperature_log_directory_label.setStyleSheet("")
+        else:
+            detail = self._temperature_log_directory_error or "目录不可写"
+            text = "日志目录不可用，请点击“更改日志目录”"
+            tooltip = f"{self.temperature_log_dir}\n{detail}"
+            self.temperature_log_directory_label.setStyleSheet(
+                "color: #FFBE76; font-weight: 600;"
+            )
+        self.temperature_log_directory_label.setText(text)
+        self.temperature_log_directory_label.setToolTip(tooltip)
+        if hasattr(self, "temperature_log_directory_button"):
+            self.temperature_log_directory_button.setToolTip(tooltip)
+
+    def _choose_temperature_log_directory(
+        self,
+        _checked: bool = False,
+        *,
+        parent: QWidget | None = None,
+    ) -> bool:
+        dialog_parent = parent or self
+        if self._temperature_session_log.is_open:
+            QMessageBox.information(
+                dialog_parent,
+                "当前日志正在记录",
+                "请先断开设备，当前会话保存完成后再更改日志目录。",
+            )
+            return False
+        initial_dir = (
+            self.temperature_log_dir.parent.parent
+            if self.temperature_log_dir.exists()
+            else DEFAULT_TEMPERATURE_LOG_DIRECTORY.parent.parent
+        )
+        selected = choose_folder(
+            dialog_parent,
+            "选择温度和角度日志保存目录",
+            initial_dir,
+        )
+        if not selected:
+            return False
+        directory = temperature_log_directory_for_root(selected)
+        try:
+            directory = ensure_writable_log_directory(directory)
+        except OSError as exc:
+            self._temperature_log_directory_ready = False
+            self._temperature_log_directory_error = str(exc)
+            self._refresh_temperature_log_directory_label()
+            QMessageBox.critical(
+                dialog_parent,
+                "日志目录不可写",
+                f"无法在所选目录创建温度日志：\n{directory}\n\n{exc}",
+            )
+            return False
+        previous_directory = self.temperature_log_dir
+        try:
+            migrated = migrate_temperature_logs(previous_directory, directory)
+            selected_root = Path(selected).resolve()
+            if selected_root != previous_directory.resolve():
+                migrated.extend(
+                    migrate_temperature_logs(selected_root, directory)
+                )
+        except OSError as exc:
+            QMessageBox.critical(
+                dialog_parent,
+                "历史日志迁移失败",
+                "新目录可以写入，但旧历史尚未完整迁移，因此保存目录未改变。\n\n"
+                f"原目录：{previous_directory}\n"
+                f"新目录：{directory}\n\n{exc}",
+            )
+            return False
+        self.temperature_log_dir = directory
+        self._temperature_log_directory_ready = True
+        self._temperature_log_directory_error = ""
+        self._temperature_session_log = TemperatureSessionLog(
+            directory,
+            log_interval_seconds=5.0,
+        )
+        self.settings.setValue(
+            TEMPERATURE_LOG_DIRECTORY_SETTING,
+            str(directory),
+        )
+        self.settings.setValue(
+            TEMPERATURE_LOG_DIRECTORY_USER_SELECTED_SETTING,
+            True,
+        )
+        self.settings.sync()
+        self._refresh_temperature_log_directory_label()
+        self._append_local_log(
+            "温度日志",
+            f"日志目录已更改为：{directory}；已迁移 {len(migrated)} 个历史文件",
+        )
+        return True
+
+    def _prompt_for_required_temperature_log_directory(self) -> None:
+        if self._temperature_log_directory_ready:
+            return
+        QMessageBox.warning(
+            self,
+            "默认D盘日志目录不可用",
+            "默认日志目录无法写入。请先选择一个可写文件夹；"
+            "未选定前不会连接设备，以免漏记温度日志。",
+        )
+        self._choose_temperature_log_directory()
 
     def _toggle_temperature_monitor(self) -> None:
         if self._temperature_monitor_enabled:
@@ -1403,8 +2091,10 @@ class MainWindow(QMainWindow):
         self._temperature_monitor_enabled = True
         self._temperature_error_count = 0
         self._temperature_last_error = ""
+        self._temperature_monitor_started_monotonic = time.monotonic()
+        self._temperature_last_sample_monotonic = 0.0
         self.temperature_monitor_button.setText("停止温度和角度检测")
-        self.temperature_status_label.setText("正在连接10 Hz温度和角度只读反馈…")
+        self.temperature_status_label.setText("正在连接5 Hz温度和角度反馈…")
         args = self._connection_args(accept_host_key=True)
         configured_host = str(args["host"]).strip()
         profile = self.compatibility_profile
@@ -1446,56 +2136,12 @@ class MainWindow(QMainWindow):
             fallback_hosts=fallback_hosts,
             sample_interval=0.2,
             stale_timeout=3.0,
+            process_tap_source_path=self.process_temperature_source_path,
         )
         worker = TemperatureMonitorWorker(client)
-        tracker = JointSessionTracker()
+        self._temperature_tracker.reset()
         self._temperature_worker = worker
-
-        def received(snapshot: JointFeedbackSnapshot) -> None:
-            if (
-                self._temperature_worker is not worker
-                or not self._temperature_monitor_enabled
-            ):
-                return
-            self._temperature_error_count = 0
-            self._temperature_last_error = ""
-            self._apply_temperature_snapshot(tracker.update(snapshot))
-
-        def state_changed(message: str) -> None:
-            if (
-                self._temperature_worker is worker
-                and self._temperature_monitor_enabled
-            ):
-                self.temperature_status_label.setText(message)
-                if message.startswith("等待设备温度反馈"):
-                    self._clear_temperature_labels()
-
-        def failed(exc: Exception) -> None:
-            if (
-                self._temperature_worker is not worker
-                or not self._temperature_monitor_enabled
-            ):
-                return
-            self._temperature_error_count += 1
-            message = str(exc) or exc.__class__.__name__
-            if (
-                message != self._temperature_last_error
-                or self._temperature_error_count in (1, 3, 6)
-            ):
-                self._append_local_log("反馈", message)
-            self._temperature_last_error = message
-
-        def finished() -> None:
-            if self._temperature_worker is worker:
-                self._temperature_worker = None
-            if self._temperature_monitor_enabled and self.robot.connected:
-                self.temperature_status_label.setText("反馈线程已停止，可重新启动")
-
-        worker.signals.snapshot.connect(received)
-        worker.signals.state.connect(state_changed)
-        worker.signals.error.connect(failed)
-        worker.signals.finished.connect(finished)
-        self.thread_pool.start(worker)
+        worker.start()
         self._append_local_log(
             "反馈",
             "温度和角度检测已启动：自动兼容单机/分体节点，"
@@ -1518,13 +2164,15 @@ class MainWindow(QMainWindow):
     def _apply_temperature_snapshot(
         self, snapshot: TrackedJointFeedbackSnapshot
     ) -> None:
+        self._temperature_last_sample_monotonic = time.monotonic()
         threshold = self.temperature_warning_celsius
         observed_temperatures: list[float] = []
+        hot_readings: list[str] = []
         for key, label in self.temperature_labels.items():
             tracked = snapshot.joints.get(key)
             if tracked is None:
                 label.setText(
-                    f"腿{key[0]} J{key[1]}  角 --°\n"
+                    f"{compact_axis_display_name(*key)}  角 --°\n"
                     "电 --°C  驱 --°C"
                 )
                 label.setToolTip(
@@ -1538,13 +2186,13 @@ class MainWindow(QMainWindow):
                 (reading.motor_celsius, reading.driver_celsius)
             )
             label.setText(
-                f"腿{key[0]} J{key[1]}  "
+                f"{compact_axis_display_name(*key)}  "
                 f"角 {math.degrees(reading.position_rad):+.1f}°\n"
                 f"电 {reading.motor_celsius:.1f}°C  "
                 f"驱 {reading.driver_celsius:.1f}°C"
             )
             label.setToolTip(
-                f"腿{key[0]} J{key[1]}\n"
+                f"{axis_display_name(*key)}\n"
                 f"绝对角度：{math.degrees(reading.position_rad):+.3f}°\n"
                 "相对本次首帧："
                 f"{math.degrees(tracked.displacement_from_start_rad):+.3f}°\n"
@@ -1553,38 +2201,161 @@ class MainWindow(QMainWindow):
             )
             hot = max(reading.motor_celsius, reading.driver_celsius) >= threshold
             label.setStyleSheet("color: #F3B65A; font-weight: 600;" if hot else "")
+            if reading.motor_celsius >= threshold:
+                hot_readings.append(
+                    f"{axis_display_name(*key)} 电机 {reading.motor_celsius:.1f}°C"
+                )
+            if reading.driver_celsius >= threshold:
+                hot_readings.append(
+                    f"{axis_display_name(*key)} 驱动 {reading.driver_celsius:.1f}°C"
+                )
         if observed_temperatures:
             self.robot.update_reference_temperature(max(observed_temperatures))
+        self._update_temperature_alarm(observed_temperatures, hot_readings)
         local_time = snapshot.captured_at.astimezone().strftime("%H:%M:%S")
         self.temperature_status_label.setText(
             f"{snapshot.control_host} · 温度+角度 16/16 · 5 Hz · {local_time}"
         )
-        if time.monotonic() - self._temperature_last_history_write >= 10.0:
-            self._temperature_last_history_write = time.monotonic()
-            self._append_temperature_history(snapshot)
+        self._append_temperature_history(snapshot)
+
+    def _update_temperature_alarm(
+        self,
+        observed_temperatures: list[float],
+        hot_readings: list[str],
+    ) -> None:
+        if hot_readings:
+            newly_active = not self._temperature_alarm_active
+            self._temperature_alarm_active = True
+            self._temperature_alarm_max_celsius = max(observed_temperatures)
+            if newly_active:
+                self._temperature_alarm_stop_requested = False
+                detail = "；".join(hot_readings)
+                self._append_local_log(
+                    "高温保护",
+                    f"达到 {self.temperature_warning_celsius:.0f}°C 报警阈值：{detail}",
+                )
+            self._refresh_temperature_alarm_button()
+            if (
+                self.temperature_alarm_auto_stop
+                and self.robot.running
+                and not self._stop_in_progress
+                and not self._temperature_alarm_stop_requested
+            ):
+                self._temperature_alarm_stop_requested = True
+                self._append_local_log(
+                    "高温保护",
+                    "已触发自动停止；温度恢复后不会自动重新启动测试",
+                )
+                self._stop_test()
+            return
+
+        # A complete frame contains exactly 16 motor and 16 driver values.
+        # Missing feedback must not be mistaken for proof that an alarm cleared.
+        if len(observed_temperatures) != 32:
+            return
+        if self._temperature_alarm_active:
+            self._append_local_log(
+                "高温保护",
+                f"全部32路温度已低于 {self.temperature_warning_celsius:.0f}°C，报警解除",
+            )
+        self._reset_temperature_alarm_state()
+
+    def _reset_temperature_alarm_state(self) -> None:
+        self._temperature_alarm_active = False
+        self._temperature_alarm_max_celsius = None
+        self._temperature_alarm_stop_requested = False
+        self._refresh_temperature_alarm_button()
 
     def _clear_temperature_labels(self) -> None:
         for (leg, joint), label in self.temperature_labels.items():
-            label.setText(f"腿{leg} J{joint}  角 --°\n电 --°C  驱 --°C")
+            label.setText(
+                f"{compact_axis_display_name(leg, joint)}  角 --°\n"
+                "电 --°C  驱 --°C"
+            )
             label.setToolTip(
                 "主界面数据：绝对角度、电机温度、驱动器温度\n"
                 "相对本次监测首帧的角度变化会显示在这里。"
             )
             label.setStyleSheet("")
+        self._reset_temperature_alarm_state()
 
     def _append_temperature_history(
         self, snapshot: TrackedJointFeedbackSnapshot
     ) -> None:
         try:
-            append_joint_feedback_history(self.temperature_history_path, snapshot)
+            self._temperature_session_log.record_if_due(snapshot)
             self._temperature_history_error_reported = False
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not self._temperature_history_error_reported:
                 self._append_local_log("反馈", f"温度和角度历史写入失败：{exc}")
                 self._temperature_history_error_reported = True
 
+    def _begin_temperature_session_log(self, control_host: str) -> bool:
+        if self._temperature_session_log.is_open:
+            self._end_temperature_session_log("new_connection")
+        try:
+            path = self._temperature_session_log.start(control_host)
+            self._temperature_history_error_reported = False
+            self._append_local_log(
+                "温度日志",
+                f"连接后已自动创建：{path}；5 Hz检测，每5秒记录完整16路。",
+            )
+            return True
+        except OSError as exc:
+            self._temperature_history_error_reported = True
+            self._temperature_log_directory_ready = False
+            self._temperature_log_directory_error = str(exc)
+            self._refresh_temperature_log_directory_label()
+            self._append_local_log("温度日志", f"会话日志创建失败：{exc}")
+            try:
+                self.robot.disconnect()
+            except Exception as disconnect_exc:
+                self._append_local_log(
+                    "温度日志",
+                    f"日志失败后的自动断开也失败：{disconnect_exc}",
+                )
+            self.deployed = False
+            self.preflight_ok = False
+            self._update_controls()
+            QMessageBox.critical(
+                self,
+                "无法创建温度日志",
+                "连接已自动断开，避免出现未记录的检测会话。\n\n"
+                f"当前目录：{self.temperature_log_dir}\n{exc}\n\n"
+                "请选择新的日志目录后重新连接。",
+            )
+            return False
+
+    def _end_temperature_session_log(self, reason: str) -> None:
+        if not self._temperature_session_log.is_open:
+            return
+        path = self._temperature_session_log.path
+        try:
+            self._temperature_session_log.close(reason)
+            self._append_local_log(
+                "温度日志",
+                f"会话日志已保存：{path}",
+            )
+        except OSError as exc:
+            self._append_local_log("温度日志", f"会话日志收尾失败：{exc}")
+
+    def _show_temperature_history(self) -> None:
+        def choose_directory(parent: QWidget) -> Path | None:
+            if self._choose_temperature_log_directory(parent=parent):
+                return self.temperature_log_dir
+            return None
+
+        dialog = TemperatureLogViewerDialog(
+            self.temperature_log_dir,
+            self,
+            warning_threshold_celsius=self.temperature_warning_celsius,
+            choose_directory=choose_directory,
+        )
+        dialog.showMaximized()
+        dialog.exec_()
+
     def _build_log_card(self) -> QFrame:
-        card, layout = self._card("实时日志", "来自 SSH 会话的 UTF-8 输出；最多保留最近 4000 行。")
+        card, layout = self._card("实时日志")
         self.log_view = QTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
@@ -1613,43 +2384,115 @@ class MainWindow(QMainWindow):
             f"ini={package.file_sha256['swing_leg_run.ini'][:12]}…",
         )
 
-    def _load_connection_defaults(self, settings_path: Path) -> None:
-        try:
-            defaults = load_cd1_connection_defaults(settings_path)
-        except ConnectionDefaultsError:
-            self.connection_source_label.setText("连接配置：未载入，请手动输入")
-            return
-        # The verified vendor-binary/ECAN path runs on the CD1 identity node
-        # (.103).  The SDK companion (.106) does not provide libecanmaster.so.
-        self.host_edit.setText(self.connection_host_override or defaults["identity_host"])
-        self.port_spin.setValue(defaults["port"])
-        self.user_edit.setText(defaults["username"])
-        password_index = self.auth_combo.findData("password")
-        if password_index >= 0:
-            self.auth_combo.setCurrentIndex(password_index)
-        self.password_edit.setText(defaults["ssh_password"])
-        self.sudo_edit.setText(defaults["sudo_password"])
+    def _load_connection_defaults(self, settings_path: Path | None) -> None:
+        defaults = dict(BUILTIN_CD1_CONNECTION_DEFAULTS)
+        default_source = "EXE 内置初始配置"
+        if settings_path is not None:
+            try:
+                external = load_cd1_connection_defaults(settings_path)
+            except ConnectionDefaultsError:
+                pass
+            else:
+                defaults.update(
+                    {
+                        "identity_host": external["identity_host"],
+                        "port": external["port"],
+                        "username": external["username"],
+                        "auth_mode": "password",
+                        "ssh_password": external["ssh_password"],
+                        "sudo_password": external["sudo_password"],
+                    }
+                )
+                default_source = "外部初始配置"
+
+        # Environment/entry-point overrides are first-run defaults only.  A
+        # profile that has actually connected successfully always wins.
         if self.connection_host_override:
-            self.connection_source_label.setText(
-                f"已载入 CD1 地址 {self.connection_host_override} · 凭据保持从外部配置只读获取"
-            )
+            defaults["identity_host"] = self.connection_host_override
+        if self.remote_dir_override:
+            defaults["remote_dir"] = self.remote_dir_override
+
+        profile_saved = self.settings.value(
+            "connection/profile_saved",
+            False,
+            type=bool,
+        )
+        if profile_saved:
+            profile = {
+                "host": self.settings.value(
+                    "connection/host", defaults["identity_host"], type=str
+                ),
+                "port": self.settings.value(
+                    "connection/port", defaults["port"], type=int
+                ),
+                "username": self.settings.value(
+                    "connection/user", defaults["username"], type=str
+                ),
+                "auth_mode": self.settings.value(
+                    "connection/auth", defaults["auth_mode"], type=str
+                ),
+                "ssh_password": self.settings.value(
+                    "connection/ssh_password",
+                    defaults["ssh_password"],
+                    type=str,
+                ),
+                "sudo_password": self.settings.value(
+                    "connection/sudo_password",
+                    defaults["sudo_password"],
+                    type=str,
+                ),
+                "key_path": self.settings.value(
+                    "connection/key_path", defaults["key_path"], type=str
+                ),
+                "remote_dir": self.settings.value(
+                    "connection/remote_dir", defaults["remote_dir"], type=str
+                ),
+            }
+            source_text = "用户上次连接成功的配置"
         else:
-            self.connection_source_label.setText("已载入 CD1 · 共享默认凭据（外部配置只读）")
+            profile = {
+                "host": defaults["identity_host"],
+                "port": defaults["port"],
+                "username": defaults["username"],
+                "auth_mode": defaults["auth_mode"],
+                "ssh_password": defaults["ssh_password"],
+                "sudo_password": defaults["sudo_password"],
+                "key_path": defaults["key_path"],
+                "remote_dir": defaults["remote_dir"],
+            }
+            source_text = default_source
+
+        self.host_edit.setText(str(profile["host"]).strip())
+        self.port_spin.setValue(int(profile["port"]))
+        self.user_edit.setText(str(profile["username"]).strip())
+        auth_index = self.auth_combo.findData(str(profile["auth_mode"]))
+        if auth_index < 0:
+            auth_index = self.auth_combo.findData("password")
+        if auth_index >= 0:
+            self.auth_combo.setCurrentIndex(auth_index)
+        self.password_edit.setText(str(profile["ssh_password"]))
+        self.sudo_edit.setText(str(profile["sudo_password"]))
+        self.key_edit.setText(str(profile["key_path"]).strip())
+        self.remote_dir_edit.setText(str(profile["remote_dir"]).strip())
+        self.connection_source_label.setText(f"连接配置：{source_text}")
 
     def _load_settings(self) -> None:
-        self.host_edit.setText(self.settings.value("connection/host", "", type=str))
-        self.port_spin.setValue(self.settings.value("connection/port", 22, type=int))
-        self.user_edit.setText(self.settings.value("connection/user", "user", type=str))
-        self.remote_dir_edit.setText(
-            self.settings.value("connection/remote_dir", "/home/user", type=str)
-        )
-        if self.remote_dir_override:
-            self.remote_dir_edit.setText(self.remote_dir_override)
-        self.key_edit.setText(self.settings.value("connection/key_path", "", type=str))
-        auth_mode = self.settings.value("connection/auth", "password", type=str)
-        index = self.auth_combo.findData(auth_mode)
-        if index >= 0:
-            self.auth_combo.setCurrentIndex(index)
+        def safe_number(
+            key: str,
+            default: float,
+            minimum: float,
+            maximum: float,
+        ) -> float:
+            """Read one remembered number without letting damaged settings abort startup."""
+            raw = self.settings.value(key, default)
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                value = float(default)
+            if not math.isfinite(value):
+                value = float(default)
+            return max(minimum, min(maximum, value))
+
         defaults = self.parameter_dialog.values()
         for name in (
             "kp_hipx", "kd_hipx", "kp_hipy", "kd_hipy",
@@ -1660,33 +2503,26 @@ class MainWindow(QMainWindow):
             "amplitude2", "offset2", "phase2",
             "amplitude3", "offset3", "phase3",
         ):
-            defaults[name] = self.settings.value(
-                f"runtime7/{name}", self.runtime_defaults[name], type=float
+            minimum, maximum = PARAMETER_LIMITS[name]
+            defaults[name] = safe_number(
+                f"runtime7/{name}",
+                self.runtime_defaults[name],
+                minimum,
+                maximum,
             )
-        defaults["kp"] = max(
-            0.0,
-            min(
-                800.0,
-                self.settings.value(
-                    "runtime7/kp", self.runtime_defaults["kp"], type=float
-                ),
-            ),
+        defaults["kp"] = safe_number(
+            "runtime7/kp", self.runtime_defaults["kp"], 0.0, 800.0
         )
-        defaults["kd"] = max(
-            0.0,
-            min(
-                40.0,
-                self.settings.value(
-                    "runtime7/kd", self.runtime_defaults["kd"], type=float
-                ),
-            ),
+        defaults["kd"] = safe_number(
+            "runtime7/kd", self.runtime_defaults["kd"], 0.0, 40.0
         )
-        saved_count = self.settings.value(
-            "motion/factory_cycle_count", 1, type=int
+        saved_count = safe_number(
+            "motion/factory_cycle_count", 1.0, 1.0, 200_000.0
         )
-        defaults["cycle_count"] = max(1, min(200_000, saved_count))
-        saved_wheel_speed = self.settings.value("motion/wheel_speed", 0.05, type=float)
-        defaults["wheel_speed"] = max(0.01, min(0.25, float(saved_wheel_speed)))
+        defaults["cycle_count"] = int(saved_count)
+        defaults["wheel_speed"] = safe_number(
+            "motion/wheel_speed", 0.05, 0.01, 0.25
+        )
         self.parameter_dialog.restore(defaults)
         # A physical fixture acknowledgement is scoped to the current app
         # session and connected robot.  Never restore it from a previous run.
@@ -1711,12 +2547,6 @@ class MainWindow(QMainWindow):
         )
 
     def _save_settings(self) -> None:
-        self.settings.setValue("connection/host", self.host_edit.text().strip())
-        self.settings.setValue("connection/port", self.port_spin.value())
-        self.settings.setValue("connection/user", self.user_edit.text().strip())
-        self.settings.setValue("connection/remote_dir", self.remote_dir_edit.text().strip())
-        self.settings.setValue("connection/key_path", self.key_edit.text().strip())
-        self.settings.setValue("connection/auth", self.auth_combo.currentData())
         self.settings.setValue("runtime7/kp", self.parameter_dialog.kp_spin.value())
         self.settings.setValue("runtime7/kd", self.parameter_dialog.kd_spin.value())
         mxx5_values = self.parameter_dialog.values()
@@ -1740,6 +2570,51 @@ class MainWindow(QMainWindow):
         self.settings.setValue("motion/factory_mode", self.motion_mode_combo.currentData())
         self.settings.setValue("motion/factory_legs", ",".join(map(str, self._selected_legs())))
         self.settings.setValue("motion/factory_joints", ",".join(map(str, self._selected_joints())))
+        # The Save button is an explicit persistence action.  Flush now so a
+        # power loss, forced process close, or a concurrently opened newer EXE
+        # cannot observe the previous parameter profile.
+        self.settings.sync()
+
+    def _current_connection_profile(self) -> dict[str, Any]:
+        return {
+            "host": self.host_edit.text().strip(),
+            "port": self.port_spin.value(),
+            "username": self.user_edit.text().strip(),
+            "auth_mode": self.auth_combo.currentData(),
+            "ssh_password": self.password_edit.text(),
+            "sudo_password": self.sudo_edit.text(),
+            "key_path": self.key_edit.text().strip(),
+            "remote_dir": self.remote_dir_edit.text().strip(),
+        }
+
+    def _save_connection_settings(self, profile: Mapping[str, Any]) -> None:
+        """Persist only a profile whose connection workflow succeeded."""
+
+        self.settings.setValue("connection/host", str(profile["host"]).strip())
+        self.settings.setValue("connection/port", int(profile["port"]))
+        self.settings.setValue(
+            "connection/user", str(profile["username"]).strip()
+        )
+        self.settings.setValue(
+            "connection/auth", str(profile["auth_mode"])
+        )
+        self.settings.setValue(
+            "connection/ssh_password", str(profile["ssh_password"])
+        )
+        self.settings.setValue(
+            "connection/sudo_password", str(profile["sudo_password"])
+        )
+        self.settings.setValue(
+            "connection/key_path", str(profile["key_path"]).strip()
+        )
+        self.settings.setValue(
+            "connection/remote_dir", str(profile["remote_dir"]).strip()
+        )
+        self.settings.setValue("connection/profile_saved", True)
+        self.settings.sync()
+        self.connection_source_label.setText(
+            "连接配置：用户上次连接成功的配置"
+        )
 
     def _auth_changed(self) -> None:
         mode = self.auth_combo.currentData()
@@ -1776,7 +2651,7 @@ class MainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def _show_error(self, exc: Exception) -> None:
-        message = str(exc) or exc.__class__.__name__
+        message = humanize_runtime_text(str(exc) or exc.__class__.__name__)
         self._append_local_log("错误", message)
         QMessageBox.critical(self, "操作失败", message)
 
@@ -1796,17 +2671,62 @@ class MainWindow(QMainWindow):
         accept_host_key: bool,
         accept_companion_host_key: bool = False,
     ) -> None:
+        if (
+            not self._temperature_log_directory_ready
+            and not self._choose_temperature_log_directory()
+        ):
+            QMessageBox.warning(
+                self,
+                "需要日志目录",
+                "未选择可写日志目录，本次不会连接设备。",
+            )
+            return
+        # A hard-fuse list is scoped to one transport session and must never
+        # cross even a retry/reconnect boundary.
+        self._reset_joint_hard_fuses("new_connection_attempt")
         self._reset_test_environment_acknowledgement("new_connection_attempt")
-        args = self._connection_args(accept_host_key)
+        attempted_profile = self._current_connection_profile()
+        sudo_password = self.sudo_edit.text()
+        attempted_profile["sudo_password"] = sudo_password
+        args = {
+            "host": attempted_profile["host"],
+            "port": attempted_profile["port"],
+            "username": attempted_profile["username"],
+            "auth_mode": attempted_profile["auth_mode"],
+            "password": attempted_profile["ssh_password"],
+            "key_path": attempted_profile["key_path"],
+            "accept_host_key": accept_host_key,
+        }
 
-        def connect_read_only() -> dict[str, Any]:
+        def connect_and_sync() -> dict[str, Any]:
             connection_args = dict(args)
             result: dict[str, Any] = self.robot.connect(**connection_args)
             if self.runtime_package is None:
                 raise RobotError(self.runtime_package_error or "CD1/7运行包不可用")
+            if self.ecan_package_path is None or not self.ecan_package_path.is_file():
+                raise RobotError(
+                    "找不到ECAN安装包："
+                    + str(self.ecan_package_path or "<未配置>")
+                )
+            # ECAN is idempotent: an installed package with a readable
+            # libecanmaster.so is reused without uploading or reinstalling.
+            # Only an absent/broken runtime stages the supplied DEB in
+            # /home/user and invokes dpkg.  Runtime7 is then hash-synchronised
+            # independently into /home/user/7.
+            result["ecan_result"] = self.robot.ensure_ecan_runtime(
+                self.ecan_package_path,
+                ECAN_REMOTE_UPLOAD_DIR,
+                sudo_password,
+            )
             result["upload_results"] = self.robot.ensure_runtime_directory_uploaded(
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
+            )
+            result["upload_results"].update(
+                self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
+            )
+            result["temperature_feedback_source"] = (
+                self.robot.ensure_temperature_feedback_services(sudo_password)
             )
             result["fast_upload_only"] = True
             result["runtime_dir"] = REMOTE_RUNTIME_DIR
@@ -1821,8 +2741,17 @@ class MainWindow(QMainWindow):
                 self.pc_network_profile = PcNetworkProfile(
                     "unverified", detail="快速连接：已跳过 103/106 兼容性扫描"
                 )
+                self._save_connection_settings(attempted_profile)
                 self._save_settings()
                 self.host_edit.setText(str(result["identity_host"]))
+                ecan_result = result.get("ecan_result", {})
+                self._append_local_log("ECAN", _ecan_sync_summary(ecan_result))
+                self._append_local_log(
+                    "温度",
+                    " ".join(
+                        str(result.get("temperature_feedback_source", "")).split()
+                    ),
+                )
                 uploaded = result.get("upload_results", {})
                 self._append_local_log(
                     "上传",
@@ -1837,16 +2766,19 @@ class MainWindow(QMainWindow):
                 self.compatibility_label.setText(
                     "运行包：/home/user/7 已逐文件校验；参数只写/tmp临时副本"
                 )
-                self.temperature_status_label.setText(
-                    "未启动；点击按钮后读取温度和角度"
-                )
                 self._update_controls()
+                if not self._begin_temperature_session_log(
+                    str(result["identity_host"])
+                ):
+                    return
+                self._start_temperature_monitor()
                 return
             self.preflight_ok = False
             self.deployed = result.get("controller_ready") == "1"
             self.pc_network_profile = result["pc_network"]
             self.compatibility_profile = result["compatibility_profile"]
             profile = self.compatibility_profile
+            self._save_connection_settings(attempted_profile)
             self._save_settings()
             self.host_edit.setText(profile.identity_host)
             uploaded = result.get("upload_results", {})
@@ -1900,12 +2832,9 @@ class MainWindow(QMainWindow):
                     + result.get("controller_detail", ""),
                 )
             self._update_controls()
-            # Temperature telemetry is opt-in.  Connecting to the robot must
-            # not create a second SSH reader until the operator clicks the
-            # visible combined feedback button.
-            self.temperature_status_label.setText(
-                "未启动；点击“启动温度和角度检测”后开始只读采集"
-            )
+            if not self._begin_temperature_session_log(profile.identity_host):
+                return
+            self._start_temperature_monitor()
 
         def failed(exc: Exception) -> None:
             if isinstance(exc, HostKeyConfirmationRequired):
@@ -1924,17 +2853,27 @@ class MainWindow(QMainWindow):
                         accept_companion_host_key=companion_confirmation,
                     )
                 else:
+                    self._end_temperature_session_log("host_key_rejected")
                     self.robot.disconnect()
+                    self._reset_joint_hard_fuses("host_key_rejected")
                     self.compatibility_profile = None
                     self.deployed = False
                     self._update_controls()
                 return
+            self._stop_temperature_monitor(silent=True)
+            self._end_temperature_session_log("connection_failed")
             self.robot.disconnect()
+            self._reset_joint_hard_fuses("connection_failed")
             self.compatibility_profile = None
             self.deployed = False
             self._show_error(exc)
 
-        self._run_task("正在连接并校验 /home/user/7…", connect_read_only, connected, failed)
+        self._run_task(
+            "正在连接并按需准备ECAN、校验/home/user/7…",
+            connect_and_sync,
+            connected,
+            failed,
+        )
 
     def _disconnect_robot(self) -> None:
         if self.robot.running:
@@ -1942,7 +2881,9 @@ class MainWindow(QMainWindow):
             return
         self._reset_test_environment_acknowledgement("disconnect")
         self._stop_temperature_monitor(silent=True)
+        self._end_temperature_session_log("user_disconnect")
         self.robot.disconnect()
+        self._reset_joint_hard_fuses("user_disconnect")
         self.preflight_ok = False
         self.deployed = False
         self.compatibility_profile = None
@@ -2011,6 +2952,9 @@ class MainWindow(QMainWindow):
         # Runtime 7 accepts every combination, including no selected legs
         # and/or no selected joints.  Those states are deliberate no-motion
         # connectivity runs, not errors and not legacy gate conditions.
+        requested = self._requested_joint_axes()
+        if requested and not self._effective_joint_axes():
+            return "当前请求的关节全部处于硬熔断状态，没有可运行关节"
         return ""
 
     def _has_unsupported_joint_selection(self) -> bool:
@@ -2020,7 +2964,7 @@ class MainWindow(QMainWindow):
         if not self.robot.connected:
             QMessageBox.warning(self, "尚未连接", "请先连接 CD1。")
             return
-        remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
         if self.runtime_package is None:
             QMessageBox.critical(
                 self, "CD1运行包不可用", self.runtime_package_error
@@ -2031,79 +2975,91 @@ class MainWindow(QMainWindow):
             local_dir=str(self.runtime_package.directory),
             remote_dir=REMOTE_RUNTIME_DIR,
         )
-        self._append_local_log("操作", "正在逐文件校验并同步 /home/user/7…")
+        if self.ecan_package_path is None or not self.ecan_package_path.is_file():
+            QMessageBox.critical(
+                self,
+                "ECAN安装包不可用",
+                "找不到ECAN安装包：" + str(self.ecan_package_path or "<未配置>"),
+            )
+            return
+        self._append_local_log(
+            "操作",
+            "正在按需校验ECAN安装状态，并逐文件同步/home/user/7…",
+        )
 
-        def deploy_m20s() -> dict[str, str]:
-            return self.robot.ensure_runtime_directory_uploaded(
+        def deploy_packages() -> dict[str, Any]:
+            ecan_result = self.robot.ensure_ecan_runtime(
+                self.ecan_package_path,
+                ECAN_REMOTE_UPLOAD_DIR,
+                sudo_password,
+            )
+            runtime_result = self.robot.ensure_runtime_directory_uploaded(
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
             )
+            runtime_result.update(
+                self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
+            )
+            return {"ecan": ecan_result, "runtime": runtime_result}
 
-        def deployed_m20s(result: dict[str, str]) -> None:
+        def deployed_packages(result: dict[str, Any]) -> None:
             self.deployed = True
+            ecan_result = result["ecan"]
+            runtime_result = result["runtime"]
             log_runtime_event(
                 "cd1.runtime7.sync_completed",
                 remote_dir=REMOTE_RUNTIME_DIR,
-                results=result,
+                ecan=ecan_result,
+                results=runtime_result,
+            )
+            self._append_local_log(
+                "ECAN",
+                _ecan_sync_summary(ecan_result),
             )
             self._append_local_log(
                 "上传",
                 "/home/user/7 已就绪："
-                + ", ".join(f"{name}={state}" for name, state in result.items()),
-            )
-            self._update_controls()
-
-        self._run_task("正在同步 /home/user/7…", deploy_m20s, deployed_m20s)
-        return
-
-        def verify_read_only() -> dict[str, Any]:
-            deployment = self.robot.deploy(self.archive_path, remote_dir, {})
-            profile = self.robot.detect_compatibility(
-                self.pc_network_profile,
-                remote_dir,
-            )
-            paths = write_profile_bundle(
-                profile,
-                self.data_dir / "compatibility",
-            )
-            if not profile.motion_allowed:
-                raise RobotError(
-                    "CompatibilityProfile未选出安全发送路线：" + profile.block_reason
-                )
-            controller = self.robot.select_existing_factory_controller(remote_dir)
-            return {
-                "profile": profile,
-                "paths": paths,
-                "controller": controller,
-                "deployment": deployment,
-            }
-
-        def complete(payload: dict[str, Any]) -> None:
-            self.compatibility_profile = payload["profile"]
-            self.deployed = True
-            result = payload["controller"]
-            self._append_local_log(
-                "核验",
-                f"厂家包已上传并解压：{result['remote_dir']}；依赖核验通过",
+                + ", ".join(
+                    f"{name}={state}" for name, state in runtime_result.items()
+                ),
             )
             self._update_controls()
 
         self._run_task(
-            "正在只读复核…",
-            verify_read_only,
-            complete,
+            "正在校验并同步ECAN与/home/user/7…",
+            deploy_packages,
+            deployed_packages,
         )
 
     def _start_test(self) -> None:
         if not self.robot.connected:
             QMessageBox.warning(self, "尚未连接", "请先连接 CD1。")
             return
+        block_reason = self._motion_block_reason()
+        if block_reason:
+            QMessageBox.warning(
+                self, "动作被硬熔断锁定", humanize_runtime_text(block_reason)
+            )
+            return
         legs = self._selected_legs()
         joints = self._selected_joints()
+        hard_fused_joints = tuple(sorted(self._hard_fused_joints))
+        hard_fuse_labels = [
+            self._hard_fuse_label(axis) for axis in hard_fused_joints
+        ]
+        effective_axes = sorted(
+            self._requested_joint_axes() - set(hard_fused_joints)
+        )
         remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
         params = self._parameters()
         try:
-            self._begin_local_motion_log(legs, joints, params)
+            self._begin_local_motion_log(
+                legs,
+                joints,
+                params,
+                hard_fused_joints=hard_fused_joints,
+            )
         except OSError as exc:
             self._motion_log_path = None
             self._append_local_log(
@@ -2115,6 +3071,11 @@ class MainWindow(QMainWindow):
             remote_dir=remote_dir,
             legs=legs,
             joints=joints,
+            hard_fuse_mask=f"0x{self._hard_fuse_mask():04X}",
+            hard_fused_joints=hard_fuse_labels,
+            effective_joint_axes=[
+                self._hard_fuse_label(axis) for axis in effective_axes
+            ],
             run_until_stopped=True,
             kp_hipx=params.get("kp_hipx"),
             kd_hipx=params.get("kd_hipx"),
@@ -2130,6 +3091,14 @@ class MainWindow(QMainWindow):
             "正在从 /home/user/7 创建临时运行副本；当前腿、关节和参数只写入"
             "/tmp/cd1-runtime7.*，源INI保持不变。",
         )
+        self._append_local_log(
+            "硬熔断",
+            (
+                "本次启动无硬熔断，16/16关节可用"
+                if not hard_fused_joints
+                else "强制被动零力矩：" + "、".join(hard_fuse_labels)
+            ),
+        )
 
         def deploy_and_start_m20s() -> None:
             if self.runtime_package is None:
@@ -2140,12 +3109,14 @@ class MainWindow(QMainWindow):
                 self.runtime_package.directory,
                 REMOTE_RUNTIME_DIR,
             )
+            self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
             self.robot.start_vendor_motion(
                 remote_dir,
                 legs,
-                self.sudo_edit.text(),
+                sudo_password,
                 vendor_parameters=params,
                 joints=joints,
+                hard_fused_joints=hard_fused_joints,
             )
 
         def started_m20s(_: None) -> None:
@@ -2155,6 +3126,8 @@ class MainWindow(QMainWindow):
                 remote_dir=remote_dir,
                 legs=legs,
                 joints=joints,
+                hard_fuse_mask=f"0x{sum(1 << ((leg - 1) * 4 + joint - 1) for leg, joint in hard_fused_joints):04X}",
+                hard_fused_joints=hard_fuse_labels,
                 run_until_stopped=True,
             )
             self._update_controls()
@@ -2164,7 +3137,9 @@ class MainWindow(QMainWindow):
 
         block_reason = self._motion_block_reason()
         if block_reason:
-            QMessageBox.warning(self, "动作被保护锁定", block_reason)
+            QMessageBox.warning(
+                self, "动作被保护锁定", humanize_runtime_text(block_reason)
+            )
             return
         if not self.deployed:
             QMessageBox.warning(
@@ -2222,7 +3197,9 @@ class MainWindow(QMainWindow):
                 message=str(exc),
                 remote_command_sent=0,
             )
-            QMessageBox.warning(self, "疲劳计划未通过", str(exc))
+            QMessageBox.warning(
+                self, "疲劳计划未通过", humanize_runtime_text(str(exc))
+            )
             return
         self._append_local_log(
             "Debug",
@@ -2264,7 +3241,7 @@ class MainWindow(QMainWindow):
             )
             return
         self._append_local_log(
-            "操作", "正在启动J1及J2/J3成对组合保护控制…"
+            "操作", "正在启动侧摆关节及髋关节/膝关节成对组合保护控制…"
         )
 
         def prepare_and_start() -> CompatibilityProfile:
@@ -2283,7 +3260,7 @@ class MainWindow(QMainWindow):
                 limit_plan=limit_plan,
                 wheel_plan=wheel_plan,
                 parameters=params,
-                sudo_password=self.sudo_edit.text(),
+                sudo_password=sudo_password,
                 trace=trace,
             )
             return profile
@@ -2300,12 +3277,25 @@ class MainWindow(QMainWindow):
         )
 
     def _stop_test(self) -> None:
+        if self._stop_in_progress:
+            return
+        remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
+        self._stop_in_progress = True
+
+        def stop_complete(_: str) -> None:
+            self._stop_in_progress = False
+            self._update_controls()
+
+        def stop_failed(exc: Exception) -> None:
+            self._stop_in_progress = False
+            self._show_error(exc)
+
         self._run_task(
             "正在向当前厂家终端发送 Ctrl+C…",
-            lambda: self.robot.stop_vendor_motion(
-                self.remote_dir_edit.text(), self.sudo_edit.text()
-            ),
-            lambda _: self._update_controls(),
+            lambda: self.robot.stop_vendor_motion(remote_dir, sudo_password),
+            stop_complete,
+            stop_failed,
         )
 
     def _restore_services(self) -> None:
@@ -2319,19 +3309,25 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.Yes:
             return
+        sudo_password = self.sudo_edit.text()
         self._run_task(
             "正在恢复服务…",
-            lambda: self.robot.restore_services(self.sudo_edit.text()),
+            lambda: self.robot.restore_services(sudo_password),
             lambda output: QMessageBox.information(self, "服务已恢复", str(output)),
         )
 
     def _append_local_log(self, category: str, message: str) -> None:
-        safe = html.escape(f"[{category}] {message}")
+        safe = html.escape(f"[{category}] {humanize_runtime_text(message)}")
         self.log_view.append(f"<span style='color:#7ED7C7'>{safe}</span>")
         self._append_motion_file_log(f"[{category}] {message}")
 
     def _begin_local_motion_log(
-        self, legs: list[int], joints: list[int], parameters: dict[str, Any]
+        self,
+        legs: list[int],
+        joints: list[int],
+        parameters: dict[str, Any],
+        *,
+        hard_fused_joints: tuple[tuple[int, int], ...] = (),
     ) -> None:
         """Open one PC-local UTF-8 log; nothing is persisted on the robot."""
         log_dir = self.data_dir / "logs"
@@ -2344,6 +3340,11 @@ class MainWindow(QMainWindow):
             "runtime": REMOTE_RUNTIME_DIR,
             "legs": legs,
             "joints": joints,
+            "hard_fused_joints": [
+                {"leg": leg, "joint": joint}
+                for leg, joint in hard_fused_joints
+            ],
+            "hard_fuse_persistence": "connection_only_not_saved",
             "no_motion_connectivity_test": not legs or not joints,
             "parameters": {
                 key: parameters[key]
@@ -2381,16 +3382,154 @@ class MainWindow(QMainWindow):
             self._motion_log_path = None
 
     def _poll_state(self) -> None:
+        connected_now = self.robot.connected
+        if self._last_robot_connected and not connected_now:
+            # Covers an unexpected SSH/transport loss as well as explicit UI
+            # disconnects.  A reconnect always starts with all 16 available.
+            self._reset_joint_hard_fuses("transport_disconnected")
+        self._last_robot_connected = connected_now
+        self._drain_temperature_worker()
+        telemetry_sequence, telemetry_lines = self.robot.telemetry_after(
+            self._temperature_telemetry_sequence
+        )
+        self._temperature_telemetry_sequence = telemetry_sequence
+        if self._temperature_monitor_enabled:
+            for line in telemetry_lines:
+                try:
+                    snapshot = parse_temperature_tap_line(
+                        line,
+                        self.robot.host_label or self.host_edit.text().strip(),
+                        telemetry_sequence,
+                    )
+                    self._temperature_last_tap_monotonic = time.monotonic()
+                    self._apply_temperature_snapshot(
+                        self._temperature_tracker.update(snapshot)
+                    )
+                except Exception as exc:
+                    self._append_local_log(
+                        "反馈", f"进程内温度反馈校验失败：{exc}"
+                    )
         sequence, lines = self.robot.logs_after(self.log_sequence)
         self.log_sequence = sequence
         for line in lines:
-            self.log_view.append(html.escape(line))
+            self.log_view.append(html.escape(humanize_runtime_text(line)))
             self._append_motion_file_log(line)
             self._update_limit_status_from_log(line)
         if lines:
             bar = self.log_view.verticalScrollBar()
             bar.setValue(bar.maximum())
+        self._maintain_temperature_feedback_source()
         self._update_controls()
+
+    def _maintain_temperature_feedback_source(self) -> None:
+        """Restore the standard producer whenever vendor feedback is absent."""
+        running = self.robot.running
+        motion_just_ended = self._temperature_previous_robot_running and not running
+        self._temperature_previous_robot_running = running
+        if (
+            running
+            or not self.robot.connected
+            or not self._temperature_monitor_enabled
+            or self.busy_count > 0
+            or self._temperature_feedback_restore_in_progress
+        ):
+            return
+        now = time.monotonic()
+        last_feedback = (
+            self._temperature_last_sample_monotonic
+            or self._temperature_monitor_started_monotonic
+        )
+        feedback_stale = last_feedback > 0.0 and now - last_feedback >= 6.0
+        if not motion_just_ended and not feedback_stale:
+            return
+        if now - self._temperature_last_restore_attempt_monotonic < 8.0:
+            return
+        self._temperature_last_restore_attempt_monotonic = now
+        self._temperature_feedback_restore_in_progress = True
+        self.busy_count += 1
+        self.status_pill.set_state("busy", "正在恢复实时温度反馈…")
+        self._update_controls()
+        sudo_password = self.sudo_edit.text()
+        worker = Worker(
+            lambda: self.robot.ensure_temperature_feedback_services(
+                sudo_password
+            )
+        )
+
+        def restored(output: str) -> None:
+            compact = " ".join(str(output).split())
+            self._append_local_log(
+                "温度",
+                "厂家反馈结束后已恢复标准反馈服务：" + compact,
+            )
+
+        def failed(exc: Exception) -> None:
+            self._append_local_log(
+                "温度",
+                "自动恢复标准反馈失败，将继续重试兼容路径：" + str(exc),
+            )
+
+        def finished() -> None:
+            self._temperature_feedback_restore_in_progress = False
+            self.busy_count = max(0, self.busy_count - 1)
+            self._update_controls()
+
+        worker.signals.result.connect(restored)
+        worker.signals.error.connect(failed)
+        worker.signals.finished.connect(finished)
+        self.thread_pool.start(worker)
+
+    def _drain_temperature_worker(self) -> None:
+        worker = self._temperature_worker
+        if worker is None:
+            return
+        for kind, value in worker.drain():
+            if kind == "snapshot":
+                if not self._temperature_monitor_enabled:
+                    continue
+                snapshot = value
+                if not isinstance(snapshot, JointFeedbackSnapshot):
+                    continue
+                self._temperature_error_count = 0
+                self._temperature_last_error = ""
+                if time.monotonic() - self._temperature_last_tap_monotonic < 1.0:
+                    continue
+                try:
+                    self._apply_temperature_snapshot(
+                        self._temperature_tracker.update(snapshot)
+                    )
+                except Exception as exc:
+                    self._append_local_log("反馈", f"温度反馈应用失败：{exc}")
+            elif kind == "state":
+                if not self._temperature_monitor_enabled:
+                    continue
+                message = str(value)
+                self.temperature_status_label.setText(
+                    humanize_runtime_text(message)
+                )
+                if (
+                    message.startswith("等待")
+                    and time.monotonic() - self._temperature_last_tap_monotonic
+                    >= 1.0
+                ):
+                    self._clear_temperature_labels()
+            elif kind == "error":
+                if not self._temperature_monitor_enabled:
+                    continue
+                exc = value
+                self._temperature_error_count += 1
+                message = str(exc) or exc.__class__.__name__
+                if (
+                    message != self._temperature_last_error
+                    or self._temperature_error_count in (1, 3, 6)
+                ):
+                    self._append_local_log("反馈", message)
+                self._temperature_last_error = message
+            elif kind == "finished":
+                if self._temperature_worker is worker:
+                    self._temperature_worker = None
+                if self._temperature_monitor_enabled and self.robot.connected:
+                    self.temperature_status_label.setText("反馈线程已停止，可重新启动")
 
     def _update_limit_status_from_log(self, line: str) -> None:
         """Surface only verified limit-search milestones on the main page."""
@@ -2403,21 +3542,22 @@ class MainWindow(QMainWindow):
         if match:
             leg, joint, hit = match.groups()
             self.limit_status_label.setText(
-                f"限位：腿{leg} 关节{joint} 已确认第{hit}侧，正在回退并寻找另一侧。"
+                f"限位：{axis_display_name(leg, joint)} 已确认第{hit}侧，"
+                "正在回退并寻找另一侧。"
             )
             return
         match = _LIMIT_RETURN_RE.search(text)
         if match:
             leg, joint, _hits = match.groups()
             self.limit_status_label.setText(
-                f"限位：腿{leg} 关节{joint} 两侧均已确认，正在回到中点。"
+                f"限位：{axis_display_name(leg, joint)} 两侧均已确认，正在回到中点。"
             )
             return
         match = _LIMIT_COMPLETE_RE.search(text)
         if match:
             leg, joint = match.groups()
             self.limit_status_label.setText(
-                f"限位：腿{leg} 关节{joint} 已完成双侧限位并释放。"
+                f"限位：{axis_display_name(leg, joint)} 已完成双侧限位并释放。"
             )
             return
         if (
@@ -2474,19 +3614,25 @@ class MainWindow(QMainWindow):
             and not busy
         )
         self.deploy_button.setToolTip(
-            "按SHA256比较电脑CD1/7与机器人/home/user/7，仅上传缺失或变化文件"
+            "按需检查ECAN并将缺失DEB上传到/home/user；同时按SHA256同步电脑CD1/7到/home/user/7"
         )
         self.start_button.setToolTip(
             "从/home/user/7创建临时副本，运行后只允许真实Ctrl+C停止"
             if motion_supported
             else gate_text
         )
-        # Stop remains available while the startup worker waits for the 5 s
-        # countdown; it is the GUI equivalent of Ctrl+C.
-        self.stop_button.setEnabled(connected and running)
-        self.ctrl_c_shortcut.setEnabled(connected and running)
+        # Keep one explicit stop path available while the startup worker waits
+        # for the countdown, but disable it after the first request so two
+        # callbacks cannot race on the same PTY.
+        self.stop_button.setEnabled(
+            connected and running and not self._stop_in_progress
+        )
         self.restore_button.setEnabled(connected and not running and not busy)
         self.temperature_monitor_button.setEnabled(True)
+        self.temperature_history_button.setEnabled(True)
+        self.temperature_log_directory_button.setEnabled(
+            not self._temperature_session_log.is_open and not busy
+        )
         selectors_enabled = not running and not busy
         for button in self.leg_buttons:
             button.setEnabled(selectors_enabled)
@@ -2502,6 +3648,9 @@ class MainWindow(QMainWindow):
             and self.test_environment_combo.currentData() != "unconfirmed"
         )
         self.parameter_button.setEnabled(selectors_enabled)
+        self.hard_fuse_button.setEnabled(
+            connected and not running and not busy
+        )
 
         if busy:
             return
@@ -2529,6 +3678,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._stop_temperature_monitor(silent=True)
+        self._end_temperature_session_log("application_close")
         self._save_settings()
         self.robot.disconnect()
         event.accept()
