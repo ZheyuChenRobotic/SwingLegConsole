@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 set "BUILD_ROOT=%~dp0.build\release_exe"
 set "DIST_DIR=%~dp0.."
-set "APP_NAME=CD1_SwingLegConsole_20260807"
+set "APP_NAME=CD1_SwingLegConsole_20260807_v1.5"
 rem The whole payload directory is embedded, including cd1_process_memory_temperature.py.
 if not exist "%BUILD_ROOT%" mkdir "%BUILD_ROOT%"
 

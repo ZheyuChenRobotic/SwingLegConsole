@@ -86,7 +86,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("SwingLegConsoleCD1_Runtime7")
     app.setApplicationDisplayName("CD1关节测试控制台")
-    app.setApplicationVersion("2.0.0-cd1-runtime7")
+    app.setApplicationVersion("1.5-cd1-runtime7")
     app.setOrganizationName("SwingLegRobotTools")
     app.setFont(QFont("Microsoft YaHei UI", 9))
     app.setStyleSheet(APP_STYLE)

@@ -102,7 +102,11 @@ from controller.joint_display_names import (
     leg_short_name,
 )
 from controller.temperature_session_log import TemperatureSessionLog
+from controller.precision_timer import AbsoluteDeadlineTimer, DeadlineSnapshot
+from controller.timed_run_power import TimedRunAwakeGuard, TimedRunPowerError
+from controller.timed_run_stability import TimedRunStabilitySession
 from ui.temperature_log_viewer import TemperatureLogViewerDialog
+from ui.timed_run_report_dialog import TimedRunReportDialog
 from ui.folder_picker import choose_folder
 
 # Retain the historical test/injection name while the implementation now
@@ -160,6 +164,12 @@ class WorkerSignals(QObject):
     result = pyqtSignal(object)
     error = pyqtSignal(object)
     finished = pyqtSignal()
+
+
+class TimedRunSignals(QObject):
+    """Marshal the authoritative timer's worker-thread expiry into Qt."""
+
+    expired = pyqtSignal(object)
 
 
 class Worker(QRunnable):
@@ -1054,6 +1064,27 @@ class MainWindow(QMainWindow):
         # written to QSettings and is cleared at every connection boundary.
         self._hard_fused_joints: set[tuple[int, int]] = set()
         self._last_robot_connected = False
+        # Countdown settings are deliberately session-only.  Presets merely
+        # fill the editor; a run is timed only after the operator explicitly
+        # presses "采用".  Nothing here is written to QSettings.
+        self._countdown_adopted_seconds: int | None = None
+        self._countdown_editor_update = False
+        self._timed_run_active = False
+        self._deadline_timer = AbsoluteDeadlineTimer()
+        self._timed_run_signals = TimedRunSignals(self)
+        self._timed_run_signals.expired.connect(self._timed_run_deadline_reached)
+        self._timed_run_awake_guard = TimedRunAwakeGuard()
+        self._timed_run_started_at: datetime | None = None
+        self._timed_run_stop_reason = ""
+        self._timed_run_stop_requested_ns: int | None = None
+        self._timed_run_disconnect_after_stop = False
+        self._timed_run_session: TimedRunStabilitySession | None = None
+        self._timed_run_temperature_log: TemperatureSessionLog | None = None
+        self._timed_run_report: dict[str, Any] | None = None
+        self._timed_run_previous_robot_running = False
+        self._timed_run_feedback_next_due_ns: int | None = None
+        self._timed_run_last_feedback_identity: tuple[Any, ...] | None = None
+        self._timed_run_metadata: dict[str, Any] = {}
         self._updating_motion_selection = False
         self._fixture_selection_signature: (
             tuple[tuple[int, ...], tuple[int, ...]] | None
@@ -1075,6 +1106,11 @@ class MainWindow(QMainWindow):
         # 100 ms avoids coalescing two real telemetry samples into one GUI
         # update while keeping all SSH work outside the main thread.
         self.poll_timer.start(100)
+        self.countdown_display_timer = QTimer(self)
+        self.countdown_display_timer.setInterval(200)
+        self.countdown_display_timer.timeout.connect(
+            self._refresh_active_countdown_display
+        )
         self._update_controls()
 
     def _build_ui(self) -> None:
@@ -1676,7 +1712,6 @@ class MainWindow(QMainWindow):
     def _apply_motion_selection_rules(self) -> None:
         self._updating_motion_selection = True
         try:
-            sender = self.sender()
             checked_legs = [button for button in self.leg_buttons if button.isChecked()]
 
             for button in self.joint_buttons:
@@ -1803,10 +1838,66 @@ class MainWindow(QMainWindow):
 
     def _build_control_card(self) -> QFrame:
         card, layout = self._card("03  运行测试")
-        warning = QLabel("软件停止不是硬件急停，异常时先按实体急停。")
-        warning.setObjectName("WarningBox")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        self.countdown_preset_buttons: list[QPushButton] = []
+        for label, seconds in (
+            ("30分钟", 30 * 60),
+            ("1小时", 60 * 60),
+            ("2小时", 2 * 60 * 60),
+            ("4小时", 4 * 60 * 60),
+        ):
+            button = QPushButton(label)
+            button.setToolTip("仅填写倒计时；点击下方“采用”后才会启用")
+            button.clicked.connect(
+                lambda _checked=False, value=seconds: self._set_countdown_preset(
+                    value
+                )
+            )
+            preset_row.addWidget(button, 1)
+            self.countdown_preset_buttons.append(button)
+        layout.addLayout(preset_row)
+
+        countdown_row = QHBoxLayout()
+        countdown_row.setSpacing(6)
+        countdown_row.addWidget(QLabel("倒计时"))
+        self.countdown_hour_spin = QSpinBox()
+        self.countdown_hour_spin.setRange(0, 99)
+        self.countdown_hour_spin.setFixedWidth(72)
+        self.countdown_hour_spin.setAlignment(Qt.AlignCenter)
+        self.countdown_hour_spin.setToolTip("最多99小时59分59秒")
+        countdown_row.addWidget(self.countdown_hour_spin)
+        countdown_row.addWidget(QLabel("时"))
+        self.countdown_minute_spin = QSpinBox()
+        self.countdown_minute_spin.setRange(0, 59)
+        self.countdown_minute_spin.setFixedWidth(64)
+        self.countdown_minute_spin.setAlignment(Qt.AlignCenter)
+        countdown_row.addWidget(self.countdown_minute_spin)
+        countdown_row.addWidget(QLabel("分"))
+        self.countdown_second_spin = QSpinBox()
+        self.countdown_second_spin.setRange(0, 59)
+        self.countdown_second_spin.setFixedWidth(64)
+        self.countdown_second_spin.setAlignment(Qt.AlignCenter)
+        countdown_row.addWidget(self.countdown_second_spin)
+        countdown_row.addWidget(QLabel("秒"))
+        self.countdown_adopt_button = QPushButton("采用")
+        self.countdown_adopt_button.setProperty("role", "primary")
+        self.countdown_adopt_button.clicked.connect(self._adopt_countdown)
+        countdown_row.addWidget(self.countdown_adopt_button)
+        countdown_row.addStretch(1)
+        layout.addLayout(countdown_row)
+        self.countdown_status_label = QLabel("未采用 · 将持续运行至手动停止")
+        self.countdown_status_label.setObjectName("CardHint")
+        self.countdown_status_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        layout.addWidget(self.countdown_status_label)
+
+        for editor in (
+            self.countdown_hour_spin,
+            self.countdown_minute_spin,
+            self.countdown_second_spin,
+        ):
+            editor.valueChanged.connect(self._countdown_editor_changed)
 
         self.start_gate_label = QLabel()
         self.start_gate_label.setWordWrap(True)
@@ -1839,6 +1930,252 @@ class MainWindow(QMainWindow):
         self.restore_button.setVisible(False)
         layout.addWidget(self.restore_button)
         return card
+
+    @staticmethod
+    def _format_countdown(seconds: float | int) -> str:
+        whole_seconds = max(0, int(math.ceil(float(seconds))))
+        hours, remainder = divmod(whole_seconds, 3600)
+        minutes, seconds_value = divmod(remainder, 60)
+        return f"{hours:02d}时{minutes:02d}分{seconds_value:02d}秒"
+
+    def _countdown_editor_seconds(self) -> int:
+        return (
+            self.countdown_hour_spin.value() * 3600
+            + self.countdown_minute_spin.value() * 60
+            + self.countdown_second_spin.value()
+        )
+
+    def _set_countdown_preset(self, seconds: int) -> None:
+        if self._timed_run_active:
+            return
+        whole_seconds = max(0, min(int(seconds), 99 * 3600 + 59 * 60 + 59))
+        hours, remainder = divmod(whole_seconds, 3600)
+        minutes, seconds_value = divmod(remainder, 60)
+        self._countdown_editor_update = True
+        try:
+            self.countdown_hour_spin.setValue(hours)
+            self.countdown_minute_spin.setValue(minutes)
+            self.countdown_second_spin.setValue(seconds_value)
+        finally:
+            self._countdown_editor_update = False
+        self._cancel_countdown_adoption()
+
+    def _countdown_editor_changed(self, _value: int) -> None:
+        if self._countdown_editor_update or self._timed_run_active:
+            return
+        self._cancel_countdown_adoption()
+
+    def _cancel_countdown_adoption(self) -> None:
+        self._countdown_adopted_seconds = None
+        if not hasattr(self, "countdown_status_label"):
+            return
+        self.countdown_adopt_button.setText("采用")
+        self.countdown_status_label.setText("未采用 · 将持续运行至手动停止")
+        self.countdown_status_label.setStyleSheet("")
+
+    def _adopt_countdown(self) -> None:
+        if self._timed_run_active:
+            return
+        seconds = self._countdown_editor_seconds()
+        if seconds <= 0:
+            QMessageBox.warning(
+                self,
+                "倒计时时间无效",
+                "倒计时不能为00时00分00秒。请输入时间后再点击“采用”。",
+            )
+            return
+        self._countdown_adopted_seconds = seconds
+        self.countdown_adopt_button.setText("已采用")
+        self.countdown_status_label.setText(
+            f"已采用 · 启动成功后计时 {self._format_countdown(seconds)}"
+        )
+        self.countdown_status_label.setStyleSheet(
+            "color: #2DD4BF; font-weight: 600;"
+        )
+
+    def _record_timed_run_event(
+        self,
+        event_type: str,
+        *,
+        severity: str,
+        message: str,
+        data: Mapping[str, Any] | None = None,
+        session: TimedRunStabilitySession | None = None,
+    ) -> bool:
+        """Best-effort event logging that can never block a safety stop."""
+        target = session or self._timed_run_session
+        if target is None or target.finalized:
+            return False
+        try:
+            target.record_event(
+                event_type,
+                severity=severity,
+                message=message,
+                data=data,
+            )
+            return True
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._append_local_log(
+                "运行报告",
+                f"事件写入失败（{event_type}）：{exc}",
+            )
+            return False
+
+    def _begin_run_reporting(
+        self,
+        *,
+        planned_seconds: int | None,
+        selected_axes: list[tuple[int, int]],
+        hard_fused_axes: tuple[tuple[int, int], ...],
+        parameters: Mapping[str, Any],
+    ) -> bool:
+        """Start one PC-local incremental report after motion is confirmed.
+
+        This method performs no network or robot-control operation.  A
+        reporting failure is surfaced to the caller so the already-running
+        motion can immediately use its normal Ctrl+C stop path.
+        """
+        report_directory = self.temperature_log_dir / "run_reports"
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        temperature_path = self._temperature_session_log.path
+        try:
+            session = TimedRunStabilitySession(
+                report_directory,
+                selected_axes=selected_axes,
+                hard_fused_axes=hard_fused_axes,
+                planned_seconds=planned_seconds,
+                run_id=run_id,
+                temperature_log_path=temperature_path,
+                motion_log_path=self._motion_log_path,
+            )
+        except (OSError, ValueError) as exc:
+            self._append_local_log(
+                "运行报告",
+                f"无法创建增量运行报告，正在安全停止：{exc}",
+            )
+            return False
+
+        dedicated_temperature_log = TemperatureSessionLog(
+            report_directory,
+            log_interval_seconds=5.0,
+        )
+        try:
+            dedicated_temperature_log.start(
+                self.robot.host_label or self.host_edit.text().strip()
+            )
+        except OSError as exc:
+            # The JSONL stability stream already exists and is flushed on
+            # every record.  Keep the run auditable while clearly recording
+            # that the optional chart source could not be created.
+            dedicated_temperature_log = None
+            self._record_timed_run_event(
+                "run_temperature_log_error",
+                severity="error",
+                message=f"本次运行专用温度曲线日志创建失败：{exc}",
+                session=session,
+            )
+
+        self._timed_run_session = session
+        self._timed_run_temperature_log = dedicated_temperature_log
+        self._timed_run_report = None
+        self._timed_run_active = True
+        self._timed_run_started_at = datetime.now().astimezone()
+        self._timed_run_stop_reason = ""
+        self._timed_run_stop_requested_ns = None
+        self._timed_run_disconnect_after_stop = False
+        self._timed_run_feedback_next_due_ns = time.monotonic_ns()
+        self._timed_run_last_feedback_identity = None
+        self._timed_run_metadata = {
+            "robot_host": self.robot.host_label or self.host_edit.text().strip(),
+            "selected_legs": sorted({leg for leg, _joint in selected_axes}),
+            "selected_joints": sorted({joint for _leg, joint in selected_axes}),
+            "parameters": dict(parameters),
+        }
+        self._record_timed_run_event(
+            "run_started",
+            severity="info",
+            message=(
+                "远端运行已确认，开始不限时记录"
+                if planned_seconds is None
+                else f"远端运行已确认，开始倒计时{planned_seconds}秒"
+            ),
+            data=self._timed_run_metadata,
+            session=session,
+        )
+        self._timed_run_previous_robot_running = self.robot.running
+
+        if planned_seconds is None:
+            self.countdown_status_label.setText("不限时运行中 · 手动停止后生成报告")
+            self.countdown_status_label.setStyleSheet(
+                "color: #4FA7FF; font-weight: 600;"
+            )
+            return True
+
+        try:
+            self._timed_run_awake_guard.acquire()
+            self._deadline_timer.start(
+                planned_seconds,
+                on_expire=lambda snapshot: self._timed_run_signals.expired.emit(
+                    snapshot
+                ),
+            )
+        except (TimedRunPowerError, ValueError, RuntimeError) as exc:
+            self._record_timed_run_event(
+                "timer_start_error",
+                severity="error",
+                message=f"定时器或Windows防休眠启动失败：{exc}",
+                session=session,
+            )
+            try:
+                self._timed_run_awake_guard.release()
+            except TimedRunPowerError:
+                pass
+            self._append_local_log(
+                "定时运行",
+                f"定时保护无法可靠启动，正在安全停止：{exc}",
+            )
+            return False
+        self.countdown_display_timer.start()
+        self._refresh_active_countdown_display()
+        self._append_local_log(
+            "定时运行",
+            f"倒计时已从远端运行确认时刻开始：{self._format_countdown(planned_seconds)}；"
+            "已阻止Windows系统休眠，允许关闭屏幕。",
+        )
+        return True
+
+    def _timed_run_deadline_reached(self, snapshot: DeadlineSnapshot) -> None:
+        if not self._timed_run_active:
+            return
+        if self._stop_in_progress:
+            # The first operator action owns the verdict.  If Manual Stop was
+            # requested before the deadline, a later timer signal must not
+            # relabel that early stop as a successful timed completion merely
+            # because remote Ctrl+C acknowledgement took longer.
+            return
+        self.countdown_status_label.setText("倒计时已到 · 正在安全停止……")
+        self.countdown_status_label.setStyleSheet(
+            "color: #FF6078; font-weight: 700;"
+        )
+        self._request_test_stop("timer_expired")
+        self._record_timed_run_event(
+            "timer_expired",
+            severity="info",
+            message="倒计时到点，已进入现有Ctrl+C安全停止流程",
+            data={"planned_seconds": snapshot.planned_seconds},
+        )
+
+    def _refresh_active_countdown_display(self) -> None:
+        if not self._timed_run_active or not self._deadline_timer.snapshot().running:
+            return
+        snapshot = self._deadline_timer.snapshot()
+        self.countdown_status_label.setText(
+            f"倒计时 {self._format_countdown(snapshot.remaining_seconds)}"
+        )
+        color = "#F3B65A" if snapshot.remaining_seconds <= 300.0 else "#2DD4BF"
+        self.countdown_status_label.setStyleSheet(
+            f"color: {color}; font-weight: 700;"
+        )
 
     def _build_temperature_card(self) -> QFrame:
         card = QFrame()
@@ -2211,12 +2548,142 @@ class MainWindow(QMainWindow):
                 )
         if observed_temperatures:
             self.robot.update_reference_temperature(max(observed_temperatures))
+        # Safety evaluation must precede every report/history disk write.  A
+        # full or failing disk can degrade the report, never delay a 110°C or
+        # configured high-temperature stop.
+        self._apply_timed_hard_temperature_limit(observed_temperatures)
+        self._record_timed_run_feedback(snapshot)
         self._update_temperature_alarm(observed_temperatures, hot_readings)
         local_time = snapshot.captured_at.astimezone().strftime("%H:%M:%S")
         self.temperature_status_label.setText(
             f"{snapshot.control_host} · 温度+角度 16/16 · 5 Hz · {local_time}"
         )
         self._append_temperature_history(snapshot)
+
+    def _record_timed_run_feedback(
+        self, snapshot: TrackedJointFeedbackSnapshot
+    ) -> None:
+        session = self._timed_run_session
+        if not self._timed_run_active or session is None or session.finalized:
+            return
+
+        dedicated_log = self._timed_run_temperature_log
+        if dedicated_log is not None:
+            try:
+                dedicated_log.record_if_due(snapshot)
+            except (OSError, ValueError) as exc:
+                self._record_timed_run_event(
+                    "run_temperature_log_error",
+                    severity="error",
+                    message=f"本次运行温度曲线写入失败：{exc}",
+                    session=session,
+                )
+                try:
+                    dedicated_log.close("write_error")
+                except OSError:
+                    pass
+                self._timed_run_temperature_log = None
+
+        identity = (
+            snapshot.source_timestamp_ns,
+            snapshot.source_frame_id,
+            snapshot.captured_at.isoformat(),
+        )
+        if identity == self._timed_run_last_feedback_identity:
+            return
+
+        now_ns = time.monotonic_ns()
+        next_due = self._timed_run_feedback_next_due_ns
+        if next_due is None:
+            next_due = now_ns
+        # Stability accounting is intentionally passive and limited to 1 Hz.
+        # It observes data already used by the UI and never sends a probe or
+        # adds work to the controller command path.
+        if now_ns < next_due:
+            return
+        one_second_ns = 1_000_000_000
+        grace_ns = 500_000_000
+        try:
+            while next_due + grace_ns < now_ns:
+                session.record_feedback_missing(
+                    "被动温度/角度记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += one_second_ns
+            samples = {
+                axis: {
+                    "angle_deg": math.degrees(tracked.raw.position_rad),
+                    "motor_celsius": tracked.raw.motor_celsius,
+                    "driver_celsius": tracked.raw.driver_celsius,
+                }
+                for axis, tracked in snapshot.joints.items()
+            }
+            session.record_feedback(samples, captured_ns=now_ns)
+            self._timed_run_last_feedback_identity = identity
+            self._timed_run_feedback_next_due_ns = max(
+                next_due + one_second_ns,
+                now_ns + one_second_ns,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            self._append_local_log(
+                "运行报告",
+                f"增量温度/角度统计写入失败：{exc}",
+            )
+
+    def _record_timed_run_missing_if_due(self) -> None:
+        session = self._timed_run_session
+        next_due = self._timed_run_feedback_next_due_ns
+        if (
+            not self._timed_run_active
+            or session is None
+            or session.finalized
+            or next_due is None
+        ):
+            return
+        now_ns = time.monotonic_ns()
+        one_second_ns = 1_000_000_000
+        grace_ns = 500_000_000
+        try:
+            while next_due + grace_ns < now_ns:
+                session.record_feedback_missing(
+                    "被动温度/角度记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += one_second_ns
+            self._timed_run_feedback_next_due_ns = next_due
+        except (OSError, ValueError) as exc:
+            self._append_local_log("运行报告", f"反馈缺失记录失败：{exc}")
+
+    def _apply_timed_hard_temperature_limit(
+        self, observed_temperatures: list[float]
+    ) -> None:
+        session = self._timed_run_session
+        # The non-configurable 110°C ceiling applies only to an explicitly
+        # adopted countdown.  The existing configured alarm remains active in
+        # all modes and may stop earlier.
+        if (
+            not self._timed_run_active
+            or self._countdown_adopted_seconds is None
+            or not observed_temperatures
+            or max(observed_temperatures) <= 110.0
+            or self._stop_in_progress
+        ):
+            return
+        maximum = max(observed_temperatures)
+        self._request_test_stop("high_temperature", disconnect_after=True)
+        if session is not None and not session.finalized:
+            self._record_timed_run_event(
+                "high_temperature",
+                severity="error",
+                message=f"定时运行温度超过不可提高的110°C上限：{maximum:.1f}°C",
+                data={"maximum_celsius": maximum, "hard_limit_celsius": 110.0},
+                session=session,
+            )
+        self._append_local_log(
+            "高温保护",
+            f"定时运行检测到 {maximum:.1f}°C（硬上限110°C），正在安全停止；"
+            "确认退出后将断开连接。",
+        )
 
     def _update_temperature_alarm(
         self,
@@ -2246,7 +2713,25 @@ class MainWindow(QMainWindow):
                     "高温保护",
                     "已触发自动停止；温度恢复后不会自动重新启动测试",
                 )
-                self._stop_test()
+                session = self._timed_run_session
+                self._request_test_stop(
+                    "high_temperature",
+                    disconnect_after=self._countdown_adopted_seconds is not None,
+                )
+                if session is not None and not session.finalized:
+                    self._record_timed_run_event(
+                        "high_temperature",
+                        severity="error",
+                        message=(
+                            f"达到用户设置的自动停止阈值"
+                            f"{self.temperature_warning_celsius:.0f}°C"
+                        ),
+                        data={
+                            "maximum_celsius": max(observed_temperatures),
+                            "configured_limit_celsius": self.temperature_warning_celsius,
+                        },
+                        session=session,
+                    )
             return
 
         # A complete frame contains exactly 16 motor and 16 driver values.
@@ -2648,7 +3133,14 @@ class MainWindow(QMainWindow):
             self._update_controls()
 
         worker.signals.finished.connect(done)
-        self.thread_pool.start(worker)
+        try:
+            self.thread_pool.start(worker)
+        except Exception:
+            # Keep the busy-state accounting transactional if Qt refuses the
+            # task synchronously (for example during application shutdown).
+            self.busy_count = max(0, self.busy_count - 1)
+            self._update_controls()
+            raise
 
     def _show_error(self, exc: Exception) -> None:
         message = humanize_runtime_text(str(exc) or exc.__class__.__name__)
@@ -3043,6 +3535,7 @@ class MainWindow(QMainWindow):
             return
         legs = self._selected_legs()
         joints = self._selected_joints()
+        planned_seconds = self._countdown_adopted_seconds
         hard_fused_joints = tuple(sorted(self._hard_fused_joints))
         hard_fuse_labels = [
             self._hard_fuse_label(axis) for axis in hard_fused_joints
@@ -3130,6 +3623,16 @@ class MainWindow(QMainWindow):
                 hard_fused_joints=hard_fuse_labels,
                 run_until_stopped=True,
             )
+            reporting_ready = self._begin_run_reporting(
+                planned_seconds=planned_seconds,
+                selected_axes=[
+                    (leg, joint) for leg in legs for joint in joints
+                ],
+                hard_fused_axes=hard_fused_joints,
+                parameters=params,
+            )
+            if not reporting_ready:
+                self._request_test_stop("runtime_error")
             self._update_controls()
 
         self._run_task("正在启动 /home/user/7 厂家程序…", deploy_and_start_m20s, started_m20s)
@@ -3277,26 +3780,309 @@ class MainWindow(QMainWindow):
         )
 
     def _stop_test(self) -> None:
+        self._request_test_stop("manual_stop")
+
+    @staticmethod
+    def _stop_reason_priority(reason: str) -> int:
+        return {
+            "hard_fuse": 100,
+            "high_temperature": 90,
+            "ssh_disconnect": 80,
+            "runtime_error": 70,
+            "remote_process_exit": 65,
+            "timer_expired": 50,
+            "manual_stop": 40,
+        }.get(reason, 10)
+
+    def _promote_stop_reason(self, reason: str) -> str:
+        """Keep the highest-priority cause observed during this run."""
+        normalized_reason = str(reason).strip() or "runtime_error"
+        if (
+            not self._timed_run_stop_reason
+            or self._stop_reason_priority(normalized_reason)
+            > self._stop_reason_priority(self._timed_run_stop_reason)
+        ):
+            self._timed_run_stop_reason = normalized_reason
+        return self._timed_run_stop_reason
+
+    def _request_test_stop(
+        self,
+        reason: str,
+        *,
+        disconnect_after: bool = False,
+    ) -> None:
+        """Serialize every stop source onto the existing PTY Ctrl+C path."""
+        normalized_reason = str(reason).strip() or "runtime_error"
+        self._promote_stop_reason(normalized_reason)
+        self._timed_run_disconnect_after_stop = (
+            self._timed_run_disconnect_after_stop or disconnect_after
+        )
         if self._stop_in_progress:
             return
         remote_dir = self.remote_dir_edit.text()
         sudo_password = self.sudo_edit.text()
         self._stop_in_progress = True
+        self._timed_run_stop_requested_ns = time.monotonic_ns()
+        if self._deadline_timer.snapshot().running:
+            self._deadline_timer.cancel()
+        self.countdown_display_timer.stop()
 
         def stop_complete(_: str) -> None:
             self._stop_in_progress = False
+            report = self._finish_run_reporting(
+                self._timed_run_stop_reason or normalized_reason,
+                stop_confirmed=True,
+            )
+            if self._timed_run_disconnect_after_stop and self.robot.connected:
+                self._disconnect_robot()
             self._update_controls()
+            if report is not None:
+                TimedRunReportDialog(report, self).exec_()
 
         def stop_failed(exc: Exception) -> None:
             self._stop_in_progress = False
+            report = self._finish_run_reporting(
+                self._timed_run_stop_reason or normalized_reason,
+                stop_confirmed=False,
+            )
             self._show_error(exc)
+            if report is not None:
+                TimedRunReportDialog(report, self).exec_()
 
-        self._run_task(
-            "正在向当前厂家终端发送 Ctrl+C…",
-            lambda: self.robot.stop_vendor_motion(remote_dir, sudo_password),
-            stop_complete,
-            stop_failed,
+        try:
+            self._run_task(
+                "正在向当前厂家终端发送 Ctrl+C…",
+                lambda: self.robot.stop_vendor_motion(remote_dir, sudo_password),
+                stop_complete,
+                stop_failed,
+            )
+        except Exception as exc:
+            # A local scheduling failure is not a remote stop confirmation.
+            self._stop_in_progress = False
+            report = self._finish_run_reporting(
+                self._timed_run_stop_reason or normalized_reason,
+                stop_confirmed=False,
+            )
+            self._show_error(exc)
+            if report is not None:
+                TimedRunReportDialog(report, self).exec_()
+            return
+
+        # Schedule the single Ctrl+C worker first.  Incremental report I/O is
+        # deliberately best effort and must never delay the safety action.
+        severity = (
+            "error"
+            if normalized_reason
+            in {
+                "hard_fuse",
+                "high_temperature",
+                "ssh_disconnect",
+                "runtime_error",
+                "remote_process_exit",
+            }
+            else "info"
         )
+        self._record_timed_run_event(
+            "stop_requested",
+            severity=severity,
+            message=f"请求停止：{normalized_reason}",
+            data={"reason": normalized_reason},
+        )
+
+    def _finish_run_reporting(
+        self,
+        stop_reason: str,
+        *,
+        stop_confirmed: bool,
+    ) -> dict[str, Any] | None:
+        """Converge all endings onto one idempotent local report finalizer."""
+        if self._deadline_timer.snapshot().running:
+            self._deadline_timer.cancel()
+        self.countdown_display_timer.stop()
+        try:
+            self._timed_run_awake_guard.release()
+        except TimedRunPowerError as exc:
+            self._append_local_log("定时运行", f"Windows防休眠状态恢复失败：{exc}")
+
+        session = self._timed_run_session
+        dedicated_log = self._timed_run_temperature_log
+        temperature_path = dedicated_log.path if dedicated_log is not None else None
+        if dedicated_log is not None:
+            try:
+                dedicated_log.close(stop_reason)
+            except OSError as exc:
+                if session is not None and not session.finalized:
+                    self._record_timed_run_event(
+                        "run_temperature_log_error",
+                        severity="error",
+                        message=f"本次运行温度曲线收尾失败：{exc}",
+                        session=session,
+                    )
+
+        report: dict[str, Any] | None = None
+        if session is not None:
+            try:
+                raw_report: dict[str, Any] | None = None
+                materialization_error: Exception | None = None
+                # The session freezes its verdict exactly once and can safely
+                # retry only a missing JSON/TXT artifact.  One immediate retry
+                # handles transient rename/antivirus contention without ever
+                # touching the already-closed incremental JSONL again.
+                for attempt in range(2):
+                    try:
+                        raw_report = session.finalize(
+                            stop_reason=stop_reason,
+                            stop_confirmed=stop_confirmed,
+                            temperature_log_path=temperature_path,
+                            motion_log_path=self._motion_log_path,
+                        )
+                        break
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        materialization_error = exc
+                        if attempt == 0:
+                            self._append_local_log(
+                                "运行报告",
+                                f"报告物化首次失败，正在补写缺失文件：{exc}",
+                            )
+                if raw_report is None:
+                    assert materialization_error is not None
+                    raise materialization_error
+                raw_report.update(self._timed_run_metadata)
+                raw_report["started_at"] = raw_report.get("start")
+                raw_report["ended_at"] = raw_report.get("end")
+                stop_requested_ns = self._timed_run_stop_requested_ns
+                if stop_requested_ns is not None:
+                    raw_report["stop_requested_elapsed_seconds"] = max(
+                        0.0,
+                        (stop_requested_ns - session.start_ns) / 1_000_000_000.0,
+                    )
+                    raw_report["stop_confirmation_latency_seconds"] = max(
+                        0.0,
+                        (time.monotonic_ns() - stop_requested_ns)
+                        / 1_000_000_000.0,
+                    )
+                self._rewrite_enriched_run_report(raw_report)
+                report = self._report_for_dialog(raw_report)
+                self._timed_run_report = report
+                self._append_local_log(
+                    "运行报告",
+                    f"本次运行{'成功' if raw_report.get('result') == 'success' else '失败'}；"
+                    f"TXT={raw_report.get('summary_text_path')}；"
+                    f"JSON={raw_report.get('json_path')}",
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._append_local_log("运行报告", f"报告收尾失败：{exc}")
+
+        planned_seconds = self._countdown_adopted_seconds
+        self._timed_run_active = False
+        self._timed_run_session = None
+        self._timed_run_temperature_log = None
+        self._timed_run_feedback_next_due_ns = None
+        self._timed_run_last_feedback_identity = None
+        self._timed_run_previous_robot_running = False
+        self._countdown_adopted_seconds = None
+        self.countdown_adopt_button.setText("采用")
+        if planned_seconds is None:
+            self.countdown_status_label.setText("不限时运行已结束 · 已生成报告")
+        else:
+            self.countdown_status_label.setText(
+                f"本次倒计时已结束 · {self._format_countdown(planned_seconds)}"
+            )
+        self.countdown_status_label.setStyleSheet(
+            "color: #7F90A9; font-weight: 600;"
+        )
+        return report
+
+    def _rewrite_enriched_run_report(self, report: Mapping[str, Any]) -> None:
+        json_path = Path(str(report.get("json_path", "")))
+        if json_path.is_file():
+            temporary = json_path.with_suffix(json_path.suffix + ".tmp")
+            temporary.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(json_path)
+
+        summary_path = Path(str(report.get("summary_text_path", "")))
+        if summary_path.is_file():
+            with summary_path.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.write("\n控制与停止补充：\n")
+                stream.write(
+                    f"机器人：{report.get('robot_host') or '未提供'}\n"
+                )
+                stream.write(
+                    "Ctrl+C请求时刻（相对启动）："
+                    f"{report.get('stop_requested_elapsed_seconds', '未提供')} 秒\n"
+                )
+                stream.write(
+                    "停止确认耗时："
+                    f"{report.get('stop_confirmation_latency_seconds', '未提供')} 秒\n"
+                )
+                stream.write("参数快照：\n")
+                for key, value in sorted(
+                    dict(report.get("parameters") or {}).items()
+                ):
+                    stream.write(f"- {key}={value}\n")
+
+    def _report_for_dialog(self, raw_report: Mapping[str, Any]) -> dict[str, Any]:
+        report = dict(raw_report)
+        report["started_at"] = report.get("start")
+        report["ended_at"] = report.get("end")
+        for field in ("selected_axes", "hard_fused_axes"):
+            converted_axes: list[tuple[int, int]] = []
+            for axis in report.get(field) or []:
+                match = re.fullmatch(r"L([1-4])J([1-4])", str(axis))
+                if match is not None:
+                    converted_axes.append(
+                        (int(match.group(1)), int(match.group(2)))
+                    )
+            report[field] = converted_axes
+        source_stats = report.get("joint_stats")
+        normalized_stats: list[dict[str, Any]] = []
+        if isinstance(source_stats, Mapping):
+            for axis, raw_stat in sorted(source_stats.items()):
+                if not isinstance(raw_stat, Mapping):
+                    continue
+                match = re.fullmatch(r"L([1-4])J([1-4])", str(axis))
+                if match is None:
+                    continue
+                leg, joint = int(match.group(1)), int(match.group(2))
+                stat = dict(raw_stat)
+                stat.update(
+                    {
+                        "leg": leg,
+                        "joint": joint,
+                        "display_name": axis_display_name(leg, joint),
+                        "samples": stat.get("sample_count"),
+                        "motor_avg_c": stat.get("motor_temperature_average_c"),
+                        "motor_max_c": stat.get("motor_temperature_max_c"),
+                        "driver_avg_c": stat.get("driver_temperature_average_c"),
+                        "driver_max_c": stat.get("driver_temperature_max_c"),
+                        "longest_gap_seconds": stat.get(
+                            "longest_read_interval_seconds"
+                        ),
+                        "stationary": stat.get("long_time_stationary"),
+                        "data_timeout": stat.get("long_time_read_failure"),
+                        "status": stat.get("assessment"),
+                    }
+                )
+                normalized_stats.append(stat)
+        report["joint_stats"] = normalized_stats
+        normalized_events: list[dict[str, Any]] = []
+        for raw_event in report.get("events") or []:
+            if not isinstance(raw_event, Mapping):
+                continue
+            normalized_events.append(
+                {
+                    "at": f"+{float(raw_event.get('elapsed_seconds', 0.0)):.3f}s",
+                    "level": raw_event.get("severity", "info"),
+                    "event": raw_event.get("event_type", "事件"),
+                    "message": raw_event.get("message", ""),
+                }
+            )
+        report["events"] = normalized_events
+        return report
 
     def _restore_services(self) -> None:
         answer = QMessageBox.question(
@@ -3387,6 +4173,31 @@ class MainWindow(QMainWindow):
             # Covers an unexpected SSH/transport loss as well as explicit UI
             # disconnects.  A reconnect always starts with all 16 available.
             self._reset_joint_hard_fuses("transport_disconnected")
+            if self._timed_run_active:
+                session = self._timed_run_session
+                if session is not None and not session.finalized:
+                    self._record_timed_run_event(
+                        "ssh_disconnect",
+                        severity="error",
+                        message=(
+                            "SSH控制连接在运行中断开；不会自动恢复运动，"
+                            "远端停止状态无法确认"
+                        ),
+                        session=session,
+                    )
+                stop_reason = self._promote_stop_reason("ssh_disconnect")
+                report = self._finish_run_reporting(
+                    stop_reason,
+                    stop_confirmed=False,
+                )
+                QMessageBox.critical(
+                    self,
+                    "运行异常中断",
+                    "SSH控制连接已断开，程序不会自动恢复运动。\n"
+                    "远端停止状态未确认，请立即现场检查并准备实体急停。",
+                )
+                if report is not None:
+                    TimedRunReportDialog(report, self).exec_()
         self._last_robot_connected = connected_now
         self._drain_temperature_worker()
         telemetry_sequence, telemetry_lines = self.robot.telemetry_after(
@@ -3415,9 +4226,45 @@ class MainWindow(QMainWindow):
             self.log_view.append(html.escape(humanize_runtime_text(line)))
             self._append_motion_file_log(line)
             self._update_limit_status_from_log(line)
+            if (
+                self._timed_run_active
+                and "硬熔断" in line
+                and ("不一致" in line or "闭锁停止" in line)
+            ):
+                session = self._timed_run_session
+                if session is not None and not session.finalized:
+                    self._record_timed_run_event(
+                        "hard_fuse",
+                        severity="error",
+                        message="硬熔断帧校验异常，远端已按最高优先级闭锁停止",
+                        data={"log_line": line},
+                        session=session,
+                    )
+                self._promote_stop_reason("hard_fuse")
         if lines:
             bar = self.log_view.verticalScrollBar()
             bar.setValue(bar.maximum())
+        self._record_timed_run_missing_if_due()
+        running_now = self.robot.running
+        if (
+            self._timed_run_active
+            and self._timed_run_previous_robot_running
+            and not running_now
+            and not self._stop_in_progress
+        ):
+            reason = self._promote_stop_reason("remote_process_exit")
+            session = self._timed_run_session
+            if session is not None and not session.finalized:
+                self._record_timed_run_event(
+                    "runtime_error",
+                    severity="error",
+                    message=f"远端运行进程在未收到本机停止确认前退出：{reason}",
+                    session=session,
+                )
+            report = self._finish_run_reporting(reason, stop_confirmed=True)
+            if report is not None:
+                TimedRunReportDialog(report, self).exec_()
+        self._timed_run_previous_robot_running = running_now
         self._maintain_temperature_feedback_source()
         self._update_controls()
 
@@ -3651,6 +4498,13 @@ class MainWindow(QMainWindow):
         self.hard_fuse_button.setEnabled(
             connected and not running and not busy
         )
+        countdown_editor_enabled = not running and not busy and not self._timed_run_active
+        for button in self.countdown_preset_buttons:
+            button.setEnabled(countdown_editor_enabled)
+        self.countdown_hour_spin.setEnabled(countdown_editor_enabled)
+        self.countdown_minute_spin.setEnabled(countdown_editor_enabled)
+        self.countdown_second_spin.setEnabled(countdown_editor_enabled)
+        self.countdown_adopt_button.setEnabled(countdown_editor_enabled)
 
         if busy:
             return
@@ -3662,8 +4516,13 @@ class MainWindow(QMainWindow):
             self.status_pill.set_state("idle", "未连接")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.robot.running or self.busy_count:
-            reason = "motion_running" if self.robot.running else "background_task_running"
+        if self.robot.running or self.busy_count or self._timed_run_active:
+            if self.robot.running:
+                reason = "motion_running"
+            elif self._timed_run_active:
+                reason = "run_report_pending"
+            else:
+                reason = "background_task_running"
             log_runtime_event(
                 "application.close_blocked",
                 reason=reason,
@@ -3672,13 +4531,23 @@ class MainWindow(QMainWindow):
             message = (
                 "为避免失去控制，请先停止测试进程再关闭窗口。"
                 if self.robot.running
-                else "连接、预检或部署任务仍在后台执行，请等待任务结束后再关闭窗口。"
+                else (
+                    "本次运行正在生成最终报告，请等待结束弹窗出现后再关闭窗口。"
+                    if self._timed_run_active
+                    else "连接、预检或部署任务仍在后台执行，请等待任务结束后再关闭窗口。"
+                )
             )
             QMessageBox.warning(self, "当前任务尚未安全结束", message)
             event.ignore()
             return
         self._stop_temperature_monitor(silent=True)
         self._end_temperature_session_log("application_close")
+        if self._deadline_timer.snapshot().running:
+            self._deadline_timer.cancel()
+        try:
+            self._timed_run_awake_guard.release()
+        except TimedRunPowerError:
+            pass
         self._save_settings()
         self.robot.disconnect()
         event.accept()
