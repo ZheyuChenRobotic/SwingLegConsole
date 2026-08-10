@@ -626,6 +626,7 @@ class TemperatureStreamClient:
         sample_interval: float = 0.2,
         stale_timeout: float = 3.0,
         process_tap_source_path: Path | None = None,
+        exclusive_feedback_collector: bool = False,
     ) -> None:
         host = identity_host.strip()
         if not host:
@@ -653,6 +654,14 @@ class TemperatureStreamClient:
         self.known_hosts_path = known_hosts_path
         self.sample_interval = float(sample_interval)
         self.stale_timeout = float(stale_timeout)
+        # ``exclusive_feedback_collector`` means collector B is the only
+        # monitoring owner.  It does not mean that B is pinned to one network
+        # interface: CD1 Runtime7 exposes the same feedback through different
+        # compatible sources depending on whether the vendor process is idle
+        # or running.  B therefore probes the profiles below sequentially,
+        # closing one remote capture before opening the next.  A never opens a
+        # feedback receiver of its own and only consumes B's local snapshots.
+        self.exclusive_feedback_collector = bool(exclusive_feedback_collector)
         self._process_tap_source: str | None = None
         if process_tap_source_path is not None:
             try:
@@ -671,12 +680,26 @@ class TemperatureStreamClient:
         self._stop_event = threading.Event()
         self._resource_lock = threading.Lock()
         self._client: paramiko.SSHClient | None = None
+        self._client_host: str | None = None
         self._channel: paramiko.Channel | None = None
         self._trigger_channel: paramiko.Channel | None = None
         self._remote_pid: int | None = None
+        self._remote_host: str | None = None
         self._remote_trigger_pid: int | None = None
+        self._remote_trigger_host: str | None = None
         self._remote_interface: str | None = None
         self._remote_mode: str | None = None
+        self._requested_profile_mode: str | None = None
+        self._active_profile_mode: str | None = None
+        self._active_profile_has_snapshot = False
+        self._active_process_startup_timeout: int | None = None
+        self._profile_switch_event = threading.Event()
+        self._startup_handshake_in_progress = False
+        self._startup_owner_uncertain = False
+        self._startup_host: str | None = None
+        self._startup_mode: str | None = None
+        self._startup_interface: str | None = None
+        self._startup_kind: str | None = None
         # The fixed 468-byte JointsData CDR sample is carried in 626/658-byte
         # Ethernet frames on current CD1 AOS releases. Keep a compatibility
         # margin, require the RTPS magic at the start of the UDP payload, and
@@ -727,15 +750,295 @@ class TemperatureStreamClient:
             )
         self._profiles = tuple(dict.fromkeys(profiles))
 
+    def request_profile(self, mode: str) -> bool:
+        """Ask the same collector B to hand off to another source now.
+
+        The worker/thread is not replaced.  The current remote capture is
+        closed by ``run`` before the requested profile can open, preserving
+        the single-B invariant while avoiding the normal silence timeout.
+        """
+
+        normalized = str(mode).strip().lower()
+        if normalized not in {profile.mode for profile in self._profiles}:
+            raise TemperatureReadError(f"温度采集器不支持反馈源：{normalized}")
+        with self._resource_lock:
+            if (
+                self._active_profile_mode == normalized
+                and self._requested_profile_mode is None
+            ):
+                # A normal idle probe starts process memory with a short
+                # timeout. PID ownership alone does not mean that probe can
+                # survive the vendor countdown. If it has never produced a
+                # real frame, an explicit motion request must upgrade the same
+                # B sequentially to the 30-second pre-warm instead of being
+                # incorrectly deduplicated.
+                process_probe_needs_prewarm = (
+                    normalized == "process"
+                    and not self._active_profile_has_snapshot
+                    and self._active_process_startup_timeout != 30
+                )
+                if not process_probe_needs_prewarm:
+                    return False
+            self._requested_profile_mode = normalized
+            self._profile_switch_event.set()
+        return True
+
+    def _requested_profile_mode_snapshot(
+        self,
+        *,
+        acknowledge_wakeup: bool = False,
+    ) -> str | None:
+        with self._resource_lock:
+            requested = self._requested_profile_mode
+            if acknowledge_wakeup:
+                # The desired mode deliberately remains pending until that
+                # exact source has completed its remote PID handshake.  Only
+                # the edge used to wake the current read/backoff is consumed.
+                self._profile_switch_event.clear()
+        return requested
+
+    def _requested_profile_snapshot(self) -> _CaptureProfile | None:
+        requested = self._requested_profile_mode_snapshot()
+        if requested is None:
+            return None
+        return next(
+            profile for profile in self._profiles if profile.mode == requested
+        )
+
+    def _confirm_requested_profile_started(
+        self,
+        profile: _CaptureProfile,
+    ) -> None:
+        """Mark a source active only after its exact remote owner is known.
+
+        ``run`` deliberately does not publish an attempted profile as active.
+        Before this PID handshake completes, a same-mode request must remain a
+        real pending target: otherwise a failing first attempt could consume
+        the motion-start edge and silently rotate away from the requested
+        source.
+        """
+
+        with self._resource_lock:
+            self._active_profile_mode = profile.mode
+            self._active_profile_has_snapshot = False
+            if profile.mode != "process":
+                self._active_process_startup_timeout = None
+            requested = self._requested_profile_mode
+            requested_profile = (
+                next(
+                    (
+                        candidate
+                        for candidate in self._profiles
+                        if candidate.mode == requested
+                    ),
+                    None,
+                )
+                if requested is not None
+                else None
+            )
+            if requested_profile == profile:
+                # A motion pre-warm request may arrive while an ordinary
+                # three-second process probe is still waiting for its PID.
+                # That PID proves ownership only; it does not upgrade the
+                # already-running helper. Keep the process target and switch
+                # edge pending so this short attempt closes sequentially and
+                # the next attempt starts with the full 30-second pre-warm.
+                short_process_probe_cannot_satisfy_prewarm = (
+                    profile.mode == "process"
+                    and self._active_process_startup_timeout != 30
+                    and not self._active_profile_has_snapshot
+                )
+                if short_process_probe_cannot_satisfy_prewarm:
+                    return
+                self._requested_profile_mode = None
+                self._profile_switch_event.clear()
+
+    def _pending_owner_host(self) -> str | None:
+        with self._resource_lock:
+            if (
+                (self._startup_handshake_in_progress or self._startup_owner_uncertain)
+                and self._startup_host
+            ):
+                return self._startup_host
+            if self._remote_trigger_pid is not None and self._remote_trigger_host:
+                return self._remote_trigger_host
+            if self._remote_pid is not None and self._remote_host:
+                return self._remote_host
+        return None
+
+    def _begin_startup_handshake(
+        self,
+        profile: _CaptureProfile,
+        *,
+        kind: str,
+    ) -> None:
+        """Register an accepted-command ownership window before remote exec.
+
+        During this window ``stop`` may set its event but must not close the
+        SSH channel: the PID marker is the only exact ownership proof.  If
+        that proof never arrives, the client fails closed instead of treating
+        the unknown remote process as absent.
+        """
+
+        if kind not in {"capture", "process", "trigger"}:
+            raise ValueError(f"unsupported startup handshake kind: {kind}")
+        with self._resource_lock:
+            self._startup_handshake_in_progress = True
+            self._startup_owner_uncertain = False
+            self._startup_host = profile.host
+            self._startup_mode = profile.mode
+            self._startup_interface = profile.interface
+            self._startup_kind = kind
+
+    def _complete_startup_handshake(self, *, kind: str) -> None:
+        with self._resource_lock:
+            if self._startup_kind != kind:
+                return
+            self._startup_handshake_in_progress = False
+            self._startup_owner_uncertain = False
+            self._startup_host = None
+            self._startup_mode = None
+            self._startup_interface = None
+            self._startup_kind = None
+
+    def _mark_startup_owner_uncertain(self, *, kind: str) -> None:
+        with self._resource_lock:
+            if self._startup_kind != kind:
+                return
+            self._startup_handshake_in_progress = False
+            self._startup_owner_uncertain = True
+
+    def _cancel_unexecuted_startup(self, *, kind: str) -> None:
+        """Clear a handshake only when no remote exec was attempted."""
+
+        self._complete_startup_handshake(kind=kind)
+
+    def _wait_for_retry_or_request(self, delay: float) -> bool:
+        """Return promptly for stop/new handoff instead of sleeping up to 5 s."""
+
+        deadline = time.monotonic() + max(0.0, float(delay))
+        while True:
+            if self._stop_event.is_set() or self._profile_switch_event.is_set():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            self._stop_event.wait(min(0.05, remaining))
+
+    def export_pending_remote_ownership(self) -> dict[str, object] | None:
+        """Return unresolved remote processes for the next local B worker.
+
+        A worker object is disposable, but an unconfirmed remote PID is not.
+        MainWindow carries this password-free tuple across stop/reconnect so a
+        newly constructed B cannot forget an older capture after SSH loss.
+        """
+
+        with self._resource_lock:
+            startup_pending = (
+                self._startup_handshake_in_progress
+                or self._startup_owner_uncertain
+            )
+            if (
+                self._remote_pid is None
+                and self._remote_trigger_pid is None
+                and not startup_pending
+            ):
+                return None
+            return {
+                "capture_host": self._remote_host,
+                "capture_pid": self._remote_pid,
+                "capture_interface": self._remote_interface,
+                "capture_mode": self._remote_mode,
+                "trigger_host": self._remote_trigger_host,
+                "trigger_pid": self._remote_trigger_pid,
+                "startup_pending": startup_pending,
+                "startup_host": self._startup_host,
+                "startup_mode": self._startup_mode,
+                "startup_interface": self._startup_interface,
+                "startup_kind": self._startup_kind,
+            }
+
+    def adopt_pending_remote_ownership(
+        self,
+        ownership: Mapping[str, object],
+    ) -> None:
+        """Adopt an older B worker's unresolved owner tuple safely."""
+
+        capture_pid_raw = ownership.get("capture_pid")
+        trigger_pid_raw = ownership.get("trigger_pid")
+        capture_pid = None if capture_pid_raw is None else int(capture_pid_raw)
+        trigger_pid = None if trigger_pid_raw is None else int(trigger_pid_raw)
+        capture_host = str(ownership.get("capture_host") or "").strip()
+        trigger_host = str(ownership.get("trigger_host") or "").strip()
+        capture_interface = str(
+            ownership.get("capture_interface") or ""
+        ).strip()
+        capture_mode = str(ownership.get("capture_mode") or "").strip()
+        startup_pending = bool(ownership.get("startup_pending", False))
+        startup_host = str(ownership.get("startup_host") or "").strip()
+        startup_mode = str(ownership.get("startup_mode") or "").strip()
+        startup_interface = str(
+            ownership.get("startup_interface") or ""
+        ).strip()
+        startup_kind = str(ownership.get("startup_kind") or "").strip()
+        if capture_pid is not None and (
+            capture_pid <= 0
+            or not capture_host
+            or not capture_interface
+            or capture_mode not in {"process", "rtps", "ecan"}
+        ):
+            raise TemperatureReadError("遗留温度采集进程所有权记录无效")
+        if trigger_pid is not None and (trigger_pid <= 0 or not trigger_host):
+            raise TemperatureReadError("遗留温度触发器所有权记录无效")
+        if startup_pending and (
+            not startup_host
+            or startup_mode not in {"process", "rtps", "ecan"}
+            or not startup_interface
+            or startup_kind not in {"capture", "process", "trigger"}
+        ):
+            raise TemperatureReadError("遗留温度启动握手所有权记录无效")
+        with self._resource_lock:
+            if (
+                self._remote_pid is not None
+                or self._remote_trigger_pid is not None
+                or self._startup_handshake_in_progress
+                or self._startup_owner_uncertain
+            ):
+                raise TemperatureReadError("当前温度采集器已有远端进程所有权")
+            self._remote_pid = capture_pid
+            self._remote_host = capture_host or None
+            self._remote_interface = capture_interface or None
+            self._remote_mode = capture_mode or None
+            self._remote_trigger_pid = trigger_pid
+            self._remote_trigger_host = trigger_host or None
+            if startup_pending:
+                # An in-flight handshake cannot migrate between local worker
+                # objects. Treat it as uncertain and refuse every replacement
+                # until the exact owner can be accounted for.
+                self._startup_handshake_in_progress = False
+                self._startup_owner_uncertain = True
+                self._startup_host = startup_host
+                self._startup_mode = startup_mode
+                self._startup_interface = startup_interface
+                self._startup_kind = startup_kind
+
     def stop(self) -> None:
         self._stop_event.set()
         with self._resource_lock:
+            startup_handshake_in_progress = self._startup_handshake_in_progress
             channel = self._channel
             trigger_channel = self._trigger_channel
             client = self._client
+            client_host = self._client_host
+        if startup_handshake_in_progress:
+            # The remote exec may already be accepted although its PID marker
+            # is still queued. Closing here loses exact ownership. The worker
+            # finishes the bounded handshake, records the PID, observes the
+            # stop event, and then performs the normal confirmed cleanup.
+            return
         if client is not None:
-            self._terminate_remote_trigger(client)
-            self._terminate_remote_process(client)
+            self._terminate_remote_trigger(client, client_host=client_host)
+            self._terminate_remote_process(client, client_host=client_host)
         if trigger_channel is not None:
             try:
                 trigger_channel.close()
@@ -762,7 +1065,39 @@ class TemperatureStreamClient:
         retry_delay = 0.5
         profile_index = 0
         while not self._stop_event.is_set():
-            profile = self._profiles[profile_index]
+            requested_mode = self._requested_profile_mode_snapshot(
+                acknowledge_wakeup=True
+            )
+            requested_profile = (
+                next(
+                    candidate
+                    for candidate in self._profiles
+                    if candidate.mode == requested_mode
+                )
+                if requested_mode is not None
+                else None
+            )
+            owner_host = self._pending_owner_host()
+            if (
+                requested_profile is not None
+                and owner_host
+                and owner_host != requested_profile.host
+            ):
+                # Revisit the old owner's exact host only to clean it.  The
+                # requested final source remains pending and is not replaced
+                # by this temporary compatibility hop.
+                profile = next(
+                    (
+                        candidate
+                        for candidate in self._profiles
+                        if candidate.host == owner_host
+                    ),
+                    requested_profile,
+                )
+            elif requested_profile is not None:
+                profile = requested_profile
+            else:
+                profile = self._profiles[profile_index]
             attempt_host = profile.host
             self.active_host = profile.host
             received_this_attempt = 0
@@ -782,6 +1117,9 @@ class TemperatureStreamClient:
                     nonlocal retry_delay, received_this_attempt
                     retry_delay = 0.5
                     received_this_attempt += 1
+                    with self._resource_lock:
+                        if self._active_profile_mode == profile.mode:
+                            self._active_profile_has_snapshot = True
                     on_snapshot(snapshot)
 
                 received = self._stream_once(
@@ -791,6 +1129,12 @@ class TemperatureStreamClient:
                 )
                 if self._stop_event.is_set():
                     break
+                if (
+                    self._profile_switch_event.is_set()
+                    or self._requested_profile_mode_snapshot() is not None
+                ):
+                    retry_delay = 0.5
+                    continue
                 raise TemperatureReadError(
                     "温度流意外结束"
                     + (f"（已接收 {received} 组）" if received else "")
@@ -798,6 +1142,12 @@ class TemperatureStreamClient:
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                requested_pending = (
+                    self._requested_profile_mode_snapshot() is not None
+                )
+                if self._profile_switch_event.is_set() and not requested_pending:
+                    retry_delay = 0.5
+                    continue
                 error = (
                     exc
                     if isinstance(exc, TemperatureReadError)
@@ -809,34 +1159,28 @@ class TemperatureStreamClient:
                     on_error(error)
                 if on_state is not None:
                     on_state(f"温度反馈中断，{retry_delay:g} 秒后自动重连")
-                if len(self._profiles) > 1:
-                    preferred_mode = None
-                    if received_this_attempt > 0 and profile.mode == "rtps":
-                        preferred_mode = "process"
-                    elif received_this_attempt > 0 and profile.mode == "process":
-                        preferred_mode = "rtps"
-                    if preferred_mode is not None:
-                        preferred_index = next(
-                            (
-                                index
-                                for index, candidate in enumerate(self._profiles)
-                                if candidate.mode == preferred_mode
-                            ),
-                            None,
-                        )
-                        if preferred_index is not None:
-                            profile_index = preferred_index
-                        else:
-                            profile_index = (profile_index + 1) % len(self._profiles)
-                    else:
-                        profile_index = (profile_index + 1) % len(self._profiles)
-                if self._stop_event.wait(retry_delay):
+                if len(self._profiles) > 1 and not requested_pending:
+                    # Every handoff is deterministic and sequential.  The
+                    # previous source is fully closed in ``finally`` before
+                    # the next profile can start.
+                    profile_index = (profile_index + 1) % len(self._profiles)
+                if self._wait_for_retry_or_request(retry_delay):
+                    if self._stop_event.is_set():
+                        break
+                    retry_delay = 0.5
+                    continue
+                if self._stop_event.is_set():
                     break
                 retry_delay = min(5.0, retry_delay * 2.0)
             else:
                 retry_delay = 0.5
             finally:
                 self._close_resources()
+                with self._resource_lock:
+                    if self._active_profile_mode == profile.mode:
+                        self._active_profile_mode = None
+                        self._active_profile_has_snapshot = False
+                        self._active_process_startup_timeout = None
 
     def _parse_stream_packet(
         self,
@@ -866,6 +1210,65 @@ class TemperatureStreamClient:
     def _trigger_qos_reliability(self) -> str:
         return "best_effort"
 
+    def _await_remote_start_marker(
+        self,
+        channel: paramiko.Channel,
+        *,
+        marker: str,
+        description: str,
+        timeout: float = 5.0,
+    ) -> tuple[int, bytearray, list[str]]:
+        """Read an exact remote PID before stop/handoff may close its SSH.
+
+        Once ``exec_command`` has been accepted, a switch must not make B lose
+        the PID of the process it just created.  This bounded handshake ignores
+        the switch edge until ownership is known; robot motion is unaffected.
+        """
+
+        pattern = re.compile(rf"{re.escape(marker)}=(\d+)")
+        pending = bytearray()
+        diagnostics: list[str] = []
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        found_pid: int | None = None
+        while found_pid is None:
+            while channel.recv_stderr_ready():
+                chunk = channel.recv_stderr(4096)
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                if len(pending) > 65536:
+                    del pending[:-65536]
+                while b"\n" in pending:
+                    raw_line, _, remainder = pending.partition(b"\n")
+                    pending = bytearray(remainder)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    match = pattern.fullmatch(line)
+                    if match is not None:
+                        found_pid = int(match.group(1))
+                    else:
+                        diagnostics.append(line)
+                        del diagnostics[:-8]
+            if found_pid is not None:
+                break
+            if channel.exit_status_ready() and not channel.recv_stderr_ready():
+                code = channel.recv_exit_status()
+                detail = "；".join(diagnostics[-8:])
+                raise TemperatureReadError(
+                    f"{description}在返回PID前退出，exit={code}"
+                    + (f"；{detail}" if detail else "")
+                )
+            if time.monotonic() >= deadline:
+                raise TemperatureReadError(
+                    f"{description}启动后未在{timeout:g}秒内返回PID；"
+                    "为防止第二采集者启动，当前交接已中止"
+                )
+            # Once stop is set Event.wait() returns immediately; use sleep to
+            # avoid a busy loop while finishing this ownership handshake.
+            time.sleep(0.02)
+        return found_pid, pending, diagnostics
+
     def _parse_process_line(
         self,
         line: str,
@@ -873,6 +1276,27 @@ class TemperatureStreamClient:
         frames: int,
     ) -> TemperatureSnapshot:
         return parse_process_temperature_line(line, stream_host, frames)
+
+    def _should_rotate_after_silence(
+        self,
+        profile: _CaptureProfile,
+        *,
+        has_received_snapshot: bool,
+        silence_seconds: float,
+    ) -> bool:
+        """Return whether B should close this silent source and try the next.
+
+        Profile rotation is sequential: ``run`` always executes
+        ``_close_resources`` before opening the next source, so rotating never
+        creates a second collector.  Keeping the rotation is required because
+        Runtime7's active feedback source changes between idle and motion.
+        """
+        threshold = (
+            max(3.0, self.stale_timeout * 2.0)
+            if has_received_snapshot
+            else max(12.0, self.stale_timeout * 4.0)
+        )
+        return float(silence_seconds) >= threshold
 
     def _stream_once(
         self,
@@ -885,6 +1309,7 @@ class TemperatureStreamClient:
         client = paramiko.SSHClient()
         with self._resource_lock:
             self._client = client
+            self._client_host = stream_host
         if self.known_hosts_path.exists():
             client.load_host_keys(str(self.known_hosts_path))
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -900,9 +1325,26 @@ class TemperatureStreamClient:
         )
         self.known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
         client.save_host_keys(str(self.known_hosts_path))
-        # Clean up only this client instance's previously recorded PID. No
-        # remote files, services, or other processes are touched.
-        self._terminate_remote_process(client)
+        # Clean up only this collector's previously recorded owner tuple.  A
+        # PID is meaningful only on the host where B created it: never use a
+        # connection to another compatibility node to validate the same
+        # number.  A hard SSH loss retains (host, PID, mode, interface) and
+        # blocks every replacement until B reaches that owner host and
+        # confirms both the trigger and capture have exited.
+        if not self._terminate_remote_trigger(client, client_host=stream_host):
+            raise TemperatureReadError(
+                "上一次温度只读触发器尚未在所属主机确认退出；"
+                "本次不启动第二个触发器或采集进程"
+            )
+        if not self._terminate_remote_process(client, client_host=stream_host):
+            raise TemperatureReadError(
+                "上一次温度只读采集进程尚未确认退出；本次不启动第二个采集进程"
+            )
+        requested_profile = self._requested_profile_snapshot()
+        if requested_profile is not None and requested_profile != profile:
+            # This connection existed only to clean an owner on another host.
+            # Keep the final target pending and open no replacement here.
+            return 0
         transport = client.get_transport()
         if transport is None or not transport.is_active():
             raise TemperatureReadError("温度 SSH 连接在启动采集前已断开")
@@ -918,6 +1360,7 @@ class TemperatureStreamClient:
                 on_snapshot,
                 on_state,
                 stream_host=stream_host,
+                profile=profile,
             )
 
         # tcpdump is already part of the robot image. It only mirrors existing
@@ -939,12 +1382,45 @@ class TemperatureStreamClient:
         read_only_command = (
             f"exec {sudo_runner} sh -c {shlex.quote(root_capture)}"
         )
-        channel.exec_command("bash -lc " + shlex.quote(read_only_command))
-        if self.sudo_password:
-            channel.sendall((self.sudo_password + "\n").encode("utf-8"))
+        self._begin_startup_handshake(profile, kind="capture")
+        if self._stop_event.is_set():
+            self._cancel_unexecuted_startup(kind="capture")
+            return 0
+        try:
+            channel.exec_command("bash -lc " + shlex.quote(read_only_command))
+        except Exception:
+            self._mark_startup_owner_uncertain(kind="capture")
+            raise
+        try:
+            if self.sudo_password:
+                channel.sendall((self.sudo_password + "\n").encode("utf-8"))
+        except Exception:
+            self._mark_startup_owner_uncertain(kind="capture")
+            raise
+        try:
+            capture_pid, stderr_pending, diagnostics = (
+                self._await_remote_start_marker(
+                    channel,
+                    marker="TEMP_PCAP_PID",
+                    description=f"{profile.mode}只读采集进程",
+                )
+            )
+        except Exception:
+            self._mark_startup_owner_uncertain(kind="capture")
+            raise
+        with self._resource_lock:
+            self._remote_pid = capture_pid
+            self._remote_host = stream_host
+            self._remote_mode = profile.mode
+            self._remote_interface = profile.interface
+        self._complete_startup_handshake(kind="capture")
+        if self._stop_event.is_set() or self._profile_switch_event.is_set():
+            channel.shutdown_write()
+            return 0
         channel.shutdown_write()
 
         trigger_channel: paramiko.Channel | None = None
+        trigger_stderr_pending = bytearray()
         if profile.mode == "rtps":
             # Fast DDS publishes this topic only while a reader is matched.
             # The explicit type skips slow graph/type discovery. ``--filter
@@ -964,15 +1440,43 @@ class TemperatureStreamClient:
                 f"--qos-reliability {self._trigger_qos_reliability()} "
                 "--qos-durability volatile >/dev/null"
             )
-            trigger_channel.exec_command(
-                "bash -lc " + shlex.quote(trigger_command)
+            self._begin_startup_handshake(profile, kind="trigger")
+            if self._stop_event.is_set() or self._profile_switch_event.is_set():
+                self._cancel_unexecuted_startup(kind="trigger")
+                return 0
+            try:
+                trigger_channel.exec_command(
+                    "bash -lc " + shlex.quote(trigger_command)
+                )
+            except Exception:
+                self._mark_startup_owner_uncertain(kind="trigger")
+                raise
+            try:
+                trigger_pid, trigger_stderr_pending, trigger_diagnostics = (
+                    self._await_remote_start_marker(
+                        trigger_channel,
+                        marker="TEMP_TRIGGER_PID",
+                        description="DDS只读订阅触发器",
+                    )
+                )
+            except Exception:
+                self._mark_startup_owner_uncertain(kind="trigger")
+                raise
+            diagnostics.extend(
+                "DDS触发器 " + line for line in trigger_diagnostics
             )
+            del diagnostics[:-8]
+            with self._resource_lock:
+                self._remote_trigger_pid = trigger_pid
+                self._remote_trigger_host = stream_host
+            self._complete_startup_handshake(kind="trigger")
             trigger_channel.shutdown_write()
+            if self._stop_event.is_set() or self._profile_switch_event.is_set():
+                return 0
+
+        self._confirm_requested_profile_started(profile)
 
         pcap_decoder = _PcapStreamDecoder()
-        stderr_pending = bytearray()
-        trigger_stderr_pending = bytearray()
-        diagnostics: list[str] = []
         received = 0
         source_frames = 0
         started_at = time.monotonic()
@@ -980,6 +1484,8 @@ class TemperatureStreamClient:
         emission_limiter = _SnapshotRateLimiter(self.sample_interval)
         waiting_reported = False
         while not self._stop_event.is_set():
+            if self._profile_switch_event.is_set():
+                return received
             got_bytes = False
 
             # Markers and tcpdump diagnostics are text on stderr. Parse these
@@ -1006,11 +1512,15 @@ class TemperatureStreamClient:
                     )
                     if source_match is not None:
                         with self._resource_lock:
+                            self._remote_host = stream_host
                             self._remote_mode = source_match.group(1)
                             self._remote_interface = source_match.group(2)
                     elif pid_match is not None:
                         with self._resource_lock:
                             self._remote_pid = int(pid_match.group(1))
+                            self._remote_host = stream_host
+                            self._remote_mode = profile.mode
+                            self._remote_interface = profile.interface
                     else:
                         diagnostics.append(line)
                         del diagnostics[:-8]
@@ -1040,6 +1550,7 @@ class TemperatureStreamClient:
                         if match is not None:
                             with self._resource_lock:
                                 self._remote_trigger_pid = int(match.group(1))
+                                self._remote_trigger_host = stream_host
                         elif line:
                             diagnostics.append("DDS触发器: " + line)
                             del diagnostics[:-8]
@@ -1104,7 +1615,11 @@ class TemperatureStreamClient:
             # SSH connections.
             if (
                 last_snapshot_at is None
-                and silence >= max(12.0, self.stale_timeout * 4.0)
+                and self._should_rotate_after_silence(
+                    profile,
+                    has_received_snapshot=False,
+                    silence_seconds=silence,
+                )
             ):
                 raise TemperatureReadError(
                     f"{stream_host} 连续 {silence:.1f} 秒没有完整16路温度，"
@@ -1112,7 +1627,11 @@ class TemperatureStreamClient:
                 )
             if (
                 last_snapshot_at is not None
-                and silence >= max(3.0, self.stale_timeout * 2.0)
+                and self._should_rotate_after_silence(
+                    profile,
+                    has_received_snapshot=True,
+                    silence_seconds=silence,
+                )
             ):
                 raise TemperatureReadError(
                     f"{stream_host} 完整16路温度反馈已中断 {silence:.1f} 秒，"
@@ -1151,22 +1670,37 @@ class TemperatureStreamClient:
         on_state: Callable[[str], None] | None,
         *,
         stream_host: str,
+        profile: _CaptureProfile,
     ) -> int:
         source = self._process_tap_source
         if source is None:
             raise TemperatureReadError("旧进程温度兼容脚本未配置")
         sudo_runner = "sudo -S -p ''" if self.sudo_password else "sudo -n"
+        startup_timeout = self._process_startup_timeout_seconds()
         command = (
             f"exec {sudo_runner} python3 -u - --duration 86400 "
-            f"--interval {self.sample_interval:g} --startup-timeout 3"
+            f"--interval {self.sample_interval:g} "
+            f"--startup-timeout {startup_timeout}"
         )
-        channel.exec_command("bash -lc " + shlex.quote(command))
+        self._begin_startup_handshake(profile, kind="process")
+        if self._stop_event.is_set():
+            self._cancel_unexecuted_startup(kind="process")
+            return 0
+        try:
+            channel.exec_command("bash -lc " + shlex.quote(command))
+        except Exception:
+            self._mark_startup_owner_uncertain(kind="process")
+            raise
         stdin_payload = (
             ((self.sudo_password + "\n") if self.sudo_password else "")
             + source
         ).encode("utf-8")
-        channel.sendall(stdin_payload)
-        channel.shutdown_write()
+        try:
+            channel.sendall(stdin_payload)
+            channel.shutdown_write()
+        except Exception:
+            self._mark_startup_owner_uncertain(kind="process")
+            raise
 
         stdout_pending = bytearray()
         stderr_pending = bytearray()
@@ -1175,7 +1709,7 @@ class TemperatureStreamClient:
         started_at = time.monotonic()
         last_snapshot_at: float | None = None
         waiting_reported = False
-        while not self._stop_event.is_set():
+        while True:
             got_bytes = False
             while channel.recv_stderr_ready():
                 chunk = channel.recv_stderr(4096)
@@ -1193,11 +1727,26 @@ class TemperatureStreamClient:
                     if match is not None:
                         with self._resource_lock:
                             self._remote_pid = int(match.group(1))
+                            self._remote_host = stream_host
                             self._remote_interface = "proc"
                             self._remote_mode = "process"
+                            self._active_process_startup_timeout = startup_timeout
+                        self._complete_startup_handshake(kind="process")
+                        self._confirm_requested_profile_started(profile)
                     elif line:
                         diagnostics.append(line)
                         del diagnostics[:-8]
+
+            with self._resource_lock:
+                process_owner_known = self._remote_pid is not None
+            if (
+                process_owner_known
+                and (
+                    self._profile_switch_event.is_set()
+                    or self._stop_event.is_set()
+                )
+            ):
+                return received
 
             while channel.recv_ready():
                 chunk = channel.recv(16384)
@@ -1235,6 +1784,12 @@ class TemperatureStreamClient:
                     on_snapshot(snapshot)
 
             now = time.monotonic()
+            if not process_owner_known and now - started_at >= 5.0:
+                self._mark_startup_owner_uncertain(kind="process")
+                raise TemperatureReadError(
+                    "旧进程只读旁路启动后未在5秒内返回PID；"
+                    "为防止第二采集者启动，当前交接已中止"
+                )
             silence = (
                 now - started_at
                 if last_snapshot_at is None
@@ -1263,19 +1818,55 @@ class TemperatureStreamClient:
                     + (f"：{detail}" if detail else "")
                 )
             if not got_bytes:
-                self._stop_event.wait(0.02)
+                if process_owner_known:
+                    self._stop_event.wait(0.02)
+                else:
+                    time.sleep(0.02)
         return received
+
+    def _process_startup_timeout_seconds(self) -> int:
+        """Keep normal probing fast but allow an explicit motion pre-warm."""
+
+        with self._resource_lock:
+            process_prewarm_requested = self._requested_profile_mode == "process"
+        return 30 if process_prewarm_requested else 3
 
     def _terminate_remote_process(
         self,
         client: paramiko.SSHClient,
-    ) -> None:
+        *,
+        client_host: str | None = None,
+    ) -> bool:
         with self._resource_lock:
             remote_pid = self._remote_pid
+            remote_host = self._remote_host
             remote_interface = self._remote_interface
             remote_mode = self._remote_mode
-        if remote_pid is None or not remote_interface or not remote_mode:
-            return
+            active_client_host = self._client_host
+            startup_owner_uncertain = (
+                (
+                    self._startup_handshake_in_progress
+                    or self._startup_owner_uncertain
+                )
+                and self._startup_kind in {"capture", "process"}
+            )
+        if remote_pid is None:
+            # A remote exec accepted without a readable PID is not equivalent
+            # to "no owner". Fail closed so no replacement collector can be
+            # launched behind an unaccounted process.
+            return not startup_owner_uncertain
+        actual_client_host = (client_host or active_client_host or "").strip()
+        if (
+            not remote_host
+            or not remote_interface
+            or not remote_mode
+            or actual_client_host != remote_host
+        ):
+            # Never forget or inspect a PID through the wrong CD1 node.  The
+            # profile loop will eventually reconnect to ``remote_host`` and
+            # retry the exact cleanup there.
+            return False
+        cleanup_confirmed = False
         try:
             # Only terminate the exact PID created by this instance, after
             # verifying both its executable and capture arguments. Never use a
@@ -1286,12 +1877,15 @@ class TemperatureStreamClient:
                     "valid_capture() { "
                     "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" 2>/dev/null || true); "
                     "case \"$cmd\" in "
-                    "*\"python3 -u - --duration 86400\"*\"--startup-timeout 3\"*) return 0;; "
+                    "*\"python3 -u - --duration 86400\"*\"--startup-timeout \"*) return 0;; "
                     "esac; return 1; }; "
                     "valid_capture && kill -TERM \"$pid\" 2>/dev/null || true; "
                     "i=0; while kill -0 \"$pid\" 2>/dev/null && test $i -lt 20; do "
                     "sleep 0.1; i=$((i+1)); done; "
-                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true"
+                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true; "
+                    "i=0; while valid_capture && test $i -lt 10; do "
+                    "sleep 0.05; i=$((i+1)); done; "
+                    "valid_capture && exit 43 || exit 0"
                 )
             else:
                 root_kill = (
@@ -1300,13 +1894,20 @@ class TemperatureStreamClient:
                     "valid_capture() { "
                     "exe=$(readlink \"/proc/$pid/exe\" 2>/dev/null || true); "
                     "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" 2>/dev/null || true); "
+                    # The shell prints TEMP_PCAP_PID immediately before exec.
+                    # A switch in those few instructions must still be able to
+                    # identify and terminate that exact startup wrapper.
+                    "case \"$cmd\" in *\"TEMP_PCAP_PID=\"*\"-i $iface\"*\"-w -\"*) return 0;; esac; "
                     "test \"${exe##*/}\" = tcpdump || return 1; "
                     "case \"$cmd\" in *\"-i $iface\"*\"-w -\"*) return 0;; esac; "
                     "return 1; }; "
                     "valid_capture && kill -TERM \"$pid\" 2>/dev/null || true; "
                     "i=0; while kill -0 \"$pid\" 2>/dev/null && test $i -lt 20; do "
                     "sleep 0.1; i=$((i+1)); done; "
-                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true"
+                    "valid_capture && kill -KILL \"$pid\" 2>/dev/null || true; "
+                    "i=0; while valid_capture && test $i -lt 10; do "
+                    "sleep 0.05; i=$((i+1)); done; "
+                    "valid_capture && exit 43 || exit 0"
                 )
             sudo_runner = "sudo -S -p ''" if self.sudo_password else "sudo -n"
             kill_command = (
@@ -1323,27 +1924,46 @@ class TemperatureStreamClient:
                 stdin.channel.shutdown_write()
             except Exception:
                 pass
-            stdout.channel.recv_exit_status()
+            cleanup_confirmed = stdout.channel.recv_exit_status() == 0
         except Exception:
             # A dead SSH connection cannot be used for cleanup. tcpdump exits
             # on its broken stdout pipe and is also a child of this sshd
-            # session.
+            # session.  Retain the exact PID so a later live connection can
+            # verify/terminate it before creating a replacement collector.
             pass
         finally:
-            with self._resource_lock:
-                if self._remote_pid == remote_pid:
-                    self._remote_pid = None
-                    self._remote_interface = None
-                    self._remote_mode = None
+            if cleanup_confirmed:
+                with self._resource_lock:
+                    if self._remote_pid == remote_pid:
+                        self._remote_pid = None
+                        self._remote_host = None
+                        self._remote_interface = None
+                        self._remote_mode = None
+        return cleanup_confirmed
 
     def _terminate_remote_trigger(
         self,
         client: paramiko.SSHClient,
-    ) -> None:
+        *,
+        client_host: str | None = None,
+    ) -> bool:
         with self._resource_lock:
             remote_pid = self._remote_trigger_pid
+            remote_host = self._remote_trigger_host
+            active_client_host = self._client_host
+            startup_owner_uncertain = (
+                (
+                    self._startup_handshake_in_progress
+                    or self._startup_owner_uncertain
+                )
+                and self._startup_kind == "trigger"
+            )
         if remote_pid is None:
-            return
+            return not startup_owner_uncertain
+        actual_client_host = (client_host or active_client_host or "").strip()
+        if not remote_host or actual_client_host != remote_host:
+            return False
+        cleanup_confirmed = False
         try:
             marker = shlex.quote(
                 "ros2 topic echo --no-daemon /JOINTS_DATA_10HZ "
@@ -1351,40 +1971,47 @@ class TemperatureStreamClient:
             )
             kill_command = (
                 f"pid={remote_pid}; "
+                "valid_trigger() { "
                 "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" "
                 "2>/dev/null || true); "
-                f"case \"$cmd\" in *{marker}*) "
-                "kill -INT \"$pid\" 2>/dev/null || true;; esac; "
+                f"case \"$cmd\" in *{marker}*) return 0;; esac; "
+                "return 1; }; "
+                "valid_trigger && kill -INT \"$pid\" 2>/dev/null || true; "
                 "i=0; while kill -0 \"$pid\" 2>/dev/null "
                 "&& test $i -lt 20; do sleep 0.1; i=$((i+1)); done; "
-                "cmd=$(tr '\\0' ' ' <\"/proc/$pid/cmdline\" "
-                "2>/dev/null || true); "
-                f"case \"$cmd\" in *{marker}*) "
-                "kill -KILL \"$pid\" 2>/dev/null || true;; esac"
+                "valid_trigger && kill -KILL \"$pid\" 2>/dev/null || true; "
+                "i=0; while valid_trigger && test $i -lt 10; do "
+                "sleep 0.05; i=$((i+1)); done; "
+                "valid_trigger && exit 43 || exit 0"
             )
             _stdin, stdout, _stderr = client.exec_command(
                 kill_command,
                 timeout=5,
             )
-            stdout.channel.recv_exit_status()
+            cleanup_confirmed = stdout.channel.recv_exit_status() == 0
         except Exception:
             pass
         finally:
-            with self._resource_lock:
-                if self._remote_trigger_pid == remote_pid:
-                    self._remote_trigger_pid = None
+            if cleanup_confirmed:
+                with self._resource_lock:
+                    if self._remote_trigger_pid == remote_pid:
+                        self._remote_trigger_pid = None
+                        self._remote_trigger_host = None
+        return cleanup_confirmed
 
     def _close_resources(self) -> None:
         with self._resource_lock:
             channel = self._channel
             trigger_channel = self._trigger_channel
             client = self._client
+            client_host = self._client_host
             self._channel = None
             self._trigger_channel = None
             self._client = None
+            self._client_host = None
         if client is not None:
-            self._terminate_remote_trigger(client)
-            self._terminate_remote_process(client)
+            self._terminate_remote_trigger(client, client_host=client_host)
+            self._terminate_remote_process(client, client_host=client_host)
         if trigger_channel is not None:
             try:
                 trigger_channel.close()

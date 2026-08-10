@@ -8,14 +8,15 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, TextIO
+from typing import Iterable, Mapping, TextIO
 
 from .joint_feedback import TrackedJointFeedbackSnapshot
 
 
 TEMPERATURE_LOG_FORMAT = "CD1_TEMPERATURE_ANGLE_LOG_V1"
 TEMPERATURE_SAMPLE_RATE_HZ = 5
-TEMPERATURE_LOG_INTERVAL_SECONDS = 5.0
+TEMPERATURE_LOG_INTERVAL_SECONDS = 2.0
+LEGACY_TEMPERATURE_LOG_INTERVAL_SECONDS = 5.0
 _SAFE_FILENAME_RE = re.compile(r"[^0-9A-Za-z._-]+")
 
 
@@ -49,6 +50,7 @@ class TemperatureLogSeries:
     control_host: str
     series: Mapping[TemperatureSeriesKey, tuple[TemperatureSeriesPoint, ...]]
     malformed_rows: int
+    log_interval_seconds: float
 
     @property
     def point_count(self) -> int:
@@ -59,8 +61,9 @@ class TemperatureSessionLog:
     """Write one UTF-8 text log for one successful GUI connection.
 
     Incoming telemetry continues at 5 Hz.  The first complete snapshot is
-    recorded immediately, then one complete 16-joint snapshot is recorded
-    every five monotonic seconds.  Every joint row repeats the full local
+    recorded immediately, then one snapshot is recorded every two monotonic
+    seconds.  Connection history keeps all 16 joints; a run-specific log may
+    include only that run's enabled axes. Every row repeats the full local
     date/time so each data point remains self-describing when copied alone.
     """
 
@@ -69,11 +72,24 @@ class TemperatureSessionLog:
         directory: Path,
         *,
         log_interval_seconds: float = TEMPERATURE_LOG_INTERVAL_SECONDS,
+        included_axes: Iterable[tuple[int, int]] | None = None,
     ) -> None:
         if log_interval_seconds <= 0:
             raise ValueError("log_interval_seconds must be positive")
         self.directory = Path(directory)
         self.log_interval_seconds = float(log_interval_seconds)
+        if included_axes is None:
+            self.included_axes: frozenset[tuple[int, int]] | None = None
+        else:
+            normalized = frozenset(
+                (int(leg), int(joint)) for leg, joint in included_axes
+            )
+            if any(
+                leg not in range(1, 5) or joint not in range(1, 5)
+                for leg, joint in normalized
+            ):
+                raise ValueError("included_axes must contain L1J1 through L4J4")
+            self.included_axes = normalized
         self._stream: TextIO | None = None
         self._path: Path | None = None
         self._next_record_monotonic: float | None = None
@@ -121,6 +137,15 @@ class TemperatureSessionLog:
             stream.write(
                 f"# log_interval_seconds={self.log_interval_seconds:g}\n"
             )
+            if self.included_axes is not None:
+                stream.write(
+                    "# included_axes="
+                    + ",".join(
+                        f"L{leg}J{joint}"
+                        for leg, joint in sorted(self.included_axes)
+                    )
+                    + "\n"
+                )
             stream.write(
                 "检测时间\t主机\t腿\t关节\t绝对角度(°)\t相对首帧角度(°)\t"
                 "电机温度(°C)\t驱动器温度(°C)\t状态字\n"
@@ -158,6 +183,11 @@ class TemperatureSessionLog:
 
         captured_at = _format_local_time(snapshot.captured_at)
         for (leg, joint), tracked in sorted(snapshot.joints.items()):
+            if (
+                self.included_axes is not None
+                and (leg, joint) not in self.included_axes
+            ):
+                continue
             reading = tracked.raw
             values = (
                 reading.position_rad,
@@ -326,11 +356,19 @@ def read_temperature_log_series(path: Path) -> TemperatureLogSeries:
         key: tuple(sorted(points, key=lambda point: point.captured_at))
         for key, points in mutable.items()
     }
+    raw_interval = metadata.get("log_interval_seconds", "")
+    try:
+        log_interval_seconds = float(raw_interval)
+    except (TypeError, ValueError, OverflowError):
+        log_interval_seconds = LEGACY_TEMPERATURE_LOG_INTERVAL_SECONDS
+    if not math.isfinite(log_interval_seconds) or log_interval_seconds <= 0:
+        log_interval_seconds = LEGACY_TEMPERATURE_LOG_INTERVAL_SECONDS
     return TemperatureLogSeries(
         path=target,
         control_host=metadata.get("control_host", ""),
         series=series,
         malformed_rows=malformed_rows,
+        log_interval_seconds=log_interval_seconds,
     )
 
 

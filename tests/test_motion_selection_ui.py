@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -264,6 +264,19 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.window._poll_state()
         self.assertEqual(self.window._hard_fused_joints, set())
         self.assertFalse(self.window._last_robot_connected)
+
+    def test_unexpected_transport_loss_stops_collector_b(self) -> None:
+        worker = Mock()
+        worker.drain.return_value = []
+        self.window._temperature_worker = worker
+        self.window._temperature_monitor_enabled = True
+        self.window._last_robot_connected = True
+        self.assertFalse(self.window.robot.connected)
+        self.window._poll_state()
+        worker.stop.assert_called_once_with()
+        self.assertFalse(self.window._temperature_monitor_enabled)
+        self.assertFalse(self.window._temperature_monitor_restart_pending)
+        self.window._temperature_worker = None
 
     def test_all_requested_axes_hard_fused_blocks_start(self) -> None:
         self.window.leg_buttons[0].setChecked(True)
@@ -551,7 +564,7 @@ class MotionSelectionUiTests(unittest.TestCase):
         finally:
             self.window.robot._running = False  # type: ignore[attr-defined]
 
-    def test_runtime7_tap_updates_temperature_without_dds(self) -> None:
+    def test_runtime7_tap_is_not_merged_into_collector_b_results(self) -> None:
         self.window._temperature_monitor_enabled = True
         line = "CD1_TEMPERATURE_V1 source_ns=123456789 " + " ".join(
             f"L{index // 4 + 1}J{index % 4 + 1}="
@@ -561,10 +574,8 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.window.robot._append_telemetry(line)  # type: ignore[attr-defined]
         self.window._poll_state()
-        self.assertIn("角 +0.0°", self.window.temperature_labels[(1, 1)].text())
-        self.assertIn("电 30.0°C", self.window.temperature_labels[(1, 1)].text())
-        self.assertIn("驱 40.0°C", self.window.temperature_labels[(1, 1)].text())
-        self.assertIn("温度+角度 16/16", self.window.temperature_status_label.text())
+        self.assertNotIn("电 30.0°C", self.window.temperature_labels[(1, 1)].text())
+        self.assertEqual(self.window._temperature_telemetry_sequence, 1)
 
     def test_connected_wifi_entry_uses_profile_companion_for_temperature(self) -> None:
         self.window.host_edit.setText("10.21.41.1")
@@ -585,8 +596,154 @@ class MotionSelectionUiTests(unittest.TestCase):
             kwargs["fallback_hosts"],
             ("10.21.33.103", "10.21.41.1"),
         )
+        self.assertTrue(kwargs["exclusive_feedback_collector"])
         worker_type.assert_called_once_with(stream.return_value)
         worker_type.return_value.start.assert_called_once_with()
+
+    def test_starting_temperature_monitor_twice_keeps_one_collector_b(self) -> None:
+        with patch("ui.main_window.TemperatureStreamClient") as stream, patch(
+            "ui.main_window.TemperatureMonitorWorker"
+        ) as worker_type:
+            self.window._start_temperature_monitor()
+            self.window._start_temperature_monitor()
+        stream.assert_called_once()
+        worker_type.assert_called_once_with(stream.return_value)
+        worker_type.return_value.start.assert_called_once_with()
+
+    def test_reconnect_waits_for_old_collector_before_starting_one_replacement(
+        self,
+    ) -> None:
+        old_worker = Mock()
+        old_worker.drain.return_value = [("finished", None)]
+        self.window._temperature_worker = old_worker
+        self.window._temperature_monitor_enabled = False
+        with patch.object(
+            type(self.window.robot),
+            "connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ), patch("ui.main_window.TemperatureStreamClient") as stream, patch(
+            "ui.main_window.TemperatureMonitorWorker"
+        ) as worker_type:
+            self.window._start_temperature_monitor()
+            self.assertTrue(self.window._temperature_monitor_restart_pending)
+            stream.assert_not_called()
+            self.window._drain_temperature_worker()
+
+        stream.assert_called_once()
+        worker_type.assert_called_once_with(stream.return_value)
+        worker_type.return_value.start.assert_called_once_with()
+        self.assertIs(self.window._temperature_worker, worker_type.return_value)
+
+    def test_reconnect_transfers_unresolved_remote_owner_to_new_b(self) -> None:
+        ownership = {
+            "capture_host": "10.88.0.103",
+            "capture_pid": 9001,
+            "capture_interface": "eth1",
+            "capture_mode": "ecan",
+            "trigger_host": None,
+            "trigger_pid": None,
+        }
+        old_worker = Mock()
+        old_worker.client.export_pending_remote_ownership.return_value = ownership
+        old_worker.drain.return_value = [("finished", None)]
+        self.window._temperature_worker = old_worker
+        self.window._temperature_monitor_enabled = False
+
+        with patch.object(
+            type(self.window.robot),
+            "connected",
+            new_callable=PropertyMock,
+            return_value=True,
+        ), patch("ui.main_window.TemperatureStreamClient") as stream, patch(
+            "ui.main_window.TemperatureMonitorWorker"
+        ) as worker_type:
+            self.window._start_temperature_monitor()
+            self.window._drain_temperature_worker()
+
+        kwargs = stream.call_args.kwargs
+        self.assertIn("10.88.0.103", kwargs["fallback_hosts"])
+        stream.return_value.adopt_pending_remote_ownership.assert_called_once_with(
+            ownership
+        )
+        worker_type.return_value.start.assert_called_once_with()
+
+    def test_motion_start_requests_process_profile_on_the_same_b(self) -> None:
+        worker = Mock()
+        worker.client.request_profile.return_value = True
+        self.window._temperature_worker = worker
+        self.window._temperature_monitor_enabled = True
+        self.window._temperature_previous_robot_running = False
+        self.window.robot._running = True  # type: ignore[attr-defined]
+        try:
+            # The early robot.running edge is only process creation; it must
+            # not switch before the exact vendor "测试开始" confirmation.
+            self.window._maintain_temperature_feedback_source()
+            worker.client.request_profile.assert_not_called()
+            self.window._maintain_temperature_feedback_source("process")
+        finally:
+            self.window.robot._running = False  # type: ignore[attr-defined]
+
+        worker.client.request_profile.assert_called_once_with("process")
+        self.assertIs(self.window._temperature_worker, worker)
+        self.assertIn("同一个B", self.window.temperature_status_label.text())
+
+    def test_motion_start_and_stop_keep_one_b_and_one_tracker(self) -> None:
+        worker = Mock()
+        worker.client.request_profile.return_value = True
+        tracker = self.window._temperature_tracker
+        self.window._temperature_worker = worker
+        self.window._temperature_monitor_enabled = True
+        self.window._temperature_previous_robot_running = False
+
+        with patch.object(tracker, "reset") as reset:
+            self.window.robot._running = True  # type: ignore[attr-defined]
+            self.window._maintain_temperature_feedback_source("process")
+            # A repeated poll while still running is not another handoff.
+            self.window._maintain_temperature_feedback_source()
+            self.window.robot._running = False  # type: ignore[attr-defined]
+            self.window._maintain_temperature_feedback_source()
+
+        self.assertEqual(
+            worker.client.request_profile.call_args_list,
+            [call("process"), call("rtps")],
+        )
+        self.assertIs(self.window._temperature_worker, worker)
+        self.assertIs(self.window._temperature_tracker, tracker)
+        reset.assert_not_called()
+
+    def test_motion_edges_never_restart_temperature_feedback_services(self) -> None:
+        worker = Mock()
+        worker.client.request_profile.return_value = True
+        self.window._temperature_worker = worker
+        self.window._temperature_monitor_enabled = True
+        self.window.robot.ensure_temperature_feedback_services = Mock()
+
+        self.window.robot._running = True  # type: ignore[attr-defined]
+        self.window._maintain_temperature_feedback_source("process")
+        self.window.robot._running = False  # type: ignore[attr-defined]
+        self.window._maintain_temperature_feedback_source("rtps")
+        self.window._maintain_temperature_feedback_source()
+
+        self.assertEqual(
+            worker.client.request_profile.call_args_list,
+            [call("process"), call("rtps")],
+        )
+        self.window.robot.ensure_temperature_feedback_services.assert_not_called()
+
+    def test_handoff_wait_keeps_last_real_frame_visible(self) -> None:
+        worker = Mock()
+        worker.drain.return_value = [("state", "等待新的只读反馈源")]
+        self.window._temperature_worker = worker
+        self.window._temperature_monitor_enabled = True
+        self.window._temperature_last_sample_monotonic = 1.0
+        label = self.window.temperature_labels[(1, 1)]
+        label.setText("左前 侧摆 角 +1.0°\n电 30.0°C 驱 40.0°C")
+
+        self.window._drain_temperature_worker()
+
+        self.assertIn("角 +1.0°", label.text())
+        self.assertIn("保留上一帧真实数据", self.window.temperature_status_label.text())
 
     def test_deliverable_has_no_camera_dependency(self) -> None:
         self.assertFalse(hasattr(self.window, "camera_button"))

@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox, QPushButton
 from ui.timed_run_report_dialog import (
     TimedRunDetailedReportDialog,
     TimedRunReportDialog,
+    normalized_report,
     save_summary_copy,
 )
 
@@ -180,6 +181,147 @@ class TimedRunReportDialogTests(unittest.TestCase):
         summary.close()
         detail.close()
 
+    def test_joint_table_visualizes_success_warning_failure_and_neutral_rows(
+        self,
+    ) -> None:
+        statuses = (
+            ("normal", "正常", "#dcfce7", "#166534"),
+            ("warning", "预警", "#fef3c7", "#92400e"),
+            ("failed", "失败", "#fee2e2", "#991b1b"),
+            ("unselected", "未选择", "#e5e7eb", "#374151"),
+        )
+        report = {
+            "joint_stats": [
+                {
+                    "leg": 1,
+                    "joint": row + 1,
+                    "samples": 20,
+                    "completeness": 0.9,
+                    "status": status,
+                }
+                for row, (status, _text, _background, _foreground) in enumerate(
+                    statuses
+                )
+            ]
+        }
+        detail = TimedRunDetailedReportDialog(report)
+
+        self.assertIn("正常/成功", detail.joint_status_legend.text())
+        self.assertIn("失败", detail.joint_status_legend.text())
+        for row, (_status, expected_text, background, foreground) in enumerate(
+            statuses
+        ):
+            self.assertEqual(detail.joint_table.item(row, 13).text(), expected_text)
+            for column in range(detail.joint_table.columnCount()):
+                item = detail.joint_table.item(row, column)
+                self.assertEqual(item.background().color().name(), background)
+                self.assertEqual(item.foreground().color().name(), foreground)
+            self.assertTrue(detail.joint_table.item(row, 13).font().bold())
+
+        detail.close()
+
+    def test_empty_status_falls_back_to_assessment_for_failure_color(self) -> None:
+        detail = TimedRunDetailedReportDialog(
+            {
+                "joint_stats": [
+                    {
+                        "leg": 2,
+                        "joint": 3,
+                        "status": None,
+                        "assessment": "failed",
+                    }
+                ]
+            }
+        )
+
+        self.assertEqual(detail.joint_table.item(0, 13).text(), "失败")
+        self.assertEqual(
+            detail.joint_table.item(0, 0).background().color().name(),
+            "#fee2e2",
+        )
+        detail.close()
+
+    def test_archived_keyed_joint_stats_restore_table_angles_and_status(self) -> None:
+        archived_report = {
+            "result": "failure",
+            "start": "2026-08-10T14:19:24+08:00",
+            "end": "2026-08-10T14:20:10+08:00",
+            "selected_axes": ["L1J1", "L2J4"],
+            "joint_stats": {
+                "L1J1": {
+                    "sample_count": 28,
+                    "angle_min_deg": -48.17,
+                    "angle_max_deg": 24.01,
+                    "angle_range_deg": 72.18,
+                    "motor_temperature_average_c": 34.26,
+                    "motor_temperature_max_c": 34.86,
+                    "driver_temperature_average_c": 46.24,
+                    "driver_temperature_max_c": 46.58,
+                    "completeness": 0.6512,
+                    "longest_read_interval_seconds": 15.42,
+                    "long_time_stationary": False,
+                    "long_time_read_failure": False,
+                    "assessment": "failed",
+                    "reasons": ["记录完整率低于70%（65.12%）"],
+                },
+                "L2J4": {
+                    "sample_count": 40,
+                    "angle_min_deg": 58.2,
+                    "angle_max_deg": 134.5,
+                    "angle_range_deg": 76.3,
+                    "motor_temperature_average_c": 33.5,
+                    "motor_temperature_max_c": 33.5,
+                    "driver_temperature_average_c": 44.8,
+                    "driver_temperature_max_c": 45.0,
+                    "completeness": 0.81,
+                    "longest_read_interval_seconds": 5.06,
+                    "assessment": "warning",
+                },
+            },
+            "events": [
+                {
+                    "elapsed_seconds": 46.2,
+                    "event_type": "run_finished",
+                    "message": "报告写入完成",
+                }
+            ],
+        }
+
+        normalized = normalized_report(archived_report)
+        self.assertEqual(normalized["started_at"], archived_report["start"])
+        self.assertEqual(normalized["selected_axes"], [(1, 1), (2, 4)])
+        self.assertEqual(len(normalized["joint_stats"]), 2)
+        self.assertEqual(normalized["joint_stats"][0]["leg"], 1)
+        self.assertEqual(normalized["joint_stats"][0]["joint"], 1)
+        self.assertEqual(normalized["joint_stats"][0]["samples"], 28)
+        self.assertEqual(normalized["joint_stats"][0]["motor_avg_c"], 34.26)
+        self.assertEqual(normalized["joint_stats"][0]["status"], "failed")
+        self.assertEqual(normalized["events"][0]["time"], "+46.200s")
+        self.assertEqual(normalized["events"][0]["event"], "run_finished")
+
+        detail = TimedRunDetailedReportDialog(archived_report)
+        self.assertEqual(detail.joint_table.rowCount(), 2)
+        first_row = [detail.joint_table.item(0, column).text() for column in range(15)]
+        self.assertEqual(first_row[0], "左前腿 侧摆关节")
+        self.assertEqual(first_row[1], "28")
+        self.assertEqual(first_row[2], "65.1%")
+        self.assertEqual(first_row[3], "-48.2")
+        self.assertEqual(first_row[7], "34.9")
+        self.assertEqual(first_row[13], "失败")
+        self.assertEqual(
+            detail.joint_table.item(0, 0).background().color().name(),
+            "#fee2e2",
+        )
+        self.assertEqual(detail.joint_table.item(1, 0).text(), "右前腿 轮关节")
+        self.assertEqual(detail.joint_table.item(1, 13).text(), "预警")
+        self.assertEqual(
+            detail.joint_table.item(1, 0).background().color().name(),
+            "#fef3c7",
+        )
+        self.assertEqual(detail.angle_chart.joint_stats[0]["angle_range_deg"], 72.18)
+        self.assertEqual(detail.events_table.item(0, 0).text(), "+46.200s")
+        detail.close()
+
     def test_summary_copy_is_exclusive_and_source_is_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -237,6 +379,7 @@ class TimedRunReportDialogTests(unittest.TestCase):
             self.assertIsNotNone(dialog.temperature_chart._data)
             assert dialog.temperature_chart._data is not None
             self.assertEqual(dialog.temperature_chart._data.point_count, 4)
+            self.assertEqual(dialog.temperature_chart.active_axes(), ((1, 1),))
             self.assertIn("4 个温度点", dialog.temperature_chart_status.text())
 
             dialog.temperature_chart.resize(900, 520)

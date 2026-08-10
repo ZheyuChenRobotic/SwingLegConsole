@@ -9,13 +9,14 @@ loop as exceptions.
 """
 
 import math
+import re
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from PyQt5.QtCore import QRect, QRectF, Qt
-from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -129,14 +130,24 @@ def save_summary_copy(source_path: str | Path, destination_path: str | Path) -> 
 
 
 def normalized_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return a shallow, UI-safe report mapping with stable collection fields."""
+    """Return a UI-safe report that accepts both live and archived schemas.
+
+    Final JSON reports store ``joint_stats`` as an ``L1J1`` keyed mapping,
+    while the live main-window path historically converted that mapping to a
+    list before opening this dialog.  Normalizing both forms here keeps history
+    replay and live completion reports identical.
+    """
 
     raw = dict(report or {})
+    if not raw.get("started_at"):
+        raw["started_at"] = raw.get("start")
+    if not raw.get("ended_at"):
+        raw["ended_at"] = raw.get("end")
     raw["reasons"] = _text_list(raw.get("reasons"))
-    raw["joint_stats"] = _mapping_list(raw.get("joint_stats"))
+    raw["joint_stats"] = _joint_stat_list(raw.get("joint_stats"))
     raw["events"] = _event_list(raw.get("events"))
-    raw["selected_axes"] = _sequence(raw.get("selected_axes"))
-    raw["hard_fused_axes"] = _sequence(raw.get("hard_fused_axes"))
+    raw["selected_axes"] = _axis_list(raw.get("selected_axes"))
+    raw["hard_fused_axes"] = _axis_list(raw.get("hard_fused_axes"))
     return raw
 
 
@@ -458,6 +469,17 @@ class TimedRunDetailedReportDialog(QDialog):
         page.setObjectName("ReportSurface")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(10, 10, 10, 10)
+        self.joint_status_legend = QLabel(
+            '<span style="color:#4ADE80; font-weight:700;">● 正常/成功</span>　'
+            '<span style="color:#FBBF24; font-weight:700;">● 预警</span>　'
+            '<span style="color:#FB7185; font-weight:700;">● 失败</span>　'
+            '<span style="color:#94A3B8; font-weight:700;">● 未选择/硬熔断</span>'
+        )
+        self.joint_status_legend.setTextFormat(Qt.RichText)
+        self.joint_status_legend.setToolTip(
+            "关节统计整行按最终判定着色；选中行仍使用蓝色高亮。"
+        )
+        layout.addWidget(self.joint_status_legend)
         self.joint_table = _read_only_table(
             0,
             15,
@@ -485,6 +507,8 @@ class TimedRunDetailedReportDialog(QDialog):
             self.joint_table.setHorizontalHeaderLabels(["关节统计"])
             rows = [("本次报告没有关节统计数据。",)]
         _fill_table(self.joint_table, rows)
+        for row, stat in enumerate(self.report["joint_stats"]):
+            _apply_joint_status_row(self.joint_table, row, stat)
         self.joint_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeToContents
         )
@@ -685,6 +709,32 @@ def _fill_table(table: QTableWidget, rows: Sequence[Sequence[object]]) -> None:
             table.setItem(row, column, item)
 
 
+def _apply_joint_status_row(
+    table: QTableWidget,
+    row: int,
+    stat: Mapping[str, Any],
+) -> None:
+    state = _joint_status_state(stat)
+    palette = {
+        "success": ("#DCFCE7", "#166534"),
+        "warning": ("#FEF3C7", "#92400E"),
+        "failure": ("#FEE2E2", "#991B1B"),
+        "neutral": ("#E5E7EB", "#374151"),
+    }
+    background, foreground = palette[state]
+    for column in range(table.columnCount()):
+        item = table.item(row, column)
+        if item is None:
+            continue
+        item.setBackground(QBrush(QColor(background)))
+        item.setForeground(QBrush(QColor(foreground)))
+        if column == 13:
+            font = item.font()
+            font.setBold(True)
+            item.setFont(font)
+            item.setTextAlignment(Qt.AlignCenter)
+
+
 def _section_label(text: str) -> QLabel:
     label = QLabel(text)
     label.setObjectName("ReportSectionTitle")
@@ -717,21 +767,134 @@ def _text_list(value: object) -> list[str]:
     return rendered
 
 
-def _mapping_list(value: object) -> list[dict[str, Any]]:
-    return [dict(item) for item in _sequence(value) if isinstance(item, Mapping)]
+_AXIS_TOKEN_RE = re.compile(r"^L([1-4])J([1-4])$", re.IGNORECASE)
+
+
+def _axis_pair(value: object) -> tuple[int, int] | None:
+    if isinstance(value, Mapping):
+        if "leg" in value and "joint" in value:
+            try:
+                leg, joint = int(value["leg"]), int(value["joint"])
+            except (TypeError, ValueError):
+                return None
+            if 1 <= leg <= 4 and 1 <= joint <= 4:
+                return leg, joint
+        for key in ("axis", "axis_id", "name"):
+            if key in value:
+                pair = _axis_pair(value[key])
+                if pair is not None:
+                    return pair
+        return None
+    if isinstance(value, Sequence) and not isinstance(value, str) and len(value) >= 2:
+        try:
+            leg, joint = int(value[0]), int(value[1])
+        except (TypeError, ValueError):
+            return None
+        if 1 <= leg <= 4 and 1 <= joint <= 4:
+            return leg, joint
+        return None
+    match = _AXIS_TOKEN_RE.fullmatch(str(value).strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _axis_list(value: object) -> list[object]:
+    axes: list[object] = []
+    for item in _sequence(value):
+        pair = _axis_pair(item)
+        axes.append(pair if pair is not None else item)
+    return axes
+
+
+def _looks_like_joint_stat(value: Mapping[object, object]) -> bool:
+    return any(
+        field in value
+        for field in (
+            "leg",
+            "joint",
+            "sample_count",
+            "samples",
+            "angle_min_deg",
+            "completeness",
+            "assessment",
+            "status",
+        )
+    )
+
+
+def _copy_alias(stat: dict[str, Any], target: str, source: str) -> None:
+    if stat.get(target) is None and stat.get(source) is not None:
+        stat[target] = stat[source]
+
+
+def _normalize_joint_stat(
+    value: Mapping[str, Any], axis_hint: object = None
+) -> dict[str, Any]:
+    stat = dict(value)
+    pair = _axis_pair(axis_hint) or _axis_pair(stat)
+    if pair is not None:
+        leg, joint = pair
+        stat["leg"] = leg
+        stat["joint"] = joint
+        if not str(stat.get("display_name") or "").strip():
+            stat["display_name"] = axis_display_name(leg, joint)
+
+    aliases = (
+        ("samples", "sample_count"),
+        ("motor_avg_c", "motor_temperature_average_c"),
+        ("motor_max_c", "motor_temperature_max_c"),
+        ("driver_avg_c", "driver_temperature_average_c"),
+        ("driver_max_c", "driver_temperature_max_c"),
+        ("longest_gap_seconds", "longest_read_interval_seconds"),
+        ("stationary", "long_time_stationary"),
+        ("data_timeout", "long_time_read_failure"),
+        ("status", "assessment"),
+    )
+    for target, source in aliases:
+        _copy_alias(stat, target, source)
+    return stat
+
+
+def _joint_stat_list(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, Mapping):
+        if _looks_like_joint_stat(value):
+            entries = [(None, value)]
+        else:
+            entries = sorted(value.items(), key=lambda pair: str(pair[0]))
+        return [
+            _normalize_joint_stat(item, axis_hint)
+            for axis_hint, item in entries
+            if isinstance(item, Mapping)
+        ]
+    return [
+        _normalize_joint_stat(item)
+        for item in _sequence(value)
+        if isinstance(item, Mapping)
+    ]
 
 
 def _event_list(value: object) -> list[dict[str, str]]:
     events: list[dict[str, str]] = []
     for item in _sequence(value):
         if isinstance(item, Mapping):
+            elapsed = _finite_number(item.get("elapsed_seconds"))
+            elapsed_text = f"+{elapsed:.3f}s" if elapsed is not None else None
             events.append(
                 {
                     "time": _text(
-                        item.get("time", item.get("at", item.get("timestamp"))), "-"
+                        item.get(
+                            "time",
+                            item.get("at", item.get("timestamp", elapsed_text)),
+                        ),
+                        "-",
                     ),
                     "event": _text(
-                        item.get("event", item.get("type", item.get("name"))), "事件"
+                        item.get(
+                            "event",
+                            item.get("event_type", item.get("type", item.get("name"))),
+                        ),
+                        "事件",
                     ),
                     "detail": _text(
                         item.get("detail", item.get("message", item.get("reason"))), "-"
@@ -865,6 +1028,63 @@ def _status_reasons(stat: Mapping[str, Any]) -> str:
     return "；".join(reasons) if reasons else "-"
 
 
+def _joint_status_state(stat: Mapping[str, Any]) -> str:
+    rendered = _joint_status_value(stat).casefold()
+    compact = rendered.replace("-", "_").replace(" ", "_")
+    if compact in {
+        "normal",
+        "success",
+        "successful",
+        "passed",
+        "pass",
+        "ok",
+        "正常",
+        "成功",
+        "通过",
+    }:
+        return "success"
+    if compact in {
+        "failed",
+        "failure",
+        "fail",
+        "error",
+        "失败",
+        "异常",
+    }:
+        return "failure"
+    if compact in {"warning", "warn", "预警", "警告"}:
+        return "warning"
+    return "neutral"
+
+
+def _joint_status_text(stat: Mapping[str, Any]) -> str:
+    raw_status = _joint_status_value(stat) or "-"
+    translations = {
+        "normal": "正常",
+        "success": "成功",
+        "successful": "成功",
+        "passed": "通过",
+        "pass": "通过",
+        "ok": "正常",
+        "warning": "预警",
+        "warn": "预警",
+        "failed": "失败",
+        "failure": "失败",
+        "fail": "失败",
+        "error": "失败",
+        "unselected": "未选择",
+        "hard_fused": "硬熔断",
+    }
+    return translations.get(raw_status.strip().casefold(), raw_status)
+
+
+def _joint_status_value(stat: Mapping[str, Any]) -> str:
+    status = _text(stat.get("status"), "")
+    if status:
+        return status
+    return _text(stat.get("assessment"), "")
+
+
 def _joint_stat_row(stat: Mapping[str, Any]) -> tuple[str, ...]:
     completeness = _finite_number(stat.get("completeness"))
     if completeness is None:
@@ -886,7 +1106,7 @@ def _joint_stat_row(stat: Mapping[str, Any]) -> tuple[str, ...]:
         _number_text(stat.get("longest_gap_seconds"), digits=2),
         _bool_text(stat.get("stationary")),
         _bool_text(stat.get("data_timeout")),
-        _text(stat.get("status"), "-"),
+        _joint_status_text(stat),
         _status_reasons(stat),
     )
 
@@ -930,9 +1150,10 @@ def _quality_text(joint_stats: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _axis_text(axis: object) -> str:
+    pair = _axis_pair(axis)
+    if pair is not None:
+        return axis_display_name(*pair)
     if isinstance(axis, Mapping):
-        if "leg" in axis and "joint" in axis:
-            return axis_display_name(axis["leg"], axis["joint"])
         return _text(axis.get("display_name", axis.get("name")))
     if isinstance(axis, Sequence) and not isinstance(axis, str) and len(axis) >= 2:
         return axis_display_name(axis[0], axis[1])

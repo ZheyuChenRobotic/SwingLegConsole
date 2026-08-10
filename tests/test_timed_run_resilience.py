@@ -97,7 +97,7 @@ class StabilityResilienceTests(unittest.TestCase):
             any("长时间不动" in reason for reason in report["reasons"])
         )
 
-    def test_missing_feedback_and_low_completeness_fail_only_at_finalize(self) -> None:
+    def test_missing_feedback_long_gap_fails_only_at_finalize(self) -> None:
         session = self.session(33.0)
         session.record_feedback(
             historical_sample(0.0), captured_ns=self.clock.at(0.0)
@@ -127,10 +127,11 @@ class StabilityResilienceTests(unittest.TestCase):
         )
         stats = report["joint_stats"]["L1J1"]
         self.assertEqual(report["result"], "failure")
-        self.assertLess(stats["completeness"], 0.95)
+        self.assertGreaterEqual(stats["completeness"], 0.70)
+        self.assertLess(stats["completeness"], 0.80)
         self.assertTrue(stats["long_time_read_failure"])
-        self.assertTrue(
-            any("记录完整率低于95%" in reason for reason in report["reasons"])
+        self.assertFalse(
+            any("记录完整率低于70%" in reason for reason in report["reasons"])
         )
         self.assertTrue(
             any("连续30秒无完整数据" in reason for reason in report["reasons"])
@@ -172,6 +173,11 @@ class MainWindowResilienceTests(unittest.TestCase):
     def test_feedback_and_temperature_log_write_errors_never_request_stop(self) -> None:
         session = Mock()
         session.finalized = False
+        session.effective_selected_axes = {
+            f"L{leg}J{joint}"
+            for leg in range(1, 5)
+            for joint in range(1, 5)
+        }
         session.record_feedback.side_effect = OSError("offline report disk error")
         dedicated_log = Mock()
         dedicated_log.record_if_due.side_effect = OSError(
@@ -227,14 +233,18 @@ class MainWindowResilienceTests(unittest.TestCase):
         self.window._countdown_adopted_seconds = 60
         self.window._timed_run_session = None
         self.window._stop_in_progress = False
-        with patch.object(self.window, "_request_test_stop") as request_stop:
-            self.window._apply_timed_hard_temperature_limit([111.0])
-            request_stop.assert_called_once_with(
-                "high_temperature", disconnect_after=True
-            )
-            request_stop.reset_mock()
-            self.window._stop_test()
-            request_stop.assert_called_once_with("manual_stop")
+        self.window.robot._running = True
+        try:
+            with patch.object(self.window, "_request_test_stop") as request_stop:
+                self.window._apply_global_hard_temperature_limit([100.01])
+                request_stop.assert_called_once_with(
+                    "high_temperature", disconnect_after=True
+                )
+                request_stop.reset_mock()
+                self.window._stop_test()
+                request_stop.assert_called_once_with("manual_stop")
+        finally:
+            self.window.robot._running = False
 
     def test_ssh_disconnect_is_abnormal_finalization_without_auto_restart(self) -> None:
         session = Mock()

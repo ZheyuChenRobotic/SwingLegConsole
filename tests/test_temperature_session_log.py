@@ -33,7 +33,7 @@ class TemperatureSessionLogTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def test_one_connection_creates_text_immediately_and_records_every_five_seconds(self) -> None:
+    def test_one_connection_creates_text_immediately_and_records_every_two_seconds(self) -> None:
         session = TemperatureSessionLog(self.log_dir)
         path = session.start(
             "10.21.33.103",
@@ -43,11 +43,12 @@ class TemperatureSessionLogTests(unittest.TestCase):
         initial = path.read_text(encoding="utf-8")
         self.assertIn(f"# format={TEMPERATURE_LOG_FORMAT}", initial)
         self.assertIn("# sample_rate_hz=5", initial)
-        self.assertIn("# log_interval_seconds=5", initial)
+        self.assertIn("# log_interval_seconds=2", initial)
+        self.assertNotIn("# included_axes=", initial)
 
         self.assertTrue(session.record_if_due(self.snapshot, now_monotonic=100.0))
-        self.assertFalse(session.record_if_due(self.snapshot, now_monotonic=104.999))
-        self.assertTrue(session.record_if_due(self.snapshot, now_monotonic=105.0))
+        self.assertFalse(session.record_if_due(self.snapshot, now_monotonic=101.999))
+        self.assertTrue(session.record_if_due(self.snapshot, now_monotonic=102.0))
         session.close(
             "user_disconnect",
             ended_at=datetime(2026, 8, 7, 15, 0, tzinfo=timezone.utc),
@@ -67,6 +68,7 @@ class TemperatureSessionLogTests(unittest.TestCase):
         self.assertEqual(entries[0].snapshots, 2)
         self.assertEqual(entries[0].control_host, "10.21.33.103")
         series = read_temperature_log_series(path)
+        self.assertEqual(series.log_interval_seconds, 2.0)
         self.assertEqual(len(series.series), 32)
         self.assertEqual(series.point_count, 64)
         self.assertTrue(all(len(points) == 2 for points in series.series.values()))
@@ -84,11 +86,54 @@ class TemperatureSessionLogTests(unittest.TestCase):
         self.assertNotEqual(first_path, second_path)
         self.assertEqual(len(scan_temperature_logs(self.log_dir)), 2)
 
+    def test_ten_seconds_produces_six_batches_at_two_second_interval(self) -> None:
+        session = TemperatureSessionLog(self.log_dir)
+        path = session.start("offline-timing")
+        recorded_at = [
+            second
+            for second in range(11)
+            if session.record_if_due(
+                self.snapshot,
+                now_monotonic=float(second),
+            )
+        ]
+        session.close("complete")
+
+        self.assertEqual(recorded_at, [0, 2, 4, 6, 8, 10])
+        self.assertEqual(session.snapshots, 6)
+        series = read_temperature_log_series(path)
+        self.assertEqual(series.log_interval_seconds, 2.0)
+        self.assertEqual(series.point_count, 32 * 6)
+
+    def test_run_specific_log_writes_only_enabled_axes(self) -> None:
+        session = TemperatureSessionLog(
+            self.log_dir,
+            included_axes=((1, 2), (3, 4)),
+        )
+        path = session.start("robot")
+        self.assertTrue(session.record_if_due(self.snapshot, now_monotonic=1.0))
+        session.close("complete")
+
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# included_axes=L1J2,L3J4", text)
+        rows = [line.split("\t") for line in text.splitlines() if line[:4].isdigit()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({(int(row[2]), int(row[3])) for row in rows}, {(1, 2), (3, 4)})
+        series = read_temperature_log_series(path)
+        self.assertEqual(
+            {
+                (leg, joint)
+                for (leg, joint, _kind), points in series.series.items()
+                if points
+            },
+            {(1, 2), (3, 4)},
+        )
+
     def test_preview_is_bounded_and_keeps_header_and_latest_footer(self) -> None:
         session = TemperatureSessionLog(self.log_dir)
         path = session.start("robot")
         for index in range(100):
-            session.record_if_due(self.snapshot, now_monotonic=index * 5.0)
+            session.record_if_due(self.snapshot, now_monotonic=index * 2.0)
         session.close("disconnect")
 
         preview = read_temperature_log_preview(path, max_bytes=4096)

@@ -25,23 +25,63 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertFalse(offline_smoke_test_requested([]))
         self.assertFalse(offline_smoke_test_requested(["--help"]))
 
-    def test_release_bundle_is_one_file_and_contains_all_upload_inputs(self) -> None:
-        build_script = (
+    def test_release_bundle_is_signed_one_file_and_contains_all_upload_inputs(self) -> None:
+        wrapper = (
             Path(__file__).resolve().parents[1] / "build_exe.bat"
         ).read_text(encoding="utf-8")
+        build_script = (
+            Path(__file__).resolve().parents[1] / "build_release.ps1"
+        ).read_text(encoding="utf-8")
+        preflight_script = (
+            Path(__file__).resolve().parents[1]
+            / "tools"
+            / "check_release_signing.ps1"
+        ).read_text(encoding="utf-8")
 
+        self.assertIn("build_release.ps1", wrapper)
+        self.assertIn("check_release_signing.ps1", wrapper)
         self.assertIn("CD1_SwingLegConsole_20260807", build_script)
+        self.assertIn("CD1_SwingLegConsole_20260807_v1.5", build_script)
+        self.assertIn('$appVersion = "1.5"', build_script)
         self.assertIn("--onefile", build_script)
-        self.assertIn("--add-data \"%CD%\\resources;resources\"", build_script)
-        self.assertIn("--add-data \"%CD%\\payload;payload\"", build_script)
-        self.assertIn("--add-data \"%CD%\\..\\7;7\"", build_script)
+        self.assertIn("--noupx", build_script)
+        self.assertIn("--version-file", build_script)
+        self.assertIn('"resources") + ";resources"', build_script)
+        self.assertIn('"payload") + ";payload"', build_script)
+        self.assertIn('$runtimeDirectory + ";7"', build_script)
         self.assertIn(
-            "ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb;resources",
+            'ecanFile + ";resources"',
             build_script,
         )
         self.assertIn("--clean", build_script)
-        self.assertIn("..\\7\\swing_leg_run", build_script)
-        self.assertIn("..\\7\\swing_leg_run.ini", build_script)
+        self.assertIn('"swing_leg_run"', build_script)
+        self.assertIn('"swing_leg_run.ini"', build_script)
+        self.assertIn("Set-AuthenticodeSignature", build_script)
+        self.assertIn("Get-AuthenticodeSignature", build_script)
+        self.assertIn("CD1_SIGN_CERT_THUMBPRINT", build_script)
+        self.assertIn("PYTHONHASHSEED", build_script)
+        self.assertIn("SOURCE_DATE_EPOCH", build_script)
+        self.assertIn("--offline-smoke-test", build_script)
+        self.assertIn("release_backups", build_script)
+        self.assertIn("previous-backup", build_script)
+        self.assertIn("1.3.6.1.5.5.7.3.3", preflight_script)
+        self.assertIn("HasPrivateKey", preflight_script)
+        self.assertIn("LocalChainValid", preflight_script)
+        self.assertIn("Get-AuthenticodeSignature", preflight_script)
+        self.assertIn("CD1_SwingLegConsole_20260807_v1.5.exe", preflight_script)
+
+        version_resource = (
+            Path(__file__).resolve().parents[1]
+            / "resources"
+            / "windows_version_info.txt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("filevers=(1, 4, 2, 0)", version_resource)
+        self.assertIn("FileVersion', u'1.5.0.0'", version_resource)
+        self.assertIn(
+            "OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.exe'",
+            version_resource,
+        )
+        self.assertIn("ProductVersion', u'1.5'", version_resource)
 
     def test_frozen_app_finds_only_embedded_upload_inputs(self) -> None:
         project_root = Path(__file__).resolve().parents[1]

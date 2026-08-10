@@ -115,6 +115,11 @@ std::uint16_t hard_fuse_mask() {
     return mask;
 }
 
+bool external_feedback_collector_primary() {
+    const char* raw = std::getenv("CD1_FEEDBACK_BROKER_PRIMARY");
+    return raw != nullptr && std::strcmp(raw, "1") == 0;
+}
+
 bool valid_joint_command(const std::uint8_t* frame, std::size_t size) {
     return frame != nullptr && size == kCommandFrameSize &&
         frame[12] == 0x44 && frame[13] == 0x52 &&
@@ -386,7 +391,12 @@ extern "C" ssize_t recvfrom(
     }
     const ssize_t received =
         function(descriptor, buffer, size, flags, address, address_size);
-    if (received > 0 && static_cast<std::size_t>(received) <= size) {
+    // Collector B is the sole monitoring publisher in Runtime7.  Keep this
+    // recvfrom interposer ABI-compatible for the vendor process, but do not
+    // create a second temperature/angle stream when B is active.  The hard
+    // fuse remains in the independent sendto path above.
+    if (!external_feedback_collector_primary() && received > 0 &&
+        static_cast<std::size_t>(received) <= size) {
         publish_temperature(
             static_cast<const std::uint8_t*>(buffer),
             static_cast<std::size_t>(received));

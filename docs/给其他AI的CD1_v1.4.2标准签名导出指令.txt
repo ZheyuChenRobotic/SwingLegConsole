@@ -1,0 +1,84 @@
+【可直接复制给其他 AI 的强制执行指令】
+
+你在共享工作区 C:\Users\01-05-0322\Desktop\CD1\SwingLegConsole_CD1 工作。
+
+目标：只按仓库已经固化的安全发布流程，生成正式文件：
+C:\Users\01-05-0322\Desktop\CD1\CD1_SwingLegConsole_20260807_v1.4.2.exe
+
+背景与原理：
+1. 旧 v1.5 在开发电脑可运行，但在接收方被 Windows Smart App Control 以“无法验证
+   发布者、不受信任”阻止。静态证据证明旧文件是 NotSigned，且 PE 清单为
+   requestedExecutionLevel=asInvoker、uiAccess=false，因此根因不是管理员权限或 SSH
+   网络防火墙，而是下载文件的发布者信任/代码签名门禁。
+2. Smart App Control 在应用代码启动前判断。提高权限、修改文件名、压缩为 ZIP、让
+   用户关闭防护或在开发电脑反复启动，都不能为接收方建立可信发布者身份。
+3. 正确方案是：稳定构建 + Windows 版本资源 + 禁用 UPX + 受信任的 SHA-256
+   Authenticode 代码签名 + 可信时间戳 + 签名复验 + 离线启动验证。
+4. 自签名证书不能解决陌生接收方电脑的信任问题，不得作为正式交付方案。
+
+硬性限制：
+- 正式版本号只能是 1.4.2；Windows FileVersion 必须是 1.4.2.0。
+- EXE 名称只能是 CD1_SwingLegConsole_20260807_v1.4.2.exe。
+- 只能从 build_exe.bat 进入发布流程；严禁恢复或另写裸 PyInstaller 发布命令。
+- 严禁把 unsigned-test 目录中的 EXE 复制、改名或发送给用户。
+- 严禁使用 --uac-admin、修改 UAC/Smart App Control/杀毒软件策略或要求用户加白名单。
+- 严禁上传 EXE 到任何第三方扫描网站，除非用户明确授权源代码/二进制外发。
+- 不得连接机器狗、真实 IP、SSH 或发送控制指令；只允许 PC 本地离线冒烟。
+- 不得输出证书私钥、USB Key PIN 或 PFX 密码；只可记录公开证书指纹和签名主体。
+
+发布前步骤：
+1. 在项目目录运行：
+   build_exe.bat check-signing
+2. 只有输出 READY 且退出码为 0 才能继续。若输出 NOT READY/退出码 2，必须停止正式
+   发布并报告“缺少受信任 Code Signing 证书”；不得制作替代的未签名正式包。
+3. READY 后设置证书指纹（指纹是公开元数据，不是私钥）：
+   set CD1_SIGN_CERT_THUMBPRINT=<READY 输出的证书指纹>
+4. 运行唯一正式构建命令：
+   build_exe.bat
+
+构建脚本必须自动完成并保持以下门禁：
+- 固定 Python 3.13，排除 Python 3.14 发布构建。
+- PyInstaller 单 EXE、--noupx、Windows 版本资源和全部既有 payload/Runtime7/ECAN 资源。
+- PYTHONHASHSEED 和 SOURCE_DATE_EPOCH 固定，保证未签名内部构建可复现。
+- 正式模式在打包前确认 Code Signing EKU 1.3.6.1.5.5.7.3.3、私钥可访问、证书在
+  有效期内。
+- 使用 SHA-256 Authenticode 和时间戳服务器签名。
+- 签名后 Get-AuthenticodeSignature 必须为 Valid，且签名者指纹必须与选择的证书一致。
+- 执行 --offline-smoke-test；30 秒内退出且退出码为 0，不能发起真实连接。
+- 仅全部成功后才把 staged EXE 复制到工作区上级目录；同名旧 v1.4.2 必须先备份。
+- 生成同名 .sha256.txt。
+
+最终验收，缺一项都不得声称完成：
+1. 正式路径和文件名完全正确。
+2. Get-AuthenticodeSignature.Status == Valid。
+3. SignerCertificate 非空，证书链受本机信任，指纹与指定证书一致。
+4. FileVersion == 1.4.2.0，ProductVersion == 1.4.2，OriginalFilename 完全正确。
+5. PE 清单仍为 asInvoker、uiAccess=false。
+6. SHA256 校验文件内容与正式 EXE 实际哈希一致。
+7. 内部离线冒烟成功；没有真实 IP/SSH/机器狗访问。
+8. 原同名文件（若存在）已备份，其他历史版本不得删除或覆盖。
+9. 必须让一台启用 Smart App Control 的接收方电脑通过原传输渠道做最终启动验收；PC
+   本机能启动不能代替接收方验证。
+
+当前已验证状态（供接手时核对，不等于正式发布）：
+- 内部未签名测试包路径：
+  .build\release_exe\1.4.2\unsigned-test\dist\CD1_SwingLegConsole_20260807_v1.4.2.exe
+- 连续两次内部构建 SHA256 均为：
+  0B6D0D503D30A78D7336007EA1FAADF2D42ED7A467499CEAD996CADF00301D0E
+- FileVersion 1.4.2.0、ProductVersion 1.4.2、OriginalFilename、asInvoker、UPX 关闭、
+  两次离线冒烟、可重复构建均已通过。
+- 该内部包仍是 NotSigned，绝对不可分发。
+- 最近一次签名自检为：Ready=false、候选证书 0、退出码 2。因此在外部可信证书安装
+  前，正式 v1.4.2 尚未生成，任何人都不得声称 Smart App Control 问题已经完成接收方
+  验收。
+
+完成回复必须按以下格式：
+【发布结论】PASS 或 BLOCKED（不得使用含糊说法）
+【正式文件】绝对路径、大小、SHA256
+【数字签名】Status、发布者主体、证书指纹、时间戳状态
+【版本资源】FileVersion、ProductVersion、OriginalFilename
+【安全清单】requestedExecutionLevel、uiAccess、UPX、是否访问网络/机器狗
+【测试】命令、数量、退出码、离线冒烟结果
+【备份】旧文件备份路径；无旧文件则写“无”
+【接收方验收】Smart App Control 实机结果；未做则必须明确写“尚未完成”
+【遗留阻塞】没有则写“无”；缺证书时必须写明证书要求，禁止给出关闭防护方案

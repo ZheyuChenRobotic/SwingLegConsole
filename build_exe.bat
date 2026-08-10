@@ -2,33 +2,36 @@
 setlocal
 cd /d "%~dp0"
 
-set "BUILD_ROOT=%~dp0.build\release_exe"
-set "DIST_DIR=%~dp0.."
-set "APP_NAME=CD1_SwingLegConsole_20260807_v1.5"
-rem The whole payload directory is embedded, including cd1_process_memory_temperature.py.
-if not exist "%BUILD_ROOT%" mkdir "%BUILD_ROOT%"
+rem CD1 v1.5 is released only through this wrapper. Do not restore the old
+rem bare PyInstaller command or copy an unsigned test EXE to the workspace.
+rem
+rem Why: Windows Smart App Control decides whether a downloaded EXE has a
+rem trusted publisher before our Python code starts. An asInvoker manifest,
+rem administrator permission, filename changes, ZIP packaging, or local
+rem success cannot create publisher trust. Only a valid, trusted Authenticode
+rem signature (or Store-managed signing) addresses that gate safely.
+rem
+rem This wrapper therefore separates unsigned local testing from release.
+rem A release must pass certificate discovery, SHA-256 signing, timestamping,
+rem signature verification, version-resource checks, and offline startup.
+rem The whole payload directory is embedded, including
+rem cd1_process_memory_temperature.py and the operator-owned Runtime7 files.
+rem
+rem Normal usage (requires a trusted code-signing certificate):
+rem   set CD1_SIGN_CERT_THUMBPRINT=<certificate thumbprint>
+rem   build_exe.bat
+rem
+rem Local-only package test (never copied over the distributable EXE):
+rem   build_exe.bat unsigned-test
+rem Signing environment check (does not build or read private-key material):
+rem   build_exe.bat check-signing
 
-if not exist "%CD%\..\7\swing_leg_run" (
-    echo Missing embedded Runtime7 binary: %CD%\..\7\swing_leg_run
-    exit /b 1
-)
-if not exist "%CD%\..\7\swing_leg_run.ini" (
-    echo Missing embedded Runtime7 INI: %CD%\..\7\swing_leg_run.ini
-    exit /b 1
-)
-if not exist "%CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb" (
-    echo Missing embedded ECAN package: %CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb
-    exit /b 1
+if /i "%~1"=="check-signing" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\check_release_signing.ps1"
+) else if /i "%~1"=="unsigned-test" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode UnsignedTest
+) else (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode Release
 )
 
-set "APP_PYTHON=python"
-if exist "D:\SwingLegConsoleEnv\Scripts\python.exe" set "APP_PYTHON=D:\SwingLegConsoleEnv\Scripts\python.exe"
-if exist "C:\Python314\python.exe" set "APP_PYTHON=C:\Python314\python.exe"
-
-"%APP_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --noconsole --name "%APP_NAME%" --icon "%CD%\resources\app.ico" --add-data "%CD%\resources;resources" --add-data "%CD%\payload;payload" --add-data "%CD%\..\7;7" --add-data "%CD%\..\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb;resources" --paths "%CD%" --workpath "%BUILD_ROOT%\work" --specpath "%BUILD_ROOT%\spec" --distpath "%DIST_DIR%" "%CD%\app.py"
-
-if errorlevel 1 (
-    echo Build failed.
-    exit /b 1
-)
-echo Build completed: %DIST_DIR%\%APP_NAME%.exe
+exit /b %errorlevel%

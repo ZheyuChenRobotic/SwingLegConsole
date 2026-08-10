@@ -31,10 +31,13 @@ NANOSECONDS_PER_SECOND = 1_000_000_000
 STATIONARY_WINDOW_NS = 60 * NANOSECONDS_PER_SECOND
 STATIONARY_RANGE_DEG = 0.1
 LONG_READ_FAILURE_NS = 30 * NANOSECONDS_PER_SECOND
-FINAL_GAP_FAILURE_SECONDS = 10.0
-NORMAL_GAP_SECONDS = 2.0
-MINIMUM_COMPLETENESS = 0.95
-NORMAL_COMPLETENESS = 0.99
+ZERO_TEMPERATURE_FAILURE_NS = 30 * NANOSECONDS_PER_SECOND
+# Completeness is a PC-side usable-feedback ratio, not a CAN packet-loss rate.
+# Exactly 80% is normal; exactly 70% is a warning and only values below 70%
+# fail on completeness alone.  Longest read interval remains report-only and
+# never changes the joint assessment.
+MINIMUM_COMPLETENESS = 0.70
+NORMAL_COMPLETENESS = 0.80
 
 TIMED_SUCCESS_STOP_REASONS = frozenset(
     {"timer_expired", "deadline_reached", "timed_complete"}
@@ -172,11 +175,34 @@ class _JointAccumulator:
     longest_interval_ns: int = 0
     stationary: bool = False
     long_read_failure: bool = False
+    motor_zero_temperature_failure: bool = False
+    driver_zero_temperature_failure: bool = False
+    _motor_zero_since_ns: int | None = None
+    _driver_zero_since_ns: int | None = None
     _angle_window: deque[tuple[int, float]] = field(default_factory=deque)
 
     def add_missing(self) -> None:
         self.opportunities += 1
         self.missing_count += 1
+        # Missing data cannot prove a continuous zero-temperature interval.
+        self._motor_zero_since_ns = None
+        self._driver_zero_since_ns = None
+
+    @staticmethod
+    def _advance_zero_temperature_streak(
+        value: float,
+        captured_ns: int,
+        zero_since_ns: int | None,
+        already_failed: bool,
+    ) -> tuple[int | None, bool]:
+        if value != 0.0:
+            return None, False
+        start_ns = captured_ns if zero_since_ns is None else zero_since_ns
+        became_failed = (
+            not already_failed
+            and captured_ns - start_ns >= ZERO_TEMPERATURE_FAILURE_NS
+        )
+        return start_ns, became_failed
 
     def add_sample(
         self,
@@ -186,7 +212,7 @@ class _JointAccumulator:
         motor_celsius: float,
         driver_celsius: float,
         session_start_ns: int,
-    ) -> bool:
+    ) -> tuple[bool, tuple[str, ...]]:
         self.opportunities += 1
         self.sample_count += 1
         if self.first_valid_ns is None:
@@ -202,6 +228,30 @@ class _JointAccumulator:
         self.angle.add(angle_deg)
         self.motor_temperature.add(motor_celsius)
         self.driver_temperature.add(driver_celsius)
+
+        zero_failures: list[str] = []
+        self._motor_zero_since_ns, motor_became_failed = (
+            self._advance_zero_temperature_streak(
+                motor_celsius,
+                captured_ns,
+                self._motor_zero_since_ns,
+                self.motor_zero_temperature_failure,
+            )
+        )
+        if motor_became_failed:
+            self.motor_zero_temperature_failure = True
+            zero_failures.append("电机")
+        self._driver_zero_since_ns, driver_became_failed = (
+            self._advance_zero_temperature_streak(
+                driver_celsius,
+                captured_ns,
+                self._driver_zero_since_ns,
+                self.driver_zero_temperature_failure,
+            )
+        )
+        if driver_became_failed:
+            self.driver_zero_temperature_failure = True
+            zero_failures.append("驱动器")
 
         self._angle_window.append((captured_ns, angle_deg))
         cutoff = captured_ns - STATIONARY_WINDOW_NS
@@ -219,7 +269,7 @@ class _JointAccumulator:
             if max(values) - min(values) < STATIONARY_RANGE_DEG:
                 self.stationary = True
                 became_stationary = True
-        return became_stationary
+        return became_stationary, tuple(zero_failures)
 
     def evaluate_read_gap(self, now_ns: int, session_start_ns: int) -> bool:
         reference = self.last_valid_ns
@@ -309,7 +359,14 @@ class TimedRunStabilitySession:
         self.start_ns = self._clock_value(self._clock_ns())
         self.start_wall = self._wall_clock_value(self._wall_clock())
         self._last_capture_ns = self.start_ns
-        self._joints = {axis: _JointAccumulator() for axis in ALL_AXES}
+        # The ECAN protocol is a fixed 16-axis frame, but a run report owns
+        # only the axes that this run actually enables.  Unselected and
+        # hard-fused axes are deliberately never copied into its JSONL,
+        # statistics, charts, or summary.
+        self._joints = {
+            axis: _JointAccumulator()
+            for axis in sorted(self.effective_selected_axes)
+        }
         self._events: list[dict[str, Any]] = []
         self._writer = self.incremental_jsonl_path.open(
             "x", encoding="utf-8", newline="\n"
@@ -473,11 +530,11 @@ class TimedRunStabilitySession:
         *,
         captured_ns: int | None = None,
     ) -> dict[str, Any]:
-        """Record one expected 16-axis feedback opportunity.
+        """Record one expected selected-axis feedback opportunity.
 
-        Every axis absent from ``samples`` (or lacking one of the three finite
-        values) is counted as a passive missing sample.  This updates only
-        local statistics and the JSONL file.
+        Every enabled report axis absent from ``samples`` (or lacking one of
+        the three finite values) is counted as a passive missing sample.
+        Values for any other axis are ignored and never copied to disk.
         """
         normalized = self._normalize_samples(samples)
         with self._lock:
@@ -498,7 +555,7 @@ class TimedRunStabilitySession:
                     missing_axes.append(axis)
                     continue
                 angle, motor, driver = values
-                became_stationary = accumulator.add_sample(
+                became_stationary, zero_temperature_failures = accumulator.add_sample(
                     captured_ns=timestamp,
                     angle_deg=angle,
                     motor_celsius=motor,
@@ -517,6 +574,20 @@ class TimedRunStabilitySession:
                         severity="warning",
                         message=f"{axis} 的60秒角度范围低于0.1度",
                         data={"axis": axis, "window_seconds": 60, "range_deg": 0.1},
+                        captured_ns=timestamp,
+                        write_jsonl=True,
+                    )
+                for sensor_name in zero_temperature_failures:
+                    self._append_event_locked(
+                        "zero_temperature",
+                        severity="error",
+                        message=f"{axis} {sensor_name}温度连续30秒为0°C",
+                        data={
+                            "axis": axis,
+                            "sensor": sensor_name,
+                            "window_seconds": 30,
+                            "temperature_celsius": 0.0,
+                        },
                         captured_ns=timestamp,
                         write_jsonl=True,
                     )
@@ -540,7 +611,11 @@ class TimedRunStabilitySession:
         captured_ns: int | None = None,
     ) -> dict[str, Any]:
         """Record a passive missing opportunity; never raises a stop signal."""
-        target_axes = set(ALL_AXES) if axes is None else set(_axis_set(axes))
+        target_axes = (
+            set(self.effective_selected_axes)
+            if axes is None
+            else set(_axis_set(axes)) & set(self.effective_selected_axes)
+        )
         with self._lock:
             self._ensure_open_locked()
             timestamp = self._capture_ns_locked(captured_ns)
@@ -575,30 +650,24 @@ class TimedRunStabilitySession:
         )
         longest_seconds = accumulator.longest_interval_ns / NANOSECONDS_PER_SECOND
         reasons: list[str] = []
-        if axis in self.hard_fused_axes:
-            assessment = "hard_fused"
-        elif axis not in self.selected_axes:
-            assessment = "unselected"
+        if accumulator.sample_count == 0:
+            reasons.append("从未获得完整数据")
+        if completeness < MINIMUM_COMPLETENESS:
+            reasons.append(f"记录完整率低于70%（{completeness:.2%}）")
+        if accumulator.stationary:
+            reasons.append("存在60秒角度范围低于0.1度的长时间不动")
+        if accumulator.long_read_failure:
+            reasons.append("存在连续30秒无完整数据")
+        if accumulator.motor_zero_temperature_failure:
+            reasons.append("电机温度连续30秒为0°C")
+        if accumulator.driver_zero_temperature_failure:
+            reasons.append("驱动器温度连续30秒为0°C")
+        if reasons:
+            assessment = "failed"
+        elif completeness >= NORMAL_COMPLETENESS:
+            assessment = "normal"
         else:
-            if accumulator.sample_count == 0:
-                reasons.append("从未获得完整数据")
-            if completeness < MINIMUM_COMPLETENESS:
-                reasons.append(f"记录完整率低于95%（{completeness:.2%}）")
-            if longest_seconds > FINAL_GAP_FAILURE_SECONDS:
-                reasons.append(f"最长读取间隔超过10秒（{longest_seconds:.3f}秒）")
-            if accumulator.stationary:
-                reasons.append("存在60秒角度范围低于0.1度的长时间不动")
-            if accumulator.long_read_failure:
-                reasons.append("存在连续30秒无完整数据")
-            if reasons:
-                assessment = "failed"
-            elif (
-                completeness >= NORMAL_COMPLETENESS
-                and longest_seconds <= NORMAL_GAP_SECONDS
-            ):
-                assessment = "normal"
-            else:
-                assessment = "warning"
+            assessment = "warning"
         return {
             "sample_count": accumulator.sample_count,
             "expected_records": accumulator.opportunities,
@@ -626,6 +695,12 @@ class TimedRunStabilitySession:
             "longest_read_interval_seconds": longest_seconds,
             "long_time_stationary": accumulator.stationary,
             "long_time_read_failure": accumulator.long_read_failure,
+            "motor_zero_temperature_failure": (
+                accumulator.motor_zero_temperature_failure
+            ),
+            "driver_zero_temperature_failure": (
+                accumulator.driver_zero_temperature_failure
+            ),
             "assessment": assessment,
             "reasons": reasons,
         }
@@ -663,8 +738,13 @@ class TimedRunStabilitySession:
         return list(dict.fromkeys(reasons))
 
     def _summary_text(self, report: Mapping[str, Any]) -> str:
+        headline_findings = self._summary_headline_findings(report)
         lines = [
             "CD1 定时运行稳定性报告",
+            "",
+            "一眼结论：",
+            *(f"- {finding}" for finding in headline_findings),
+            "",
             f"运行编号：{report['run_id']}",
             f"最终结果：{'成功' if report['result'] == 'success' else '失败'}",
             f"开始时间：{report['start']}",
@@ -685,8 +765,7 @@ class TimedRunStabilitySession:
         else:
             lines.append("- 无错误，停止确认且数据充分")
         lines.extend(["", "关节统计："])
-        for axis in ALL_AXES:
-            stats = report["joint_stats"][axis]
+        for axis, stats in sorted(report["joint_stats"].items()):
             leg, joint = int(axis[1]), int(axis[3])
             angle_range = (
                 f"{stats['angle_range_deg']:.3f}°"
@@ -731,6 +810,98 @@ class TimedRunStabilitySession:
             ]
         )
         return "\n".join(lines) + "\n"
+
+    def _summary_headline_findings(
+        self,
+        report: Mapping[str, Any],
+    ) -> list[str]:
+        joint_stats = report.get("joint_stats")
+        stats_by_axis = (
+            joint_stats if isinstance(joint_stats, Mapping) else {}
+        )
+        if report.get("result") == "success":
+            return [
+                f"全部成功：本次实际测试的 {len(stats_by_axis)} 个关节均完成，"
+                "未发现失败项。"
+            ]
+
+        findings: list[str] = []
+        for raw_event in report.get("events") or []:
+            if not isinstance(raw_event, Mapping) or raw_event.get("severity") != "error":
+                continue
+            event_type = str(raw_event.get("event_type") or "")
+            message = str(raw_event.get("message") or event_type or "未知错误")
+            data = raw_event.get("data")
+            event_data = data if isinstance(data, Mapping) else {}
+            if event_type == "high_temperature":
+                maximum = _finite_number(event_data.get("maximum_celsius"))
+                limit = _finite_number(
+                    event_data.get("hard_limit_celsius")
+                    if event_data.get("hard_limit_celsius") is not None
+                    else event_data.get("configured_limit_celsius")
+                )
+                axis = str(event_data.get("axis") or "")
+                sensor = str(event_data.get("sensor") or "")
+                subject = (
+                    _humanize_axis_codes(axis) + (f" {sensor}" if sensor else "")
+                    if axis
+                    else "本次运行"
+                )
+                if maximum is not None and limit is not None:
+                    findings.append(
+                        f"{subject}温度超过阈值：最高 {maximum:.1f}°C，"
+                        f"阈值 {limit:.1f}°C。"
+                    )
+                else:
+                    findings.append(_humanize_axis_codes(message))
+            else:
+                findings.append("错误：" + _humanize_axis_codes(message))
+
+        for axis, raw_stats in sorted(stats_by_axis.items()):
+            if not isinstance(raw_stats, Mapping):
+                continue
+            axis_name = _humanize_axis_codes(str(axis))
+            sample_count = int(raw_stats.get("sample_count") or 0)
+            completeness = _finite_number(raw_stats.get("completeness"))
+            if sample_count == 0:
+                findings.append(f"{axis_name}：未获得任何完整温度/角度数据。")
+            if completeness is not None and completeness < MINIMUM_COMPLETENESS:
+                findings.append(
+                    f"{axis_name}完整率低：完整率 {completeness:.2%}，"
+                    f"低于 {MINIMUM_COMPLETENESS:.0%} 失败阈值。"
+                )
+            if bool(raw_stats.get("long_time_stationary")):
+                angle_range = _finite_number(raw_stats.get("angle_range_deg"))
+                range_text = (
+                    f"，本次总角度范围 {angle_range:.3f}°"
+                    if angle_range is not None
+                    else ""
+                )
+                findings.append(
+                    f"{axis_name}长时间不动：存在60秒角度范围低于0.1°{range_text}。"
+                )
+            if bool(raw_stats.get("long_time_read_failure")):
+                findings.append(f"{axis_name}：存在连续30秒无完整数据。")
+            if bool(raw_stats.get("motor_zero_temperature_failure")):
+                findings.append(f"{axis_name}：电机温度连续30秒为0°C。")
+            if bool(raw_stats.get("driver_zero_temperature_failure")):
+                findings.append(f"{axis_name}：驱动器温度连续30秒为0°C。")
+
+        planned = _finite_number(report.get("planned_seconds"))
+        actual = _finite_number(report.get("actual_seconds"))
+        if planned is not None and actual is not None and actual < planned:
+            findings.append(
+                f"定时运行提前结束：计划 {planned:.3f} 秒，实际 {actual:.3f} 秒。"
+            )
+        if not bool(report.get("stop_confirmed")):
+            findings.append("控制进程停止未确认，必须现场确认设备状态。")
+
+        if not findings:
+            findings.extend(
+                _humanize_axis_codes(str(reason))
+                for reason in report.get("reasons") or ["失败原因未提供"]
+            )
+        return list(dict.fromkeys(findings))
 
     @staticmethod
     def _write_atomic(path: Path, content: str) -> None:
@@ -812,7 +983,8 @@ class TimedRunStabilitySession:
                     )
                 normalized_stop_reason = str(stop_reason).strip() or "unknown"
                 joint_stats = {
-                    axis: self._joint_report_locked(axis, timestamp) for axis in ALL_AXES
+                    axis: self._joint_report_locked(axis, timestamp)
+                    for axis in sorted(self.effective_selected_axes)
                 }
                 reasons = self._verdict_reasons_locked(
                     ended_ns=timestamp,

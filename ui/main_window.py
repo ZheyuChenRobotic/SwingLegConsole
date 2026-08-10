@@ -88,7 +88,6 @@ from controller.joint_feedback import (
     JointFeedbackStreamClient,
     JointSessionTracker,
     TrackedJointFeedbackSnapshot,
-    parse_temperature_tap_line,
 )
 from controller.joint_display_names import (
     axis_display_name,
@@ -101,7 +100,10 @@ from controller.joint_display_names import (
     leg_display_name,
     leg_short_name,
 )
-from controller.temperature_session_log import TemperatureSessionLog
+from controller.temperature_session_log import (
+    TEMPERATURE_LOG_INTERVAL_SECONDS,
+    TemperatureSessionLog,
+)
 from controller.precision_timer import AbsoluteDeadlineTimer, DeadlineSnapshot
 from controller.timed_run_power import TimedRunAwakeGuard, TimedRunPowerError
 from controller.timed_run_stability import TimedRunStabilitySession
@@ -124,6 +126,11 @@ TEMPERATURE_ALARM_AUTO_STOP_SETTING = "temperature_alarm/auto_stop"
 TEMPERATURE_ALARM_DEFAULT_CELSIUS = 65.0
 TEMPERATURE_ALARM_MINIMUM_CELSIUS = 50.0
 TEMPERATURE_ALARM_MAXIMUM_CELSIUS = 120.0
+# This is an independent, non-configurable safety ceiling.  It applies to
+# every active motion mode and cannot be disabled by the configurable alarm.
+# Missing feedback is represented by an absent value and must never be
+# converted into a temperature that could trigger this limit.
+TEMPERATURE_HARD_STOP_CELSIUS = 100.0
 
 # The ECAN installer is always staged in the operator account's home.  Keep
 # this independent from the editable legacy work-directory field so a user
@@ -1020,7 +1027,7 @@ class MainWindow(QMainWindow):
             self.settings.sync()
         self._temperature_session_log = TemperatureSessionLog(
             self.temperature_log_dir,
-            log_interval_seconds=5.0,
+            log_interval_seconds=TEMPERATURE_LOG_INTERVAL_SECONDS,
         )
         try:
             stored_temperature_warning = float(
@@ -1044,14 +1051,16 @@ class MainWindow(QMainWindow):
         self._temperature_alarm_active = False
         self._temperature_alarm_max_celsius: float | None = None
         self._temperature_alarm_stop_requested = False
+        self._temperature_alarm_run_failure_recorded = False
         self._temperature_monitor_enabled = False
         self._temperature_worker: TemperatureMonitorWorker | None = None
+        self._temperature_pending_remote_ownership: dict[str, object] | None = None
+        self._temperature_monitor_restart_pending = False
         self._temperature_last_error = ""
         self._temperature_error_count = 0
         self._temperature_history_error_reported = False
         self._temperature_tracker = JointSessionTracker()
         self._temperature_telemetry_sequence = 0
-        self._temperature_last_tap_monotonic = 0.0
         self._temperature_monitor_started_monotonic = 0.0
         self._temperature_last_sample_monotonic = 0.0
         self._temperature_feedback_restore_in_progress = False
@@ -1064,9 +1073,10 @@ class MainWindow(QMainWindow):
         # written to QSettings and is cleared at every connection boundary.
         self._hard_fused_joints: set[tuple[int, int]] = set()
         self._last_robot_connected = False
-        # Countdown settings are deliberately session-only.  Presets merely
-        # fill the editor; a run is timed only after the operator explicitly
-        # presses "采用".  Nothing here is written to QSettings.
+        # The countdown is a reusable session configuration.  ``None`` means
+        # unlimited operation; a positive value is reused for every later run
+        # until the operator adopts another editor value.  Nothing here is
+        # written to QSettings, so a new application session starts unlimited.
         self._countdown_adopted_seconds: int | None = None
         self._countdown_editor_update = False
         self._timed_run_active = False
@@ -1849,7 +1859,9 @@ class MainWindow(QMainWindow):
             ("4小时", 4 * 60 * 60),
         ):
             button = QPushButton(label)
-            button.setToolTip("仅填写倒计时；点击下方“采用”后才会启用")
+            button.setToolTip(
+                "填写倒计时；点击下方“采用修改”后将用于后续每次测试"
+            )
             button.clicked.connect(
                 lambda _checked=False, value=seconds: self._set_countdown_preset(
                     value
@@ -1881,13 +1893,15 @@ class MainWindow(QMainWindow):
         self.countdown_second_spin.setAlignment(Qt.AlignCenter)
         countdown_row.addWidget(self.countdown_second_spin)
         countdown_row.addWidget(QLabel("秒"))
-        self.countdown_adopt_button = QPushButton("采用")
+        self.countdown_adopt_button = QPushButton("已采用")
         self.countdown_adopt_button.setProperty("role", "primary")
         self.countdown_adopt_button.clicked.connect(self._adopt_countdown)
         countdown_row.addWidget(self.countdown_adopt_button)
         countdown_row.addStretch(1)
         layout.addLayout(countdown_row)
-        self.countdown_status_label = QLabel("未采用 · 将持续运行至手动停止")
+        self.countdown_status_label = QLabel(
+            "当前配置：不限时 · 启动后持续运行至人工停止或安全中断"
+        )
         self.countdown_status_label.setObjectName("CardHint")
         self.countdown_status_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         layout.addWidget(self.countdown_status_label)
@@ -1958,37 +1972,47 @@ class MainWindow(QMainWindow):
             self.countdown_second_spin.setValue(seconds_value)
         finally:
             self._countdown_editor_update = False
-        self._cancel_countdown_adoption()
+        self._mark_countdown_editor_pending()
 
     def _countdown_editor_changed(self, _value: int) -> None:
         if self._countdown_editor_update or self._timed_run_active:
             return
-        self._cancel_countdown_adoption()
+        self._mark_countdown_editor_pending()
 
-    def _cancel_countdown_adoption(self) -> None:
-        self._countdown_adopted_seconds = None
+    def _mark_countdown_editor_pending(self) -> None:
+        """Keep the active duration while marking editor changes as pending."""
+
         if not hasattr(self, "countdown_status_label"):
             return
-        self.countdown_adopt_button.setText("采用")
-        self.countdown_status_label.setText("未采用 · 将持续运行至手动停止")
-        self.countdown_status_label.setStyleSheet("")
+        self.countdown_adopt_button.setText("采用修改")
+        active = self._countdown_adopted_seconds
+        active_text = (
+            "不限时"
+            if active is None
+            else self._format_countdown(active)
+        )
+        self.countdown_status_label.setText(
+            f"编辑值尚未采用 · 当前测试仍使用 {active_text}"
+        )
+        self.countdown_status_label.setStyleSheet(
+            "color: #FBBF24; font-weight: 600;"
+        )
 
     def _adopt_countdown(self) -> None:
         if self._timed_run_active:
             return
         seconds = self._countdown_editor_seconds()
-        if seconds <= 0:
-            QMessageBox.warning(
-                self,
-                "倒计时时间无效",
-                "倒计时不能为00时00分00秒。请输入时间后再点击“采用”。",
-            )
-            return
-        self._countdown_adopted_seconds = seconds
+        self._countdown_adopted_seconds = seconds if seconds > 0 else None
         self.countdown_adopt_button.setText("已采用")
-        self.countdown_status_label.setText(
-            f"已采用 · 启动成功后计时 {self._format_countdown(seconds)}"
-        )
+        if self._countdown_adopted_seconds is None:
+            self.countdown_status_label.setText(
+                "已采用 · 不限时运行，直至人工停止或安全中断"
+            )
+        else:
+            self.countdown_status_label.setText(
+                "已采用 · 后续每次启动均计时 "
+                f"{self._format_countdown(self._countdown_adopted_seconds)}"
+            )
         self.countdown_status_label.setStyleSheet(
             "color: #2DD4BF; font-weight: 600;"
         )
@@ -2057,7 +2081,10 @@ class MainWindow(QMainWindow):
 
         dedicated_temperature_log = TemperatureSessionLog(
             report_directory,
-            log_interval_seconds=5.0,
+            log_interval_seconds=TEMPERATURE_LOG_INTERVAL_SECONDS,
+            included_axes=(
+                set(selected_axes) - set(hard_fused_axes)
+            ),
         )
         try:
             dedicated_temperature_log.start(
@@ -2079,11 +2106,14 @@ class MainWindow(QMainWindow):
         self._timed_run_temperature_log = dedicated_temperature_log
         self._timed_run_report = None
         self._timed_run_active = True
+        self._temperature_alarm_run_failure_recorded = False
         self._timed_run_started_at = datetime.now().astimezone()
         self._timed_run_stop_reason = ""
         self._timed_run_stop_requested_ns = None
         self._timed_run_disconnect_after_stop = False
-        self._timed_run_feedback_next_due_ns = time.monotonic_ns()
+        # Anchor every passive 1 Hz opportunity to the exact session start.
+        # Never move the grid with packet-arrival jitter.
+        self._timed_run_feedback_next_due_ns = session.start_ns
         self._timed_run_last_feedback_identity = None
         self._timed_run_metadata = {
             "robot_host": self.robot.host_label or self.host_edit.text().strip(),
@@ -2381,7 +2411,7 @@ class MainWindow(QMainWindow):
         self._temperature_log_directory_error = ""
         self._temperature_session_log = TemperatureSessionLog(
             directory,
-            log_interval_seconds=5.0,
+            log_interval_seconds=TEMPERATURE_LOG_INTERVAL_SECONDS,
         )
         self.settings.setValue(
             TEMPERATURE_LOG_DIRECTORY_SETTING,
@@ -2424,7 +2454,10 @@ class MainWindow(QMainWindow):
             )
             return
         if self._temperature_worker is not None:
+            if not self._temperature_monitor_enabled and self.robot.connected:
+                self._temperature_monitor_restart_pending = True
             return
+        self._temperature_monitor_restart_pending = False
         self._temperature_monitor_enabled = True
         self._temperature_error_count = 0
         self._temperature_last_error = ""
@@ -2460,6 +2493,22 @@ class MainWindow(QMainWindow):
             source_identity_host = configured_host
             temperature_host = derive_cd1_aos_control_host(configured_host)
             fallback_hosts = (configured_host,)
+        pending_ownership = self._temperature_pending_remote_ownership
+        if pending_ownership is not None:
+            # An unresolved owner may belong to a compatibility host that is
+            # not part of the newly selected connection profile.  Include it
+            # only so B can confirm/terminate its exact PID; no second capture
+            # may start until that succeeds.
+            fallback_hosts = tuple(
+                dict.fromkeys(
+                    (
+                        *fallback_hosts,
+                        str(pending_ownership.get("capture_host") or "").strip(),
+                        str(pending_ownership.get("trigger_host") or "").strip(),
+                    )
+                )
+            )
+            fallback_hosts = tuple(host for host in fallback_hosts if host)
         client = TemperatureStreamClient(
             identity_host=temperature_host,
             port=int(args["port"]),
@@ -2474,7 +2523,10 @@ class MainWindow(QMainWindow):
             sample_interval=0.2,
             stale_timeout=3.0,
             process_tap_source_path=self.process_temperature_source_path,
+            exclusive_feedback_collector=True,
         )
+        if pending_ownership is not None:
+            client.adopt_pending_remote_ownership(pending_ownership)
         worker = TemperatureMonitorWorker(client)
         self._temperature_tracker.reset()
         self._temperature_worker = worker
@@ -2490,6 +2542,7 @@ class MainWindow(QMainWindow):
         if not self._temperature_monitor_enabled and worker is None:
             return
         self._temperature_monitor_enabled = False
+        self._temperature_monitor_restart_pending = False
         if worker is not None:
             worker.stop()
         self.temperature_monitor_button.setText("启动温度和角度检测")
@@ -2505,6 +2558,7 @@ class MainWindow(QMainWindow):
         threshold = self.temperature_warning_celsius
         observed_temperatures: list[float] = []
         hot_readings: list[str] = []
+        hottest_observation: tuple[tuple[int, int], str, float] | None = None
         for key, label in self.temperature_labels.items():
             tracked = snapshot.joints.get(key)
             if tracked is None:
@@ -2522,6 +2576,12 @@ class MainWindow(QMainWindow):
             observed_temperatures.extend(
                 (reading.motor_celsius, reading.driver_celsius)
             )
+            for sensor_name, value in (
+                ("电机", reading.motor_celsius),
+                ("驱动器", reading.driver_celsius),
+            ):
+                if hottest_observation is None or value > hottest_observation[2]:
+                    hottest_observation = (key, sensor_name, value)
             label.setText(
                 f"{compact_axis_display_name(*key)}  "
                 f"角 {math.degrees(reading.position_rad):+.1f}°\n"
@@ -2549,11 +2609,18 @@ class MainWindow(QMainWindow):
         if observed_temperatures:
             self.robot.update_reference_temperature(max(observed_temperatures))
         # Safety evaluation must precede every report/history disk write.  A
-        # full or failing disk can degrade the report, never delay a 110°C or
+        # full or failing disk can degrade the report, never delay a 100°C or
         # configured high-temperature stop.
-        self._apply_timed_hard_temperature_limit(observed_temperatures)
+        self._apply_global_hard_temperature_limit(
+            observed_temperatures,
+            hottest_observation=hottest_observation,
+        )
         self._record_timed_run_feedback(snapshot)
-        self._update_temperature_alarm(observed_temperatures, hot_readings)
+        self._update_temperature_alarm(
+            observed_temperatures,
+            hot_readings,
+            hottest_observation=hottest_observation,
+        )
         local_time = snapshot.captured_at.astimezone().strftime("%H:%M:%S")
         self.temperature_status_label.setText(
             f"{snapshot.control_host} · 温度+角度 16/16 · 5 Hz · {local_time}"
@@ -2596,6 +2663,9 @@ class MainWindow(QMainWindow):
         next_due = self._timed_run_feedback_next_due_ns
         if next_due is None:
             next_due = now_ns
+        coverage_limit_ns = self._timed_run_feedback_coverage_limit_ns(session)
+        if coverage_limit_ns is not None and now_ns >= coverage_limit_ns:
+            return
         # Stability accounting is intentionally passive and limited to 1 Hz.
         # It observes data already used by the UI and never sends a probe or
         # adds work to the controller command path.
@@ -2604,12 +2674,24 @@ class MainWindow(QMainWindow):
         one_second_ns = 1_000_000_000
         grace_ns = 500_000_000
         try:
-            while next_due + grace_ns < now_ns:
+            while (
+                next_due + grace_ns < now_ns
+                and (
+                    coverage_limit_ns is None
+                    or next_due < coverage_limit_ns
+                )
+            ):
                 session.record_feedback_missing(
                     "被动温度/角度记录点缺失",
                     captured_ns=next_due,
                 )
                 next_due += one_second_ns
+            if (
+                coverage_limit_ns is not None
+                and next_due >= coverage_limit_ns
+            ):
+                self._timed_run_feedback_next_due_ns = next_due
+                return
             samples = {
                 axis: {
                     "angle_deg": math.degrees(tracked.raw.position_rad),
@@ -2617,13 +2699,11 @@ class MainWindow(QMainWindow):
                     "driver_celsius": tracked.raw.driver_celsius,
                 }
                 for axis, tracked in snapshot.joints.items()
+                if f"L{axis[0]}J{axis[1]}" in session.effective_selected_axes
             }
             session.record_feedback(samples, captured_ns=now_ns)
             self._timed_run_last_feedback_identity = identity
-            self._timed_run_feedback_next_due_ns = max(
-                next_due + one_second_ns,
-                now_ns + one_second_ns,
-            )
+            self._timed_run_feedback_next_due_ns = next_due + one_second_ns
         except (OSError, ValueError, TypeError) as exc:
             self._append_local_log(
                 "运行报告",
@@ -2641,10 +2721,22 @@ class MainWindow(QMainWindow):
         ):
             return
         now_ns = time.monotonic_ns()
+        coverage_limit_ns = self._timed_run_feedback_coverage_limit_ns(session)
+        effective_now_ns = (
+            now_ns
+            if coverage_limit_ns is None
+            else min(now_ns, coverage_limit_ns)
+        )
         one_second_ns = 1_000_000_000
         grace_ns = 500_000_000
         try:
-            while next_due + grace_ns < now_ns:
+            while (
+                next_due + grace_ns < effective_now_ns
+                and (
+                    coverage_limit_ns is None
+                    or next_due < coverage_limit_ns
+                )
+            ):
                 session.record_feedback_missing(
                     "被动温度/角度记录点缺失",
                     captured_ns=next_due,
@@ -2654,41 +2746,132 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             self._append_local_log("运行报告", f"反馈缺失记录失败：{exc}")
 
-    def _apply_timed_hard_temperature_limit(
-        self, observed_temperatures: list[float]
+    def _timed_run_feedback_coverage_limit_ns(
+        self,
+        session: TimedRunStabilitySession,
+    ) -> int | None:
+        """Return the exclusive end of the passive 1 Hz coverage grid."""
+
+        limits: list[int] = []
+        planned_seconds = session.planned_seconds
+        if isinstance(planned_seconds, (int, float)) and not isinstance(
+            planned_seconds,
+            bool,
+        ):
+            limits.append(
+                session.start_ns
+                + round(planned_seconds * 1_000_000_000)
+            )
+        if self._timed_run_stop_requested_ns is not None:
+            limits.append(max(session.start_ns, self._timed_run_stop_requested_ns))
+        return min(limits) if limits else None
+
+    def _flush_timed_run_feedback_slots(
+        self,
+        session: TimedRunStabilitySession,
+        *,
+        ended_ns: int,
+    ) -> None:
+        """Fill the fixed [start, end) 1 Hz grid before final report freeze."""
+
+        next_due = self._timed_run_feedback_next_due_ns
+        if next_due is None or session.finalized:
+            return
+        limit_ns = max(session.start_ns, int(ended_ns))
+        coverage_limit_ns = self._timed_run_feedback_coverage_limit_ns(session)
+        if coverage_limit_ns is not None:
+            limit_ns = min(limit_ns, coverage_limit_ns)
+        one_second_ns = 1_000_000_000
+        try:
+            while next_due < limit_ns:
+                session.record_feedback_missing(
+                    "被动温度/角度固定1Hz记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += one_second_ns
+            self._timed_run_feedback_next_due_ns = next_due
+        except (OSError, ValueError) as exc:
+            self._append_local_log(
+                "运行报告",
+                f"最终反馈槽补齐失败：{exc}",
+            )
+
+    def _apply_global_hard_temperature_limit(
+        self,
+        observed_temperatures: list[float],
+        *,
+        hottest_observation: tuple[tuple[int, int], str, float] | None = None,
     ) -> None:
         session = self._timed_run_session
-        # The non-configurable 110°C ceiling applies only to an explicitly
-        # adopted countdown.  The existing configured alarm remains active in
-        # all modes and may stop earlier.
+        # This safety path is deliberately independent from the editable alarm
+        # and from countdown adoption.  Missing/failed reads contribute no
+        # values, so they cannot be mistaken for an over-temperature event.
+        valid_temperatures = [
+            float(value)
+            for value in observed_temperatures
+            if isinstance(value, (int, float)) and math.isfinite(float(value))
+        ]
         if (
-            not self._timed_run_active
-            or self._countdown_adopted_seconds is None
-            or not observed_temperatures
-            or max(observed_temperatures) <= 110.0
+            not self.robot.running
+            or not valid_temperatures
+            or max(valid_temperatures) <= TEMPERATURE_HARD_STOP_CELSIUS
             or self._stop_in_progress
         ):
             return
-        maximum = max(observed_temperatures)
+        maximum = max(valid_temperatures)
+        axis_code = ""
+        sensor_name = ""
+        display_name = ""
+        if hottest_observation is not None:
+            (leg, joint), sensor_name, observed_value = hottest_observation
+            if math.isclose(observed_value, maximum, abs_tol=0.01):
+                axis_code = f"L{leg}J{joint}"
+                display_name = axis_display_name(leg, joint)
         self._request_test_stop("high_temperature", disconnect_after=True)
         if session is not None and not session.finalized:
             self._record_timed_run_event(
                 "high_temperature",
                 severity="error",
-                message=f"定时运行温度超过不可提高的110°C上限：{maximum:.1f}°C",
-                data={"maximum_celsius": maximum, "hard_limit_celsius": 110.0},
+                message=(
+                    f"{display_name} {sensor_name}最高温度{maximum:.1f}°C，"
+                    f"超过不可提高的{TEMPERATURE_HARD_STOP_CELSIUS:.0f}°C硬上限"
+                    if display_name
+                    else f"运行最高温度{maximum:.1f}°C，超过不可提高的"
+                    f"{TEMPERATURE_HARD_STOP_CELSIUS:.0f}°C硬上限"
+                ),
+                data={
+                    "axis": axis_code,
+                    "sensor": sensor_name,
+                    "maximum_celsius": maximum,
+                    "hard_limit_celsius": TEMPERATURE_HARD_STOP_CELSIUS,
+                },
                 session=session,
             )
         self._append_local_log(
             "高温保护",
-            f"定时运行检测到 {maximum:.1f}°C（硬上限110°C），正在安全停止；"
+            f"运行中检测到 {maximum:.1f}°C（硬上限"
+            f"{TEMPERATURE_HARD_STOP_CELSIUS:.0f}°C），正在安全停止；"
             "确认退出后将断开连接。",
+        )
+
+    def _apply_timed_hard_temperature_limit(
+        self,
+        observed_temperatures: list[float],
+        *,
+        hottest_observation: tuple[tuple[int, int], str, float] | None = None,
+    ) -> None:
+        """Compatibility shim for callers predating the global hard limit."""
+        self._apply_global_hard_temperature_limit(
+            observed_temperatures,
+            hottest_observation=hottest_observation,
         )
 
     def _update_temperature_alarm(
         self,
         observed_temperatures: list[float],
         hot_readings: list[str],
+        *,
+        hottest_observation: tuple[tuple[int, int], str, float] | None = None,
     ) -> None:
         if hot_readings:
             newly_active = not self._temperature_alarm_active
@@ -2702,6 +2885,44 @@ class MainWindow(QMainWindow):
                     f"达到 {self.temperature_warning_celsius:.0f}°C 报警阈值：{detail}",
                 )
             self._refresh_temperature_alarm_button()
+            session = self._timed_run_session
+            if (
+                self._timed_run_active
+                and session is not None
+                and not session.finalized
+                and not self._temperature_alarm_run_failure_recorded
+            ):
+                axis_code = ""
+                sensor_name = ""
+                if hottest_observation is not None:
+                    (leg, joint), sensor_name, observed_value = hottest_observation
+                    if math.isclose(
+                        observed_value,
+                        max(observed_temperatures),
+                        abs_tol=0.01,
+                    ):
+                        axis_code = f"L{leg}J{joint}"
+                self._temperature_alarm_run_failure_recorded = (
+                    self._record_timed_run_event(
+                        "high_temperature",
+                        severity="error",
+                        message=(
+                            f"达到用户设置的预警阈值"
+                            f"{self.temperature_warning_celsius:.0f}°C："
+                            + "；".join(hot_readings)
+                        ),
+                        data={
+                            "maximum_celsius": max(observed_temperatures),
+                            "configured_limit_celsius": (
+                                self.temperature_warning_celsius
+                            ),
+                            "axis": axis_code,
+                            "sensor": sensor_name,
+                            "hot_readings": list(hot_readings),
+                        },
+                        session=session,
+                    )
+                )
             if (
                 self.temperature_alarm_auto_stop
                 and self.robot.running
@@ -2713,25 +2934,10 @@ class MainWindow(QMainWindow):
                     "高温保护",
                     "已触发自动停止；温度恢复后不会自动重新启动测试",
                 )
-                session = self._timed_run_session
                 self._request_test_stop(
                     "high_temperature",
                     disconnect_after=self._countdown_adopted_seconds is not None,
                 )
-                if session is not None and not session.finalized:
-                    self._record_timed_run_event(
-                        "high_temperature",
-                        severity="error",
-                        message=(
-                            f"达到用户设置的自动停止阈值"
-                            f"{self.temperature_warning_celsius:.0f}°C"
-                        ),
-                        data={
-                            "maximum_celsius": max(observed_temperatures),
-                            "configured_limit_celsius": self.temperature_warning_celsius,
-                        },
-                        session=session,
-                    )
             return
 
         # A complete frame contains exactly 16 motor and 16 driver values.
@@ -2783,7 +2989,7 @@ class MainWindow(QMainWindow):
             self._temperature_history_error_reported = False
             self._append_local_log(
                 "温度日志",
-                f"连接后已自动创建：{path}；5 Hz检测，每5秒记录完整16路。",
+                f"连接后已自动创建：{path}；5 Hz检测，每2秒记录完整16路。",
             )
             return True
         except OSError as exc:
@@ -3623,6 +3829,11 @@ class MainWindow(QMainWindow):
                 hard_fused_joints=hard_fuse_labels,
                 run_until_stopped=True,
             )
+            # Do not wait for the next 100 ms UI poll: hand the already
+            # running collector B to the vendor-process source before the
+            # report's first 1 Hz opportunity is created.  This neither
+            # rebuilds B nor resets the angle tracker.
+            self._maintain_temperature_feedback_source("process")
             reporting_ready = self._begin_run_reporting(
                 planned_seconds=planned_seconds,
                 selected_axes=[
@@ -3635,7 +3846,32 @@ class MainWindow(QMainWindow):
                 self._request_test_stop("runtime_error")
             self._update_controls()
 
-        self._run_task("正在启动 /home/user/7 厂家程序…", deploy_and_start_m20s, started_m20s)
+        def start_failed(exc: Exception) -> None:
+            # A failed vendor start must not leave the pre-warmed process
+            # source waiting. Keep the same B and return it immediately to
+            # the normal compatibility sequence.
+            self._maintain_temperature_feedback_source("rtps")
+            self._show_error(exc)
+            self._update_controls()
+
+        # Pre-warm the same B before the vendor initialization/countdown. The
+        # process helper only reads and waits; it emits no motion command and
+        # opens no second receiver. Its first real frame can therefore be
+        # ready when start_vendor_motion confirms exact "测试开始".
+        self._maintain_temperature_feedback_source("process")
+        try:
+            self._run_task(
+                "正在启动 /home/user/7 厂家程序…",
+                deploy_and_start_m20s,
+                started_m20s,
+                start_failed,
+            )
+        except Exception as exc:
+            # QThreadPool.start can fail synchronously, before the worker can
+            # emit its error signal. That path must release the pre-warm too.
+            self._maintain_temperature_feedback_source("rtps")
+            self._show_error(exc)
+            self._update_controls()
         return
 
         block_reason = self._motion_block_reason()
@@ -3829,6 +4065,10 @@ class MainWindow(QMainWindow):
 
         def stop_complete(_: str) -> None:
             self._stop_in_progress = False
+            # The motion process is now down, but collector B remains the same
+            # worker.  Return it to the standard feedback source immediately;
+            # do not wait behind report materialisation or a modal dialog.
+            self._maintain_temperature_feedback_source("rtps")
             report = self._finish_run_reporting(
                 self._timed_run_stop_reason or normalized_reason,
                 stop_confirmed=True,
@@ -3921,6 +4161,11 @@ class MainWindow(QMainWindow):
 
         report: dict[str, Any] | None = None
         if session is not None:
+            report_ended_ns = time.monotonic_ns()
+            self._flush_timed_run_feedback_slots(
+                session,
+                ended_ns=report_ended_ns,
+            )
             try:
                 raw_report: dict[str, Any] | None = None
                 materialization_error: Exception | None = None
@@ -3933,6 +4178,7 @@ class MainWindow(QMainWindow):
                         raw_report = session.finalize(
                             stop_reason=stop_reason,
                             stop_confirmed=stop_confirmed,
+                            ended_ns=report_ended_ns,
                             temperature_log_path=temperature_path,
                             motion_log_path=self._motion_log_path,
                         )
@@ -3980,13 +4226,15 @@ class MainWindow(QMainWindow):
         self._timed_run_feedback_next_due_ns = None
         self._timed_run_last_feedback_identity = None
         self._timed_run_previous_robot_running = False
-        self._countdown_adopted_seconds = None
-        self.countdown_adopt_button.setText("采用")
+        self.countdown_adopt_button.setText("已采用")
         if planned_seconds is None:
-            self.countdown_status_label.setText("不限时运行已结束 · 已生成报告")
+            self.countdown_status_label.setText(
+                "不限时运行已结束 · 下次启动仍为不限时"
+            )
         else:
             self.countdown_status_label.setText(
-                f"本次倒计时已结束 · {self._format_countdown(planned_seconds)}"
+                "本次倒计时已结束 · 下次仍使用 "
+                f"{self._format_countdown(planned_seconds)}"
             )
         self.countdown_status_label.setStyleSheet(
             "color: #7F90A9; font-weight: 600;"
@@ -4172,6 +4420,8 @@ class MainWindow(QMainWindow):
         if self._last_robot_connected and not connected_now:
             # Covers an unexpected SSH/transport loss as well as explicit UI
             # disconnects.  A reconnect always starts with all 16 available.
+            self._stop_temperature_monitor(silent=True)
+            self._end_temperature_session_log("transport_disconnected")
             self._reset_joint_hard_fuses("transport_disconnected")
             if self._timed_run_active:
                 session = self._timed_run_session
@@ -4200,26 +4450,13 @@ class MainWindow(QMainWindow):
                     TimedRunReportDialog(report, self).exec_()
         self._last_robot_connected = connected_now
         self._drain_temperature_worker()
-        telemetry_sequence, telemetry_lines = self.robot.telemetry_after(
+        telemetry_sequence, _telemetry_lines = self.robot.telemetry_after(
             self._temperature_telemetry_sequence
         )
         self._temperature_telemetry_sequence = telemetry_sequence
-        if self._temperature_monitor_enabled:
-            for line in telemetry_lines:
-                try:
-                    snapshot = parse_temperature_tap_line(
-                        line,
-                        self.robot.host_label or self.host_edit.text().strip(),
-                        telemetry_sequence,
-                    )
-                    self._temperature_last_tap_monotonic = time.monotonic()
-                    self._apply_temperature_snapshot(
-                        self._temperature_tracker.update(snapshot)
-                    )
-                except Exception as exc:
-                    self._append_local_log(
-                        "反馈", f"进程内温度反馈校验失败：{exc}"
-                    )
+        # The preload queue is drained only to keep its bounded sequence
+        # current. Collector B is the sole source allowed to update the UI,
+        # history, stability accounting, and final report.
         sequence, lines = self.robot.logs_after(self.log_sequence)
         self.log_sequence = sequence
         for line in lines:
@@ -4252,6 +4489,9 @@ class MainWindow(QMainWindow):
             and not running_now
             and not self._stop_in_progress
         ):
+            # A spontaneous remote exit is also a source edge for the same B.
+            # Switch before report finalisation/dialog display can delay it.
+            self._maintain_temperature_feedback_source("rtps")
             reason = self._promote_stop_reason("remote_process_exit")
             session = self._timed_run_session
             if session is not None and not session.finalized:
@@ -4268,63 +4508,65 @@ class MainWindow(QMainWindow):
         self._maintain_temperature_feedback_source()
         self._update_controls()
 
-    def _maintain_temperature_feedback_source(self) -> None:
-        """Restore the standard producer whenever vendor feedback is absent."""
+    def _maintain_temperature_feedback_source(
+        self,
+        requested_mode: str | None = None,
+    ) -> None:
+        """Hand one persistent B between sources without an early start edge.
+
+        ``robot.running`` becomes true as soon as the vendor process is
+        spawned, several seconds before its exact "测试开始" marker.  Therefore
+        a rising edge is deliberately *not* enough to request ``process``;
+        the successful vendor-start callback passes that mode explicitly.
+        Falling edges may still return B to the standard source immediately.
+        """
         running = self.robot.running
         motion_just_ended = self._temperature_previous_robot_running and not running
         self._temperature_previous_robot_running = running
+        worker = self._temperature_worker
+        target_mode = requested_mode or ("rtps" if motion_just_ended else None)
         if (
-            running
-            or not self.robot.connected
-            or not self._temperature_monitor_enabled
-            or self.busy_count > 0
-            or self._temperature_feedback_restore_in_progress
+            worker is not None
+            and self._temperature_monitor_enabled
+            and target_mode is not None
         ):
-            return
-        now = time.monotonic()
-        last_feedback = (
-            self._temperature_last_sample_monotonic
-            or self._temperature_monitor_started_monotonic
-        )
-        feedback_stale = last_feedback > 0.0 and now - last_feedback >= 6.0
-        if not motion_just_ended and not feedback_stale:
-            return
-        if now - self._temperature_last_restore_attempt_monotonic < 8.0:
-            return
-        self._temperature_last_restore_attempt_monotonic = now
-        self._temperature_feedback_restore_in_progress = True
-        self.busy_count += 1
-        self.status_pill.set_state("busy", "正在恢复实时温度反馈…")
-        self._update_controls()
-        sudo_password = self.sudo_edit.text()
-        worker = Worker(
-            lambda: self.robot.ensure_temperature_feedback_services(
-                sudo_password
-            )
-        )
-
-        def restored(output: str) -> None:
-            compact = " ".join(str(output).split())
-            self._append_local_log(
-                "温度",
-                "厂家反馈结束后已恢复标准反馈服务：" + compact,
-            )
-
-        def failed(exc: Exception) -> None:
-            self._append_local_log(
-                "温度",
-                "自动恢复标准反馈失败，将继续重试兼容路径：" + str(exc),
-            )
-
-        def finished() -> None:
-            self._temperature_feedback_restore_in_progress = False
-            self.busy_count = max(0, self.busy_count - 1)
-            self._update_controls()
-
-        worker.signals.result.connect(restored)
-        worker.signals.error.connect(failed)
-        worker.signals.finished.connect(finished)
-        self.thread_pool.start(worker)
+            try:
+                switched = worker.client.request_profile(target_mode)
+            except Exception as exc:
+                self._append_local_log(
+                    "反馈",
+                    f"温度采集源自动交接失败：{exc}",
+                )
+            else:
+                if switched:
+                    target_label = (
+                        "厂家进程只读旁路"
+                        if target_mode == "process"
+                        else "标准DDS反馈"
+                    )
+                    self.temperature_status_label.setText(
+                        f"正在由同一个B切换到{target_label}…"
+                    )
+                    self._append_local_log(
+                        "反馈",
+                        f"运行状态变化：同一个B立即切换到{target_label}，不新建第二采集者",
+                    )
+                    self._record_timed_run_event(
+                        "feedback_source_handoff",
+                        severity="info",
+                        message=f"计划内反馈源交接：同一个B切换到{target_label}",
+                        data={
+                            "target_mode": target_mode,
+                            "collector_restarted": False,
+                        },
+                    )
+        # A joint start/stop edge or a quiet source must never restart or
+        # restore the temperature service behind collector B. B remains the
+        # sole receiver for the full monitoring session; it keeps performing
+        # its own compatible, sequential source checks without being replaced.
+        # Only an explicit monitor stop/restart or a device/SSH disconnect may
+        # end this session. Missing frames remain visible to the report.
+        return
 
     def _drain_temperature_worker(self) -> None:
         worker = self._temperature_worker
@@ -4339,8 +4581,6 @@ class MainWindow(QMainWindow):
                     continue
                 self._temperature_error_count = 0
                 self._temperature_last_error = ""
-                if time.monotonic() - self._temperature_last_tap_monotonic < 1.0:
-                    continue
                 try:
                     self._apply_temperature_snapshot(
                         self._temperature_tracker.update(snapshot)
@@ -4351,15 +4591,24 @@ class MainWindow(QMainWindow):
                 if not self._temperature_monitor_enabled:
                     continue
                 message = str(value)
-                self.temperature_status_label.setText(
-                    humanize_runtime_text(message)
-                )
-                if (
-                    message.startswith("等待")
-                    and time.monotonic() - self._temperature_last_tap_monotonic
-                    >= 1.0
-                ):
-                    self._clear_temperature_labels()
+                if message.startswith("等待"):
+                    if self._temperature_last_sample_monotonic > 0.0:
+                        # A source handoff must not make live values disappear.
+                        # Keep the last real frame visible, but label it as
+                        # stale rather than pretending it is a new sample.
+                        self.temperature_status_label.setText(
+                            humanize_runtime_text(message)
+                            + "；暂时保留上一帧真实数据，等待新反馈"
+                        )
+                    else:
+                        self.temperature_status_label.setText(
+                            humanize_runtime_text(message)
+                        )
+                        self._clear_temperature_labels()
+                else:
+                    self.temperature_status_label.setText(
+                        humanize_runtime_text(message)
+                    )
             elif kind == "error":
                 if not self._temperature_monitor_enabled:
                     continue
@@ -4373,8 +4622,27 @@ class MainWindow(QMainWindow):
                     self._append_local_log("反馈", message)
                 self._temperature_last_error = message
             elif kind == "finished":
+                try:
+                    ownership = worker.client.export_pending_remote_ownership()
+                except Exception as exc:
+                    ownership = None
+                    self._append_local_log(
+                        "反馈",
+                        f"温度采集远端所有权读取失败：{exc}",
+                    )
+                self._temperature_pending_remote_ownership = (
+                    dict(ownership) if isinstance(ownership, Mapping) else None
+                )
                 if self._temperature_worker is worker:
                     self._temperature_worker = None
+                restart = (
+                    self._temperature_monitor_restart_pending
+                    and self.robot.connected
+                )
+                self._temperature_monitor_restart_pending = False
+                if restart:
+                    self._start_temperature_monitor()
+                    continue
                 if self._temperature_monitor_enabled and self.robot.connected:
                     self.temperature_status_label.setText("反馈线程已停止，可重新启动")
 

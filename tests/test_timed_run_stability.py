@@ -120,7 +120,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertAlmostEqual(stats["driver_temperature_average_c"], 42.05)
         self.assertEqual(stats["driver_temperature_max_c"], 42.1)
         self.assertEqual(stats["assessment"], "normal")
-        self.assertEqual(report["joint_stats"]["L2J1"]["assessment"], "unselected")
+        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
 
         required = {
             "run_id",
@@ -150,6 +150,8 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             "CD1 定时运行稳定性报告",
             Path(report["summary_text_path"]).read_text(encoding="utf-8"),
         )
+        summary = Path(report["summary_text_path"]).read_text(encoding="utf-8")
+        self.assertIn("一眼结论：\n- 全部成功：本次实际测试的 1 个关节", summary)
 
     def test_timed_manual_early_stop_and_unconfirmed_stop_fail(self) -> None:
         session = self.make_session(run_id="early")
@@ -186,10 +188,12 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             ended_ns=self.clock.at_seconds(10),
         )
         self.assertEqual(report["result"], "success")
-        fused = report["joint_stats"]["L1J2"]
-        self.assertEqual(fused["sample_count"], 0)
-        self.assertEqual(fused["assessment"], "hard_fused")
-        self.assertEqual(fused["reasons"], [])
+        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
+        self.assertEqual(report["hard_fused_axes"], ["L1J2"])
+        records = load_recoverable_records(session.incremental_jsonl_path)
+        self.assertTrue(
+            all("L1J2" not in record.get("samples", {}) for record in records)
+        )
 
     def test_missing_data_is_only_a_final_failure_and_session_keeps_accepting_input(
         self,
@@ -232,7 +236,85 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             ended_ns=self.clock.at_seconds(61),
         )
         self.assertEqual(report["result"], "failure")
-        self.assertTrue(report["joint_stats"]["L1J1"]["long_time_stationary"])
+        stats = report["joint_stats"]["L1J1"]
+        self.assertTrue(stats["long_time_stationary"])
+        self.assertEqual(stats["assessment"], "failed")
+        self.assertTrue(any("长时间不动" in reason for reason in stats["reasons"]))
+
+    def test_motor_or_driver_temperature_at_zero_for_thirty_seconds_fails(
+        self,
+    ) -> None:
+        cases = (
+            ("motor", "motor_zero_temperature_failure", "电机温度连续30秒为0°C"),
+            ("driver", "driver_zero_temperature_failure", "驱动器温度连续30秒为0°C"),
+        )
+        for sensor, failure_field, reason_text in cases:
+            with self.subTest(sensor=sensor):
+                session = self.make_session(
+                    planned_seconds=30,
+                    run_id=f"zero-temperature-{sensor}",
+                )
+                for elapsed in range(31):
+                    motor = 0.0 if sensor == "motor" else 40.0
+                    driver = 0.0 if sensor == "driver" else 42.0
+                    session.record_feedback(
+                        {
+                            "L1J1": sample(
+                                float(elapsed % 2),
+                                motor,
+                                driver,
+                            )
+                        },
+                        captured_ns=self.clock.at_seconds(elapsed),
+                    )
+                report = session.finalize(
+                    stop_reason="timer_expired",
+                    stop_confirmed=True,
+                    ended_ns=self.clock.at_seconds(30),
+                )
+
+                stats = report["joint_stats"]["L1J1"]
+                self.assertEqual(stats["completeness"], 1.0)
+                self.assertTrue(stats[failure_field])
+                self.assertEqual(stats["assessment"], "failed")
+                self.assertIn(reason_text, stats["reasons"])
+                self.assertEqual(report["result"], "failure")
+                zero_events = [
+                    event
+                    for event in report["events"]
+                    if event["event_type"] == "zero_temperature"
+                ]
+                self.assertEqual(len(zero_events), 1)
+                self.assertEqual(zero_events[0]["severity"], "error")
+                summary = Path(report["summary_text_path"]).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn(reason_text, summary)
+
+    def test_zero_temperature_shorter_than_thirty_seconds_can_recover(self) -> None:
+        session = self.make_session(
+            planned_seconds=30,
+            run_id="zero-temperature-recovered",
+        )
+        for elapsed in range(30):
+            session.record_feedback(
+                {"L1J1": sample(float(elapsed % 2), 0.0, 42.0)},
+                captured_ns=self.clock.at_seconds(elapsed),
+            )
+        session.record_feedback(
+            {"L1J1": sample(0.0, 40.0, 42.0)},
+            captured_ns=self.clock.at_seconds(30),
+        )
+        report = session.finalize(
+            stop_reason="timer_expired",
+            stop_confirmed=True,
+            ended_ns=self.clock.at_seconds(30),
+        )
+
+        stats = report["joint_stats"]["L1J1"]
+        self.assertFalse(stats["motor_zero_temperature_failure"])
+        self.assertEqual(stats["assessment"], "normal")
+        self.assertEqual(report["result"], "success")
 
     def test_returning_sample_at_exactly_thirty_seconds_preserves_read_failure(
         self,
@@ -271,9 +353,9 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         selected = report["joint_stats"]["L1J1"]
         self.assertEqual(selected["assessment"], "failed")
         self.assertTrue(any("从未获得" in reason for reason in selected["reasons"]))
-        self.assertEqual(report["joint_stats"]["L2J2"]["assessment"], "unselected")
+        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
 
-    def test_98_percent_complete_or_three_second_gap_is_warning_not_failure(
+    def test_longest_gap_is_informational_when_completeness_is_normal(
         self,
     ) -> None:
         session = self.make_session(planned_seconds=100, run_id="warning")
@@ -298,10 +380,80 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         )
         stats = report["joint_stats"]["L1J1"]
         self.assertEqual(report["result"], "success")
-        self.assertEqual(stats["assessment"], "warning")
+        self.assertEqual(stats["assessment"], "normal")
         self.assertGreaterEqual(stats["completeness"], 0.95)
-        self.assertLess(stats["completeness"], 0.99)
         self.assertEqual(stats["longest_read_interval_seconds"], 3.0)
+
+    def test_gap_above_ten_seconds_does_not_change_complete_data_verdict(
+        self,
+    ) -> None:
+        session = self.make_session(planned_seconds=11, run_id="gap-report-only")
+        session.record_feedback(
+            {"L1J1": sample(0)}, captured_ns=self.clock.at_seconds(0)
+        )
+        session.record_feedback(
+            {"L1J1": sample(1)}, captured_ns=self.clock.at_seconds(11)
+        )
+        report = session.finalize(
+            stop_reason="timer_expired",
+            stop_confirmed=True,
+            ended_ns=self.clock.at_seconds(11),
+        )
+
+        stats = report["joint_stats"]["L1J1"]
+        self.assertEqual(stats["completeness"], 1.0)
+        self.assertEqual(stats["longest_read_interval_seconds"], 11.0)
+        self.assertEqual(stats["assessment"], "normal")
+        self.assertEqual(stats["reasons"], [])
+        self.assertEqual(report["result"], "success")
+
+    def test_completeness_thresholds_are_80_normal_and_70_warning(self) -> None:
+        cases = (
+            (80, "normal", "success"),
+            (79, "warning", "success"),
+            (70, "warning", "success"),
+            (69, "failed", "failure"),
+        )
+        for valid_count, expected_assessment, expected_result in cases:
+            with self.subTest(valid_count=valid_count):
+                session = self.make_session(
+                    planned_seconds=99,
+                    run_id=f"completeness-{valid_count}",
+                )
+                missing_count = 100 - valid_count
+                missing_positions = {
+                    (index * 100) // missing_count
+                    for index in range(missing_count)
+                }
+                for elapsed in range(100):
+                    if elapsed in missing_positions:
+                        session.record_feedback_missing(
+                            "distributed offline replay gap",
+                            captured_ns=self.clock.at_seconds(elapsed),
+                        )
+                    else:
+                        session.record_feedback(
+                            {"L1J1": sample(elapsed % 7)},
+                            captured_ns=self.clock.at_seconds(elapsed),
+                        )
+
+                report = session.finalize(
+                    stop_reason="timer_expired",
+                    stop_confirmed=True,
+                    ended_ns=self.clock.at_seconds(99),
+                )
+                stats = report["joint_stats"]["L1J1"]
+                self.assertEqual(stats["sample_count"], valid_count)
+                self.assertEqual(stats["expected_records"], 100)
+                self.assertAlmostEqual(stats["completeness"], valid_count / 100)
+                self.assertLessEqual(stats["longest_read_interval_seconds"], 2.0)
+                self.assertEqual(stats["assessment"], expected_assessment)
+                self.assertEqual(report["result"], expected_result)
+                has_low_completeness_reason = any(
+                    "记录完整率低于70%" in reason
+                    for reason in report["reasons"]
+                )
+                self.assertEqual(has_low_completeness_reason, valid_count < 70)
 
     def test_error_event_fails_only_at_finalize(self) -> None:
         session = self.make_session(run_id="event-error")
@@ -320,6 +472,51 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         )
         self.assertEqual(report["result"], "failure")
         self.assertTrue(any("SSH断联" in reason for reason in report["reasons"]))
+
+    def test_txt_headline_names_joint_and_measured_failure_values(self) -> None:
+        session = self.make_session(
+            selected_axes=("L1J2",),
+            planned_seconds=10,
+            run_id="headline-failure",
+        )
+        session.record_feedback(
+            {"L1J2": sample(1.0, 111.2, 45.0)},
+            captured_ns=self.clock.at_seconds(0),
+        )
+        session.record_feedback_missing(
+            "offline gap", captured_ns=self.clock.at_seconds(1)
+        )
+        session.record_feedback_missing(
+            "offline gap", captured_ns=self.clock.at_seconds(2)
+        )
+        session.record_event(
+            "high_temperature",
+            severity="error",
+            message="左前腿 髋关节 电机最高温度111.2°C，超过100°C硬上限",
+            data={
+                "axis": "L1J2",
+                "sensor": "电机",
+                "maximum_celsius": 111.2,
+                "hard_limit_celsius": 100.0,
+            },
+            captured_ns=self.clock.at_seconds(2),
+        )
+        report = session.finalize(
+            stop_reason="high_temperature",
+            stop_confirmed=True,
+            ended_ns=self.clock.at_seconds(2),
+        )
+        summary = Path(report["summary_text_path"]).read_text(encoding="utf-8")
+        conclusion = summary.split("运行编号：", 1)[0]
+        self.assertIn(
+            "左前腿 髋关节 电机温度超过阈值：最高 111.2°C，阈值 100.0°C",
+            conclusion,
+        )
+        self.assertIn(
+            "左前腿 髋关节完整率低：完整率 33.33%，低于 70% 失败阈值",
+            conclusion,
+        )
+        self.assertNotIn("右前腿", summary)
 
     def test_recoverable_jsonl_ignores_only_truncated_last_record(self) -> None:
         session = self.make_session(run_id="recovery")

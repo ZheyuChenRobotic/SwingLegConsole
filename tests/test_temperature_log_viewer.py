@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QApplication, QTextEdit
+from PyQt5.QtWidgets import QApplication, QDialog, QTextEdit
 
 from controller.joint_feedback import (
     JointSessionTracker,
@@ -50,6 +51,11 @@ class TemperatureLogViewerTests(unittest.TestCase):
             choose_directory=lambda _parent: selected,
         )
         self.app.processEvents()
+        self.assertEqual(dialog.history_tabs.currentIndex(), 0)
+        self.assertEqual(dialog.history_tabs.tabText(0), "运行日志")
+        self.assertEqual(dialog.history_tabs.tabText(1), "温度日志")
+        self.assertEqual(dialog.run_table.rowCount(), 0)
+        dialog.history_tabs.setCurrentIndex(1)
         self.assertEqual(dialog.table.rowCount(), 1)
         self.assertEqual(dialog.tabs.tabText(0), "二维温度曲线（32条）")
         self.assertEqual(dialog.tabs.tabText(1), "日志明细")
@@ -77,6 +83,115 @@ class TemperatureLogViewerTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(dialog.log_directory, selected)
         self.assertIn(str(selected), dialog.path_label.text())
+        self.assertIn(str(selected / "run_reports"), dialog.run_path_label.text())
+        dialog.close()
+
+    def test_default_run_tab_reopens_saved_json_report_and_previews_txt(self) -> None:
+        report_directory = self.log_dir / "run_reports"
+        report_directory.mkdir()
+        run_id = "20260810-095219-223299"
+        stem = f"timed-run-{run_id}"
+        summary_path = report_directory / f"{stem}.txt"
+        json_path = report_directory / f"{stem}.json"
+        jsonl_path = report_directory / f"{stem}.jsonl"
+        summary_path.write_text(
+            "120秒定时运行总结\n结果：成功\n关节统计和事件均已保存。\n",
+            encoding="utf-8",
+        )
+        jsonl_path.write_text('{"kind":"session_start"}\n', encoding="utf-8")
+        report = {
+            "run_id": run_id,
+            "result": "success",
+            "reasons": [],
+            "start": "2026-08-10T01:52:19+00:00",
+            "end": "2026-08-10T01:54:19+00:00",
+            "planned_seconds": 120,
+            "actual_seconds": 120.004,
+            "selected_axes": [[1, 1], [2, 1]],
+            "effective_selected_axes": [[1, 1]],
+            "hard_fused_axes": [],
+            "stop_reason": "timer_expired",
+            "stop_confirmed": True,
+            "joint_stats": [],
+            "events": [],
+            "temperature_log_path": str(self.path),
+            "motion_log_path": "",
+            "summary_text_path": str(summary_path),
+            "json_path": str(json_path),
+        }
+        json_path.write_text(
+            json.dumps(report, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        opened_reports: list[dict[str, object]] = []
+
+        class StubReportDialog(QDialog):
+            def __init__(self, raw_report, parent=None) -> None:
+                super().__init__(parent)
+                opened_reports.append(dict(raw_report))
+
+            def exec_(self) -> int:
+                return 0
+
+        dialog = TemperatureLogViewerDialog(
+            self.log_dir,
+            report_dialog_factory=StubReportDialog,
+        )
+        self.app.processEvents()
+        self.assertEqual(dialog.history_tabs.currentIndex(), 0)
+        self.assertEqual(dialog.run_table.rowCount(), 1)
+        self.assertEqual(dialog.run_table.item(0, 1).text(), "成功")
+        self.assertEqual(dialog.run_table.item(0, 3).text(), "1")
+        self.assertIn("120秒定时运行总结", dialog.run_preview.toPlainText())
+        self.assertTrue(dialog.run_open_button.isEnabled())
+
+        dialog.run_open_button.click()
+        self.assertEqual(len(opened_reports), 1)
+        self.assertEqual(opened_reports[0]["run_id"], run_id)
+        QApplication.clipboard().clear()
+        dialog._copy_selected_run_path()
+        self.assertEqual(QApplication.clipboard().text(), str(json_path))
+        dialog.close()
+
+    def test_broken_or_incremental_only_run_remains_readable_without_opening(
+        self,
+    ) -> None:
+        report_directory = self.log_dir / "run_reports"
+        report_directory.mkdir()
+        broken_stem = "timed-run-20260810-100000-000001"
+        (report_directory / f"{broken_stem}.json").write_text(
+            "{broken-json",
+            encoding="utf-8",
+        )
+        (report_directory / f"{broken_stem}.txt").write_text(
+            "旧版本仍可阅读的运行总结",
+            encoding="utf-8",
+        )
+        incremental_stem = "timed-run-20260810-100100-000002"
+        (report_directory / f"{incremental_stem}.jsonl").write_text(
+            '{"kind":"session_start"}\n',
+            encoding="utf-8",
+        )
+
+        dialog = TemperatureLogViewerDialog(self.log_dir)
+        self.app.processEvents()
+        self.assertEqual(dialog.run_table.rowCount(), 2)
+
+        dialog.run_search_edit.setText("100000-000001")
+        self.app.processEvents()
+        self.assertEqual(dialog.run_table.rowCount(), 1)
+        self.assertEqual(dialog.run_table.item(0, 1).text(), "报告损坏")
+        self.assertIn("报告文件读取异常", dialog.run_preview.toPlainText())
+        self.assertIn("旧版本仍可阅读的运行总结", dialog.run_preview.toPlainText())
+        self.assertFalse(dialog.run_open_button.isEnabled())
+
+        dialog.run_search_edit.setText("100100-000002")
+        self.app.processEvents()
+        self.assertEqual(dialog.run_table.rowCount(), 1)
+        self.assertEqual(dialog.run_table.item(0, 1).text(), "未完成")
+        self.assertIn("完整 JSON/TXT 报告尚未生成", dialog.run_preview.toPlainText())
+        self.assertFalse(dialog.run_open_button.isEnabled())
         dialog.close()
 
     def test_manual_explains_frequency_curves_threshold_and_missing_data(self) -> None:
@@ -86,7 +201,7 @@ class TemperatureLogViewerTests(unittest.TestCase):
         text = body.toPlainText()
         self.assertIn("32条曲线", text)
         self.assertIn("每秒5次", text)
-        self.assertIn("每5秒", text)
+        self.assertIn("每2秒", text)
         self.assertIn("65.0°C", text)
         self.assertIn("不会用0°C补齐", text)
         self.assertIn("腿部名称、关节名称", text)

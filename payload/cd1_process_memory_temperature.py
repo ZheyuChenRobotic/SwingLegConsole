@@ -13,6 +13,7 @@ import errno
 import math
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 
@@ -168,6 +169,10 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=0.2)
     parser.add_argument("--startup-timeout", type=float, default=3.0)
     args = parser.parse_args()
+    # Collector B must learn the exact remote owner before it may honour a
+    # user stop or an automatic source handoff.  stderr stays separate from
+    # the machine-readable temperature stream on stdout.
+    print(f"PROCESS_TAP_HELPER_PID={os.getpid()}", file=sys.stderr, flush=True)
     if not 1.0 <= args.duration <= 86400.0:
         parser.error("--duration must be between 1 and 86400")
     if not 0.1 <= args.interval <= 5.0:

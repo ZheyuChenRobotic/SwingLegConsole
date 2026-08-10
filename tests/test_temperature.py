@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 import struct
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -108,6 +110,495 @@ class TemperatureParsingTests(unittest.TestCase):
                 ("10.21.33.103", "ecan"),
             ],
         )
+        self.assertEqual(stream._process_startup_timeout_seconds(), 3)
+        self.assertTrue(stream.request_profile("process"))
+        self.assertEqual(stream._process_startup_timeout_seconds(), 30)
+
+    def test_exclusive_collector_b_uses_compatible_profiles_sequentially(
+        self,
+    ) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103", "10.21.41.1"),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        self.assertEqual(
+            [(profile.host, profile.interface, profile.mode) for profile in stream._profiles],
+            [
+                ("10.21.33.103", "proc", "process"),
+                ("10.21.33.106", "eth0", "rtps"),
+                ("10.21.33.103", "eth1", "ecan"),
+                ("10.21.41.1", "eth1", "ecan"),
+            ],
+        )
+        profile = stream._profiles[-1]
+        self.assertFalse(
+            stream._should_rotate_after_silence(
+                profile,
+                has_received_snapshot=False,
+                silence_seconds=11.9,
+            )
+        )
+        self.assertTrue(
+            stream._should_rotate_after_silence(
+                profile,
+                has_received_snapshot=True,
+                silence_seconds=6.0,
+            )
+        )
+
+    def test_exclusive_collector_rotates_profiles_without_parallel_capture(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            exclusive_feedback_collector=True,
+        )
+        attempted_profiles = []
+
+        def fail_then_stop(*_args: object, profile: object, **_kwargs: object) -> int:
+            attempted_profiles.append(profile)
+            if len(attempted_profiles) == 2:
+                stream.stop()
+                return 0
+            raise TemperatureReadError("offline injected SSH loss")
+
+        stream._stream_once = fail_then_stop  # type: ignore[method-assign]
+        stream._close_resources = MagicMock()  # type: ignore[method-assign]
+        with patch.object(stream._stop_event, "wait", return_value=False):
+            stream.run(lambda _snapshot: None)
+        self.assertEqual(len(attempted_profiles), 2)
+        self.assertIs(attempted_profiles[0], stream._profiles[0])
+        self.assertIs(attempted_profiles[1], stream._profiles[1])
+        self.assertEqual(stream._close_resources.call_count, 2)
+
+    def test_exclusive_collector_keeps_strict_order_after_valid_feedback(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        attempted_modes: list[str] = []
+
+        def receive_then_fail(
+            received: object,
+            *_args: object,
+            profile: object,
+            **_kwargs: object,
+        ) -> int:
+            attempted_modes.append(profile.mode)  # type: ignore[attr-defined]
+            received(MagicMock())  # type: ignore[operator]
+            if len(attempted_modes) == 3:
+                stream.stop()
+                return 1
+            raise TemperatureReadError("offline injected source handoff")
+
+        stream._stream_once = receive_then_fail  # type: ignore[method-assign]
+        stream._close_resources = MagicMock()  # type: ignore[method-assign]
+        with patch.object(stream._stop_event, "wait", return_value=False):
+            stream.run(lambda _snapshot: None)
+
+        self.assertEqual(attempted_modes, ["process", "rtps", "ecan"])
+
+    def test_same_b_hands_off_immediately_when_profile_is_requested(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        attempted_modes: list[str] = []
+
+        def switch_without_timeout(
+            *_args: object,
+            profile: object,
+            **_kwargs: object,
+        ) -> int:
+            mode = profile.mode  # type: ignore[attr-defined]
+            attempted_modes.append(mode)
+            if mode == "rtps":
+                self.assertTrue(stream.request_profile("process"))
+                return 0
+            stream.stop()
+            return 0
+
+        stream._stream_once = switch_without_timeout  # type: ignore[method-assign]
+        stream._close_resources = MagicMock()  # type: ignore[method-assign]
+        errors: list[TemperatureReadError] = []
+        self.assertTrue(stream.request_profile("rtps"))
+        stream.run(lambda _snapshot: None, on_error=errors.append)
+
+        self.assertEqual(attempted_modes, ["rtps", "process"])
+        self.assertEqual(stream._close_resources.call_count, 2)
+        self.assertEqual(errors, [])
+
+    def test_same_mode_request_during_pid_handshake_remains_pending(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        attempts: list[str] = []
+
+        def fail_once_then_confirm(
+            *_args: object,
+            profile: object,
+            **_kwargs: object,
+        ) -> int:
+            attempts.append(profile.mode)  # type: ignore[attr-defined]
+            if len(attempts) == 1:
+                # The remote command has been attempted, but its PID is not
+                # known yet. A motion-start request for the same source must
+                # not be mistaken for an already-live collector.
+                self.assertIsNone(stream._active_profile_mode)
+                self.assertTrue(stream.request_profile("process"))
+                raise TemperatureReadError("offline injected PID handshake loss")
+            stream._confirm_requested_profile_started(profile)  # type: ignore[arg-type]
+            stream.stop()
+            return 0
+
+        stream._stream_once = fail_once_then_confirm  # type: ignore[method-assign]
+        stream._close_resources = MagicMock()  # type: ignore[method-assign]
+        stream.run(lambda _snapshot: None)
+
+        self.assertEqual(attempts, ["process", "process"])
+        self.assertNotIn("rtps", attempts)
+
+    def test_short_idle_process_probe_is_upgraded_to_motion_prewarm(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        stream._active_profile_mode = "process"
+        stream._active_process_startup_timeout = 3
+        stream._active_profile_has_snapshot = False
+
+        self.assertTrue(stream.request_profile("process"))
+        self.assertEqual(stream._requested_profile_mode, "process")
+        self.assertEqual(stream._process_startup_timeout_seconds(), 30)
+
+        stream._active_process_startup_timeout = 30
+        stream._requested_profile_mode = None
+        self.assertFalse(stream.request_profile("process"))
+        stream._active_process_startup_timeout = 3
+        stream._active_profile_has_snapshot = True
+        self.assertFalse(stream.request_profile("process"))
+
+    def test_prewarm_request_during_short_probe_pid_handshake_survives(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        profile = next(item for item in stream._profiles if item.mode == "process")
+        # Ordinary process probe was already exec'd with 3 seconds, but its
+        # PID has not arrived and active_profile is therefore still None.
+        self.assertTrue(stream.request_profile("process"))
+        stream._active_process_startup_timeout = 3
+        stream._confirm_requested_profile_started(profile)
+
+        self.assertEqual(stream._active_profile_mode, "process")
+        self.assertEqual(stream._requested_profile_mode, "process")
+        self.assertTrue(stream._profile_switch_event.is_set())
+        self.assertEqual(stream._process_startup_timeout_seconds(), 30)
+
+    def test_stop_during_pid_handshake_defers_channel_close(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        profile = stream._profiles[0]
+        channel = MagicMock()
+        trigger_channel = MagicMock()
+        client = MagicMock()
+        stream._channel = channel
+        stream._trigger_channel = trigger_channel
+        stream._client = client
+        stream._client_host = profile.host
+        stream._begin_startup_handshake(profile, kind="capture")
+        stream._terminate_remote_process = MagicMock()  # type: ignore[method-assign]
+        stream._terminate_remote_trigger = MagicMock()  # type: ignore[method-assign]
+
+        stream.stop()
+
+        self.assertTrue(stream._stop_event.is_set())
+        stream._terminate_remote_process.assert_not_called()
+        stream._terminate_remote_trigger.assert_not_called()
+        channel.close.assert_not_called()
+        trigger_channel.close.assert_not_called()
+        client.close.assert_not_called()
+
+    def test_unknown_startup_owner_is_exported_and_blocks_replacement(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        profile = stream._profiles[0]
+        stream._begin_startup_handshake(profile, kind="capture")
+        stream._mark_startup_owner_uncertain(kind="capture")
+        ownership = stream.export_pending_remote_ownership()
+        self.assertIsNotNone(ownership)
+        assert ownership is not None
+        self.assertTrue(ownership["startup_pending"])
+
+        replacement = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        replacement.adopt_pending_remote_ownership(ownership)
+        client = MagicMock()
+        self.assertFalse(
+            replacement._terminate_remote_process(
+                client,
+                client_host=profile.host,
+            )
+        )
+        client.exec_command.assert_not_called()
+
+    def test_requested_target_survives_owner_host_cleanup_hop(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 9001
+        stream._remote_host = "10.21.33.106"
+        stream._remote_interface = "eth0"
+        stream._remote_mode = "rtps"
+        attempts: list[tuple[str, str]] = []
+
+        def cleanup_then_start_target(
+            *_args: object,
+            profile: object,
+            **_kwargs: object,
+        ) -> int:
+            attempts.append((profile.host, profile.mode))  # type: ignore[attr-defined]
+            if len(attempts) == 1:
+                stream._remote_pid = None
+                stream._remote_host = None
+                stream._remote_interface = None
+                stream._remote_mode = None
+                return 0
+            stream._confirm_requested_profile_started(profile)  # type: ignore[arg-type]
+            stream.stop()
+            return 0
+
+        stream._stream_once = cleanup_then_start_target  # type: ignore[method-assign]
+        stream._close_resources = MagicMock()  # type: ignore[method-assign]
+        self.assertTrue(stream.request_profile("process"))
+        stream.run(lambda _snapshot: None)
+        self.assertEqual(
+            attempts,
+            [
+                ("10.21.33.106", "rtps"),
+                ("10.21.33.103", "process"),
+            ],
+        )
+
+    def test_profile_request_wakes_a_five_second_retry_promptly(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        elapsed: list[float] = []
+
+        def wait_for_retry() -> None:
+            started = time.monotonic()
+            self.assertTrue(stream._wait_for_retry_or_request(5.0))
+            elapsed.append(time.monotonic() - started)
+
+        waiter = threading.Thread(target=wait_for_retry)
+        waiter.start()
+        time.sleep(0.05)
+        self.assertTrue(stream.request_profile("rtps"))
+        waiter.join(timeout=1.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(elapsed[0], 0.25)
+
+    def test_switch_during_capture_pid_handshake_does_not_start_trigger(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_process_memory_temperature.py"
+        )
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            process_tap_source_path=source,
+            exclusive_feedback_collector=True,
+        )
+        channel = MagicMock()
+        channel.recv_stderr_ready.side_effect = [True, False]
+        channel.recv_stderr.return_value = (
+            b"TEMP_PCAP_PID=4321\nTEMP_PCAP_SOURCE=rtps:eth0\n"
+        )
+        channel.exit_status_ready.return_value = False
+
+        def request_during_exec(_command: str) -> None:
+            self.assertTrue(stream.request_profile("process"))
+
+        channel.exec_command.side_effect = request_during_exec
+        transport = MagicMock()
+        transport.is_active.return_value = True
+        transport.open_session.return_value = channel
+        client = MagicMock()
+        client.get_transport.return_value = transport
+        stream._terminate_remote_process = MagicMock(return_value=True)  # type: ignore[method-assign]
+        stream._terminate_remote_trigger = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+        with patch("controller.temperature.paramiko.SSHClient", return_value=client):
+            received = stream._stream_once(
+                lambda _snapshot: None,
+                None,
+                profile=next(p for p in stream._profiles if p.mode == "rtps"),
+            )
+
+        self.assertEqual(received, 0)
+        self.assertEqual(stream._remote_pid, 4321)
+        self.assertEqual(stream._remote_host, "10.21.33.106")
+        self.assertEqual(transport.open_session.call_count, 1)
+        self.assertIsNone(stream._remote_trigger_pid)
 
     @staticmethod
     def _csv_line() -> str:
@@ -367,10 +858,303 @@ class TemperatureParsingTests(unittest.TestCase):
         stream._channel = channel
         stream._client = client
         stream._terminate_remote_process = MagicMock()  # type: ignore[method-assign]
+        stream._terminate_remote_trigger = MagicMock()  # type: ignore[method-assign]
         stream.stop()
         self.assertTrue(stream._stop_event.is_set())
-        stream._terminate_remote_process.assert_called_once_with(client)
+        stream._terminate_remote_trigger.assert_called_once_with(
+            client,
+            client_host=None,
+        )
+        stream._terminate_remote_process.assert_called_once_with(
+            client,
+            client_host=None,
+        )
         client.close.assert_called_once_with()
+
+    def test_failed_remote_cleanup_retains_exact_pid_for_reconnect(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.103",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 4321
+        stream._remote_host = "10.21.33.103"
+        stream._remote_interface = "eth1"
+        stream._remote_mode = "ecan"
+        stream._client_host = "10.21.33.103"
+        client = MagicMock()
+        client.exec_command.side_effect = EOFError("offline injected SSH loss")
+
+        self.assertFalse(stream._terminate_remote_process(client))
+        self.assertEqual(stream._remote_pid, 4321)
+        self.assertEqual(stream._remote_host, "10.21.33.103")
+        self.assertEqual(stream._remote_interface, "eth1")
+        self.assertEqual(stream._remote_mode, "ecan")
+
+    def test_nonzero_remote_cleanup_status_also_retains_exact_pid(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.103",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 4321
+        stream._remote_host = "10.21.33.103"
+        stream._remote_interface = "eth1"
+        stream._remote_mode = "ecan"
+        stream._client_host = "10.21.33.103"
+        stdin = MagicMock()
+        stdout = MagicMock()
+        stdout.channel.recv_exit_status.return_value = 42
+        client = MagicMock()
+        client.exec_command.return_value = (stdin, stdout, MagicMock())
+
+        self.assertFalse(stream._terminate_remote_process(client))
+        self.assertEqual(stream._remote_pid, 4321)
+
+    def test_confirmed_remote_cleanup_clears_pid_before_replacement(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.103",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 4321
+        stream._remote_host = "10.21.33.103"
+        stream._remote_interface = "eth1"
+        stream._remote_mode = "ecan"
+        stream._client_host = "10.21.33.103"
+        stdin = MagicMock()
+        stdout = MagicMock()
+        stdout.channel.recv_exit_status.return_value = 0
+        client = MagicMock()
+        client.exec_command.return_value = (stdin, stdout, MagicMock())
+
+        self.assertTrue(stream._terminate_remote_process(client))
+        self.assertIsNone(stream._remote_pid)
+        self.assertIsNone(stream._remote_host)
+        self.assertIsNone(stream._remote_interface)
+        self.assertIsNone(stream._remote_mode)
+        cleanup_command = client.exec_command.call_args.args[0]
+        self.assertIn("valid_capture && exit 43 || exit 0", cleanup_command)
+
+    def test_reconnect_refuses_second_collector_until_old_pid_is_cleaned(
+        self,
+    ) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.103",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 4321
+        stream._remote_host = "10.21.33.103"
+        stream._remote_interface = "eth1"
+        stream._remote_mode = "ecan"
+        client = MagicMock()
+        transport = MagicMock()
+        transport.is_active.return_value = True
+        client.get_transport.return_value = transport
+
+        with patch("controller.temperature.paramiko.SSHClient", return_value=client), patch.object(
+            stream, "_terminate_remote_process", return_value=False
+        ) as cleanup:
+            with self.assertRaisesRegex(
+                TemperatureReadError,
+                "不启动第二个采集进程",
+            ):
+                stream._stream_once(
+                    lambda _snapshot: None,
+                    None,
+                    profile=stream._profiles[0],
+                )
+
+        cleanup.assert_called_once_with(
+            client,
+            client_host="10.21.33.103",
+        )
+        transport.open_session.assert_not_called()
+
+    def test_cross_host_reconnect_retains_owner_and_refuses_replacement(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_pid = 4321
+        stream._remote_host = "10.21.33.103"
+        stream._remote_interface = "eth1"
+        stream._remote_mode = "ecan"
+        client = MagicMock()
+
+        with patch("controller.temperature.paramiko.SSHClient", return_value=client):
+            with self.assertRaisesRegex(
+                TemperatureReadError,
+                "不启动第二个采集进程",
+            ):
+                stream._stream_once(
+                    lambda _snapshot: None,
+                    None,
+                    profile=stream._profiles[0],
+                )
+
+        self.assertEqual(stream._remote_pid, 4321)
+        self.assertEqual(stream._remote_host, "10.21.33.103")
+        client.exec_command.assert_not_called()
+        client.get_transport.assert_not_called()
+
+    def test_failed_trigger_cleanup_retains_pid_and_owner_host(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_trigger_pid = 777
+        stream._remote_trigger_host = "10.21.33.106"
+        stream._client_host = "10.21.33.106"
+        client = MagicMock()
+        client.exec_command.side_effect = EOFError("offline injected SSH loss")
+
+        self.assertFalse(stream._terminate_remote_trigger(client))
+        self.assertEqual(stream._remote_trigger_pid, 777)
+        self.assertEqual(stream._remote_trigger_host, "10.21.33.106")
+
+    def test_trigger_cleanup_through_wrong_host_is_refused_without_command(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_trigger_pid = 777
+        stream._remote_trigger_host = "10.21.33.103"
+        stream._client_host = "10.21.33.106"
+        client = MagicMock()
+
+        self.assertFalse(stream._terminate_remote_trigger(client))
+        self.assertEqual(stream._remote_trigger_pid, 777)
+        self.assertEqual(stream._remote_trigger_host, "10.21.33.103")
+        client.exec_command.assert_not_called()
+
+    def test_confirmed_trigger_cleanup_clears_pid_and_owner_host(self) -> None:
+        stream = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        stream._remote_trigger_pid = 777
+        stream._remote_trigger_host = "10.21.33.106"
+        stream._client_host = "10.21.33.106"
+        stdout = MagicMock()
+        stdout.channel.recv_exit_status.return_value = 0
+        client = MagicMock()
+        client.exec_command.return_value = (MagicMock(), stdout, MagicMock())
+
+        self.assertTrue(stream._terminate_remote_trigger(client))
+        self.assertIsNone(stream._remote_trigger_pid)
+        self.assertIsNone(stream._remote_trigger_host)
+        cleanup_command = client.exec_command.call_args.args[0]
+        self.assertIn("valid_trigger && exit 43 || exit 0", cleanup_command)
+
+    def test_pending_owner_transfers_between_b_workers_and_still_blocks(self) -> None:
+        old = TemperatureStreamClient(
+            identity_host="10.21.33.103",
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            exclusive_feedback_collector=True,
+        )
+        old._remote_pid = 9001
+        old._remote_host = "10.21.33.103"
+        old._remote_interface = "eth1"
+        old._remote_mode = "ecan"
+        old._remote_trigger_pid = 9002
+        old._remote_trigger_host = "10.21.33.103"
+        ownership = old.export_pending_remote_ownership()
+        self.assertIsNotNone(ownership)
+
+        new = TemperatureStreamClient(
+            identity_host="10.21.33.106",
+            fallback_hosts=("10.21.33.103",),
+            port=22,
+            username="user",
+            auth_mode="password",
+            password="x",
+            key_path="",
+            known_hosts_path=Path(__file__),
+            sudo_password="s",
+            source_identity_host="10.21.33.103",
+            exclusive_feedback_collector=True,
+        )
+        new.adopt_pending_remote_ownership(ownership or {})
+        client = MagicMock()
+        with patch("controller.temperature.paramiko.SSHClient", return_value=client):
+            with self.assertRaisesRegex(
+                TemperatureReadError,
+                "不启动第二个触发器或采集进程",
+            ):
+                new._stream_once(
+                    lambda _snapshot: None,
+                    None,
+                    profile=new._profiles[0],
+                )
+
+        self.assertEqual(new._remote_pid, 9001)
+        self.assertEqual(new._remote_host, "10.21.33.103")
+        self.assertEqual(new._remote_trigger_pid, 9002)
+        self.assertEqual(new._remote_trigger_host, "10.21.33.103")
+        client.exec_command.assert_not_called()
+        client.get_transport.assert_not_called()
 
     def test_temperature_history_rotates_to_a_bounded_previous_file(self) -> None:
         values = [
@@ -401,13 +1185,13 @@ class TemperatureParsingTests(unittest.TestCase):
         channel = MagicMock()
         channel.recv_ready.side_effect = [True]
         channel.recv.side_effect = [pcap]
-        channel.recv_stderr_ready.side_effect = [True, False]
+        channel.recv_stderr_ready.side_effect = [True, False, False]
         channel.recv_stderr.return_value = (
             b"TEMP_PCAP_PID=123\nTEMP_PCAP_SOURCE=rtps:eth0\n"
         )
         channel.exit_status_ready.return_value = False
         trigger_channel = MagicMock()
-        trigger_channel.recv_stderr_ready.side_effect = [True, False]
+        trigger_channel.recv_stderr_ready.side_effect = [True, False, False]
         trigger_channel.recv_stderr.return_value = b"TEMP_TRIGGER_PID=124\n"
         trigger_channel.exit_status_ready.return_value = False
         transport = MagicMock()
@@ -460,8 +1244,14 @@ class TemperatureParsingTests(unittest.TestCase):
             trigger_channel.exec_command.call_args.args[0],
         )
         self.assertEqual(channel.sendall.call_args.args[0], b"s\n")
-        stream._terminate_remote_process.assert_called_with(client)
-        stream._terminate_remote_trigger.assert_called_with(client)
+        stream._terminate_remote_process.assert_called_with(
+            client,
+            client_host="10.21.33.106",
+        )
+        stream._terminate_remote_trigger.assert_called_with(
+            client,
+            client_host="10.21.33.106",
+        )
 
     def test_compatibility_hosts_are_unique_and_keep_priority(self) -> None:
         stream = TemperatureStreamClient(

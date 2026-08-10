@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Dependency-free Qt chart for all 32 saved CD1 temperature series."""
+"""Dependency-free Qt chart for the saved CD1 temperature series."""
 
 import bisect
 import math
@@ -23,7 +23,7 @@ from controller.joint_display_names import (
 
 
 class TemperatureHistoryChart(QWidget):
-    """Plot 16 motor (solid) and 16 driver (dashed) temperature curves."""
+    """Plot only the motor/driver curves that contain saved run data."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -79,8 +79,12 @@ class TemperatureHistoryChart(QWidget):
             center = (y_min + y_max) / 2.0
             y_min, y_max = center - 5.0, center + 5.0
 
-        legend_columns = 8 if self.width() >= 780 else 4
-        legend_rows = math.ceil(16 / legend_columns)
+        active_axes = self.active_axes()
+        legend_columns = min(
+            max(1, len(active_axes)),
+            8 if self.width() >= 780 else 4,
+        )
+        legend_rows = math.ceil(len(active_axes) / legend_columns)
         legend_height = 48.0 + legend_rows * 20.0
         self._plot_rect = QRectF(
             72.0,
@@ -116,7 +120,7 @@ class TemperatureHistoryChart(QWidget):
                 y_max,
                 timestamps,
             )
-        self._draw_legend(painter, foreground, legend_columns)
+        self._draw_legend(painter, foreground, legend_columns, active_axes)
         self._draw_hover(
             painter, foreground, muted, x_min, x_max, timestamps
         )
@@ -225,6 +229,11 @@ class TemperatureHistoryChart(QWidget):
         painter.setBrush(Qt.NoBrush)
         path = QPainterPath()
         previous_timestamp: float | None = None
+        gap_threshold_seconds = (
+            max(0.1, self._data.log_interval_seconds * 1.5)
+            if self._data is not None
+            else 3.0
+        )
         for point in points:
             timestamp = point.captured_at.timestamp()
             point_index = bisect.bisect_left(timestamps, timestamp)
@@ -232,7 +241,7 @@ class TemperatureHistoryChart(QWidget):
             y = self._map_y(point.celsius, y_min, y_max)
             if (
                 previous_timestamp is None
-                or timestamp - previous_timestamp > 7.5
+                or timestamp - previous_timestamp > gap_threshold_seconds
             ):
                 path.moveTo(x, y)
             else:
@@ -270,17 +279,18 @@ class TemperatureHistoryChart(QWidget):
         painter: QPainter,
         foreground: QColor,
         columns: int,
+        active_axes: tuple[tuple[int, int], ...],
     ) -> None:
         top = self._plot_rect.bottom() + 58.0
         painter.setPen(foreground)
         painter.drawText(
             QRectF(72.0, top, self.width() - 90.0, 18.0),
             Qt.AlignLeft | Qt.AlignVCenter,
-            "实线＝电机温度　虚线＝驱动器温度　同色＝同一关节（共32条）",
+            "实线＝电机温度　虚线＝驱动器温度　同色＝同一关节"
+            f"（共{len(active_axes) * 2}条）",
         )
         item_width = max(78.0, (self.width() - 88.0) / columns)
-        for index in range(16):
-            leg, joint = index // 4 + 1, index % 4 + 1
+        for index, (leg, joint) in enumerate(active_axes):
             row, column = divmod(index, columns)
             x = 72.0 + column * item_width
             y = top + 26.0 + row * 20.0
@@ -292,6 +302,20 @@ class TemperatureHistoryChart(QWidget):
                 Qt.AlignLeft | Qt.AlignVCenter,
                 compact_axis_display_name(leg, joint),
             )
+
+    def active_axes(self) -> tuple[tuple[int, int], ...]:
+        data = self._data
+        if data is None:
+            return ()
+        return tuple(
+            sorted(
+                {
+                    (leg, joint)
+                    for (leg, joint, _sensor), points in data.series.items()
+                    if points
+                }
+            )
+        )
 
     def _draw_hover(
         self,

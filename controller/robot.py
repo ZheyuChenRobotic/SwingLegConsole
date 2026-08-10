@@ -4927,6 +4927,7 @@ class RobotConnection:
             "cd -- \"$run_tmp_dir\"; "
             "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
             f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+            "CD1_FEEDBACK_BROKER_PRIMARY=1 "
             f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
         )
         command = "sh -lc " + shlex.quote(
@@ -5149,7 +5150,6 @@ class RobotConnection:
                 if _COUNTDOWN_START_LINE.search(line):
                     with self._lock:
                         self._vendor_countdown_seen = True
-                    self._vendor_startup_event.set()
                 if _is_motion_start_marker(line):
                     with self._lock:
                         self._vendor_test_started_seen = True

@@ -209,6 +209,12 @@ class RemotePathTests(unittest.TestCase):
         self.assertFalse(_is_motion_start_marker("5s 后测试开始... 请远离机器人！！！"))
         self.assertFalse(_is_motion_start_marker("1s 后测试开始... 请远离机器人！！！"))
         self.assertTrue(_is_motion_start_marker("测试开始！！！"))
+        reader_source = inspect.getsource(RobotConnection._read_vendor_output)
+        countdown_block = reader_source[
+            reader_source.index("if _COUNTDOWN_START_LINE.search(line):") :
+            reader_source.index("if _is_motion_start_marker(line):")
+        ]
+        self.assertNotIn("_vendor_startup_event.set()", countdown_block)
 
     def test_vendor_motion_runs_until_real_terminal_ctrl_c(self) -> None:
         source = inspect.getsource(RobotConnection.start_vendor_motion)

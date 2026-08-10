@@ -9,7 +9,7 @@
 
 ## 2026-08-07 温度、角度与日志交付
 
-- 设备联通后自动启动完整 16 路温度与角度检测；界面按 5 Hz 刷新，日志每 5 秒写入一批完整 16 路数据。
+- 设备联通后自动启动完整 16 路温度与角度检测；界面按 5 Hz 刷新，日志每 2 秒写入一批完整 16 路数据。
 - 标准 DDS/RTPS 与厂家进程内存两条只读采集路径自动切换；机器人源时间戳负责 5 Hz 限流，避免 SSH 数据突发导致误丢帧。
 - 每次连接立即创建独立 `temperature-angle-*.txt`，断联时写入结束时间、原因和批次数。
 - 用户未选择目录时优先使用 `D:\CD1_SwingLegConsole_20260807_log\temperature_angle`；D 盘不可写时使用 `EXE所在目录\CD1_SwingLegConsole_20260807_log\temperature_angle`。用户更换目录时同样自动创建上述两层目录，并迁移、校验旧历史日志，同名文件不会覆盖。
@@ -87,9 +87,13 @@ Windows Qt 控制台，用于规划和监督 CD1 的单关节、多关节、多�
 
 - 源码运行：双击 `启动摆腿关节测试控制台.bat`。
 - 完整离线回归：`python -m unittest discover -s tests -p "test_*.py"`。
-- Windows 成品构建：运行 `build_exe.bat`。
+- Windows 内部未签名冒烟包：运行 `build_exe.bat unsigned-test`。产物只会写入 `.build\release_exe\unsigned-test`，不会覆盖桌面的正式 EXE，也不能向用户分发。
+- 签名环境自检：运行 `build_exe.bat check-signing`。它只读取证书的公开元数据、有效期、用途和是否存在可访问私钥，不读取或输出私钥及密码；返回 READY 后才可正式构建。
+- Windows 正式成品构建：把受信任的代码签名证书安装到 Windows 证书库，将环境变量 `CD1_SIGN_CERT_THUMBPRINT` 设为证书指纹，然后运行 `build_exe.bat`。脚本使用 Python 3.13、禁用 UPX、写入 Windows 产品/版本资源，并在签名、时间戳、签名复验和离线冒烟全部通过后备份并覆盖同名 v1.5。
+- 发布原理已固化在 `build_exe.bat` 和 `build_release.ps1` 顶部：Smart App Control 在程序代码启动前检查发布者信任；管理员权限、改名、压缩传输或本机能运行都不能替代有效 Authenticode 签名。因此以后不得恢复旧的裸 PyInstaller 导出方式，也不得把 `unsigned-test` 产物发给用户。
+- 没有有效代码签名证书时，正式构建会在打包前失败。这是防止未签名 EXE 再次被误发并被 Windows 智能应用控制判为“不受信任”的发布门禁；自签名证书不属于可交付方案。
 - 构建清单会主动排除历史全局 SDK/direct-cycle/无保护厂家发送 payload，防止成品目录被误当成可绕过入口。
-- 成品路径：`dist_v0.9.0\SwingLegConsole_CD1_OneClick\SwingLegConsole_CD1_OneClick.exe`。
+- 正式成品路径：工作区上级目录中的 `CD1_SwingLegConsole_20260807_v1.5.exe`；同名旧文件会备份到 `.build\release_exe\release_backups`。
 - 成品纯离线冒烟：在 EXE 后加 `--offline-smoke-test`，界面初始化后约 1.5 秒自然退出，不连接设备。
 - GitHub Actions 会在 Ubuntu 上执行完整 Python 回归，并用 `g++ -fsyntax-only -Wformat=2` 校验 Linux 隔离器源码。
 

@@ -312,11 +312,13 @@ class Runtime7Tests(unittest.TestCase):
             / "cd1_temperature_tap.cpp"
         ).read_text(encoding="utf-8")
         self.assertIn("LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME}", start_source)
+        self.assertIn("CD1_FEEDBACK_BROKER_PRIMARY=1", start_source)
         self.assertIn("self._append_telemetry(line)", reader_source)
         self.assertIn('extern "C" ssize_t recvfrom(', tap_source)
         self.assertIn("function(descriptor, buffer, size, flags", tap_source)
         self.assertIn('extern "C" ssize_t sendto(', tap_source)
         self.assertIn('std::getenv("CD1_HARD_FUSE_MASK")', tap_source)
+        self.assertIn('std::getenv("CD1_FEEDBACK_BROKER_PRIMARY")', tap_source)
         self.assertIn("unit.velocity = 0.0F", tap_source)
         self.assertIn("unit.torque = 0.0F", tap_source)
         self.assertIn("unit.kp = 0", tap_source)

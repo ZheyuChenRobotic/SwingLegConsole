@@ -1,0 +1,77 @@
+CD1 v1.5 拦截排查与 v1.4.2 标准发布说明
+日期：2026-08-10
+
+一、最终定位
+
+接收方截图中的提示为“智能应用控制已阻止可能不安全的应用”，并明确说明：
+无法验证应用发布者，无法确认应用是否能安全运行。
+
+因此该问题不是网络防火墙阻断 SSH，也不是程序请求管理员权限，而是 Windows
+智能应用控制（Smart App Control）在进程启动前执行的发布者信任检查。
+
+二、本地证据
+
+1. 原 v1.3、v1.4、v1.4.1、v1.5 均为 Authenticode NotSigned。
+2. 原 v1.5 没有 CompanyName、ProductName、FileVersion 等 Windows 版本资源。
+3. 原 v1.5 的嵌入清单为 requestedExecutionLevel=asInvoker、uiAccess=false，
+   没有申请管理员权限。
+4. 开发电脑上的文件是本机产生的，没有 Zone.Identifier 下载来源标记；同时本机
+   Windows Defender 已停用并由奇安信天擎接管，所以“开发电脑能启动”不能复现
+   接收方的智能应用控制环境。
+5. v1.3/v1.4 能运行而 v1.5 被拦并不矛盾。智能应用控制会结合云端判断、文件哈希
+   与有效签名。v1.5 是新的未签名哈希，不能从旧版本继承稳定的发布者身份。
+
+三、已实施的发布修正
+
+1. build_exe.bat 改为标准发布入口，实际调用 build_release.ps1。
+2. 正式发布强制要求受信任的代码签名证书；无证书时在打包前失败，绝不在桌面
+   生成正式 v1.4.2。
+3. 仅用于本机验证的 build_exe.bat unsigned-test 会把产物隔离到 .build 目录，
+   并明确标记为不可分发。
+4. 构建固定使用 Python 3.13，主动排除 Python 3.14 发布构建。
+5. PyInstaller 保留单 EXE 交付，但禁用 UPX，并加入 CompanyName、ProductName、
+   FileVersion=1.4.2.0 等 Windows 版本资源。
+6. 设置 PYTHONHASHSEED 和 SOURCE_DATE_EPOCH。相同源码连续两次内部构建得到完全
+   相同的未签名 SHA256，便于审计和排除无意义哈希漂移。
+7. 正式流程采用 SHA-256 Authenticode 签名和时间戳；签名后再次核对状态和证书
+   指纹，然后执行不连接设备的离线冒烟测试。
+8. 全部检查通过后才备份并覆盖桌面的同名 v1.4.2，同时生成 SHA256 校验文件。
+
+四、当前验证结果
+
+内部未签名测试文件：
+.build\release_exe\1.4.2\unsigned-test\dist\CD1_SwingLegConsole_20260807_v1.4.2.exe
+
+内部测试 SHA256：
+0B6D0D503D30A78D7336007EA1FAADF2D42ED7A467499CEAD996CADF00301D0E
+
+验证项：
+- 连续两次构建 SHA256 完全一致：通过
+- FileVersion 1.4.2.0 和产品资源：通过
+- requestedExecutionLevel=asInvoker：通过
+- UPX 关闭：通过
+- 两次独立离线启动并在约 1.5 秒后正常退出：通过
+- 未签名测试产物未在桌面生成正式 v1.4.2：通过
+- 无证书执行正式构建会拒绝发布：通过
+- 发布脚本聚焦单测 4/4：通过
+- Python compileall：通过
+
+该内部测试文件仍然是 NotSigned，因此不得发送给启用智能应用控制的用户。
+
+五、完成正式 v1.4.2 所缺的唯一发布材料
+
+需要一张由接收方 Windows 信任的证书颁发机构签发、包含 Code Signing EKU、具有
+可访问私钥且在有效期内的代码签名证书。自签名证书不能解决陌生电脑上的“不受
+信任”。证书安装完成后设置：
+
+build_exe.bat check-signing
+set CD1_SIGN_CERT_THUMBPRINT=<证书指纹>
+build_exe.bat
+
+脚本会自动签名、添加时间戳、复验、离线冒烟、备份原同名 v1.4.2（若存在），并生成同名正式
+文件。接收方验收时应先查看“属性 - 数字签名”，确认签名有效且发布者与证书主体
+一致，再通过原传输渠道验证智能应用控制结果。
+
+微软说明：
+https://support.microsoft.com/zh-cn/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions
+https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation
