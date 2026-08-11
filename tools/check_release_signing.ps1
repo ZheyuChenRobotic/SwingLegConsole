@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 # administrator rights or disabling protection is not an acceptable substitute.
 $projectRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $workspaceRoot = Split-Path -Parent $projectRoot
-$releaseFile = Join-Path $workspaceRoot "CD1_SwingLegConsole_20260807_v1.5.exe"
+$releaseFile = Join-Path $workspaceRoot "CD1_SwingLegConsole_20260807_v1.5.1.exe"
 $codeSigningEku = "1.3.6.1.5.5.7.3.3"
 
 function Test-LocalCertificateChain([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate) {
@@ -109,7 +109,7 @@ $result = [pscustomobject]@{
 if ($Json) {
     $result | ConvertTo-Json -Depth 6
 } else {
-    Write-Host "CD1 v1.5 signing preflight"
+    Write-Host "CD1 v1.5.1 signing preflight"
     Write-Host "Existing release: $($result.ExistingRelease.Status)"
     Write-Host "Code-signing candidates: $($allCandidates.Count)"
     foreach ($candidate in $allCandidates) {

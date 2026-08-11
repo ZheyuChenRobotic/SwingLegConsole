@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 4, 2, 0),
-    prodvers=(1, 4, 2, 0),
+    filevers=(1, 5, 1, 0),
+    prodvers=(1, 5, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         [
           StringStruct(u'CompanyName', u'SwingLegRobotTools'),
           StringStruct(u'FileDescription', u'CD1 Joint Test Console'),
-          StringStruct(u'FileVersion', u'1.5.0.0'),
+          StringStruct(u'FileVersion', u'1.5.1.0'),
           StringStruct(u'InternalName', u'CD1_SwingLegConsole'),
           StringStruct(u'LegalCopyright', u'Copyright (c) 2026'),
-          StringStruct(u'OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.exe'),
+          StringStruct(u'OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.1.exe'),
           StringStruct(u'ProductName', u'CD1 Joint Test Console'),
-          StringStruct(u'ProductVersion', u'1.5')
+          StringStruct(u'ProductVersion', u'1.5.1')
         ]
       )
     ]),

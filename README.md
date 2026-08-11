@@ -89,11 +89,11 @@ Windows Qt 控制台，用于规划和监督 CD1 的单关节、多关节、多�
 - 完整离线回归：`python -m unittest discover -s tests -p "test_*.py"`。
 - Windows 内部未签名冒烟包：运行 `build_exe.bat unsigned-test`。产物只会写入 `.build\release_exe\unsigned-test`，不会覆盖桌面的正式 EXE，也不能向用户分发。
 - 签名环境自检：运行 `build_exe.bat check-signing`。它只读取证书的公开元数据、有效期、用途和是否存在可访问私钥，不读取或输出私钥及密码；返回 READY 后才可正式构建。
-- Windows 正式成品构建：把受信任的代码签名证书安装到 Windows 证书库，将环境变量 `CD1_SIGN_CERT_THUMBPRINT` 设为证书指纹，然后运行 `build_exe.bat`。脚本使用 Python 3.13、禁用 UPX、写入 Windows 产品/版本资源，并在签名、时间戳、签名复验和离线冒烟全部通过后备份并覆盖同名 v1.5。
+- Windows 正式成品构建：把受信任的代码签名证书安装到 Windows 证书库，将环境变量 `CD1_SIGN_CERT_THUMBPRINT` 设为证书指纹，然后运行 `build_exe.bat`。脚本使用 Python 3.13、禁用 UPX、写入 Windows 产品/版本资源，并在签名、时间戳、签名复验和离线冒烟全部通过后备份并覆盖同名 v1.5.1。
 - 发布原理已固化在 `build_exe.bat` 和 `build_release.ps1` 顶部：Smart App Control 在程序代码启动前检查发布者信任；管理员权限、改名、压缩传输或本机能运行都不能替代有效 Authenticode 签名。因此以后不得恢复旧的裸 PyInstaller 导出方式，也不得把 `unsigned-test` 产物发给用户。
 - 没有有效代码签名证书时，正式构建会在打包前失败。这是防止未签名 EXE 再次被误发并被 Windows 智能应用控制判为“不受信任”的发布门禁；自签名证书不属于可交付方案。
 - 构建清单会主动排除历史全局 SDK/direct-cycle/无保护厂家发送 payload，防止成品目录被误当成可绕过入口。
-- 正式成品路径：工作区上级目录中的 `CD1_SwingLegConsole_20260807_v1.5.exe`；同名旧文件会备份到 `.build\release_exe\release_backups`。
+- 正式成品路径：工作区上级目录中的 `CD1_SwingLegConsole_20260807_v1.5.1.exe`；同名旧文件会备份到 `.build\release_exe\release_backups`。
 - 成品纯离线冒烟：在 EXE 后加 `--offline-smoke-test`，界面初始化后约 1.5 秒自然退出，不连接设备。
 - GitHub Actions 会在 Ubuntu 上执行完整 Python 回归，并用 `g++ -fsyntax-only -Wformat=2` 校验 Linux 隔离器源码。
 

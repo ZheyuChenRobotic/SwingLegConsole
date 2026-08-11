@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-rem CD1 v1.5 is released only through this wrapper. Do not restore the old
+rem CD1 v1.5.1 is released only through this wrapper. Do not restore the old
 rem bare PyInstaller command or copy an unsigned test EXE to the workspace.
 rem
 rem Why: Windows Smart App Control decides whether a downloaded EXE has a

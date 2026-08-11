@@ -3,6 +3,7 @@ from __future__ import annotations
 """In-application browser for saved temperature and angle session logs."""
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -37,12 +38,13 @@ from controller.temperature_session_log import (
     scan_temperature_logs,
 )
 from ui.temperature_history_chart import TemperatureHistoryChart
+from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
 from ui.timed_run_report_dialog import TimedRunReportDialog
 
 
 @dataclass(frozen=True)
 class TimedRunHistoryEntry:
-    """One recoverable timed-run history item assembled from sibling files."""
+    """One recoverable timed/one-click history item assembled from siblings."""
 
     stem: str
     run_id: str
@@ -53,6 +55,7 @@ class TimedRunHistoryEntry:
     stop_reason: str
     selected_axes_count: int
     report_path: Path | None
+    excel_path: Path | None
     summary_path: Path | None
     incremental_path: Path | None
     report: Mapping[str, Any] | None
@@ -61,11 +64,11 @@ class TimedRunHistoryEntry:
 
     @property
     def preferred_path(self) -> Path | None:
-        return self.report_path or self.summary_path or self.incremental_path
+        return self.excel_path or self.report_path or self.summary_path or self.incremental_path
 
 
 def scan_timed_run_history(log_directory: Path) -> list[TimedRunHistoryEntry]:
-    """Read final and recoverable timed-run artifacts without trusting one file.
+    """Read final and recoverable timed/one-click artifacts without trusting one file.
 
     A completed run normally has JSON, TXT, and JSONL siblings.  Interrupted
     runs can have only JSONL, while older copied archives can contain only TXT.
@@ -78,8 +81,8 @@ def scan_timed_run_history(log_directory: Path) -> list[TimedRunHistoryEntry]:
             path
             for path in report_directory.iterdir()
             if path.is_file()
-            and path.name.startswith("timed-run-")
-            and path.suffix.casefold() in {".json", ".jsonl", ".txt"}
+            and path.name.startswith(("timed-run-", "quick-", "complete-"))
+            and path.suffix.casefold() in {".json", ".jsonl", ".txt", ".xlsx"}
         ]
     except OSError:
         return []
@@ -144,9 +147,11 @@ def _read_timed_run_entry(
     stem: str,
 ) -> TimedRunHistoryEntry:
     report_candidate = report_directory / f"{stem}.json"
+    excel_candidate = report_directory / f"{stem}.xlsx"
     summary_candidate = report_directory / f"{stem}.txt"
     incremental_candidate = report_directory / f"{stem}.jsonl"
     report_path = report_candidate if _is_file(report_candidate) else None
+    excel_path = excel_candidate if _is_file(excel_candidate) else None
     summary_path = summary_candidate if _is_file(summary_candidate) else None
     incremental_path = (
         incremental_candidate if _is_file(incremental_candidate) else None
@@ -165,7 +170,7 @@ def _read_timed_run_entry(
 
     artifacts = [
         path
-        for path in (report_path, summary_path, incremental_path)
+        for path in (report_path, excel_path, summary_path, incremental_path)
         if path is not None
     ]
     modified_time = max((_safe_mtime(path) for path in artifacts), default=0.0)
@@ -186,6 +191,8 @@ def _read_timed_run_entry(
     selected_axes = (report or {}).get("effective_selected_axes")
     if not isinstance(selected_axes, (list, tuple)):
         selected_axes = (report or {}).get("selected_axes")
+    if not isinstance(selected_axes, (list, tuple)):
+        selected_axes = (report or {}).get("joint_stats")
     return TimedRunHistoryEntry(
         stem=stem,
         run_id=run_id,
@@ -198,6 +205,7 @@ def _read_timed_run_entry(
             len(selected_axes) if isinstance(selected_axes, (list, tuple)) else 0
         ),
         report_path=report_path,
+        excel_path=excel_path,
         summary_path=summary_path,
         incremental_path=incremental_path,
         report=report,
@@ -230,8 +238,11 @@ def _optional_float(value: Any) -> float | None:
 
 
 def _timestamp_from_run_id(run_id: str) -> str:
+    match = re.search(r"\d{8}-\d{6}", str(run_id))
+    if match is None:
+        return ""
     try:
-        parsed = datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S").replace(
+        parsed = datetime.strptime(match.group(0), "%Y%m%d-%H%M%S").replace(
             tzinfo=datetime.now().astimezone().tzinfo
         )
     except (TypeError, ValueError):
@@ -242,6 +253,7 @@ def _timestamp_from_run_id(run_id: str) -> str:
 def _run_result_text(result: str) -> str:
     return {
         "success": "成功",
+        "warning": "预警",
         "failure": "失败",
         "invalid": "报告损坏",
         "summary_only": "仅有总结",
@@ -275,8 +287,19 @@ def _stop_reason_text(reason: str) -> str:
         "hard_fuse": "硬熔断",
         "ssh_disconnected": "SSH断联",
         "remote_process_exit": "远端进程退出",
+        "inspection_complete": "一键流程完成",
+        "quick_check_complete": "快速检测完成",
         "app_close": "关闭程序",
     }.get(reason.casefold(), reason or "-")
+
+
+def default_report_dialog_factory(
+    report: Mapping[str, Any],
+    parent: QWidget | None = None,
+) -> QDialog:
+    if str(report.get("format") or "") == "CD1_ONE_CLICK_INSPECTION_REPORT_V1":
+        return OneClickInspectionReportDialog(report, parent)
+    return TimedRunReportDialog(report, parent)
 
 
 class TemperatureLogViewerDialog(QDialog):
@@ -294,7 +317,7 @@ class TemperatureLogViewerDialog(QDialog):
         self.log_directory = Path(log_directory)
         self.warning_threshold_celsius = float(warning_threshold_celsius)
         self.choose_directory = choose_directory
-        self.report_dialog_factory = report_dialog_factory or TimedRunReportDialog
+        self.report_dialog_factory = report_dialog_factory or default_report_dialog_factory
         self.run_entries: list[TimedRunHistoryEntry] = []
         self.visible_run_entries: list[TimedRunHistoryEntry] = []
         self.entries: list[TemperatureLogEntry] = []
@@ -575,6 +598,7 @@ class TemperatureLogViewerDialog(QDialog):
                 str(path)
                 for path in (
                     entry.report_path,
+                    entry.excel_path,
                     entry.summary_path,
                     entry.incremental_path,
                 )
@@ -596,7 +620,7 @@ class TemperatureLogViewerDialog(QDialog):
         else:
             self.run_open_button.setEnabled(False)
             self.run_preview.setPlainText(
-                "还没有运行报告。定时或不限时测试结束后，会在 run_reports 目录生成。"
+                "还没有运行报告。定时、不限时、快速或一键检测结束后，会在 run_reports 目录生成。"
             )
 
     def _selected_run_entry(self) -> TimedRunHistoryEntry | None:

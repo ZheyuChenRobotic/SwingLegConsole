@@ -9,7 +9,7 @@ param(
 )
 
 <#
-CD1 v1.5 release-security design
+CD1 v1.5.1 release-security design
 
 Smart App Control evaluates publisher trust before application code runs.
 The old bare PyInstaller output was unsigned, so every changed EXE hash could
@@ -35,9 +35,9 @@ $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $workspaceRoot = Split-Path -Parent $projectRoot
-$appName = "CD1_SwingLegConsole_20260807_v1.5"
-$appVersion = "1.5"
-$appFileVersion = "1.5.0.0"
+$appName = "CD1_SwingLegConsole_20260807_v1.5.1"
+$appVersion = "1.5.1"
+$appFileVersion = "1.5.1.0"
 $releaseFile = Join-Path $workspaceRoot ($appName + ".exe")
 $buildRoot = Join-Path $projectRoot ".build\release_exe"
 $modeDirectory = if ($Mode -eq "Release") { "signed-staging" } else { "unsigned-test" }
@@ -75,12 +75,12 @@ function Resolve-BuildPython {
             continue
         }
         $seen[$path] = $true
-        & $path -c "import sys, PyInstaller, PyQt5, paramiko; raise SystemExit(0 if sys.version_info[:2] == (3, 13) else 3)"
+        & $path -c "import sys, PyInstaller, PyQt5, paramiko, xlsxwriter; raise SystemExit(0 if sys.version_info[:2] == (3, 13) else 3)"
         if ($LASTEXITCODE -eq 0) {
             return $path
         }
     }
-    throw "A Python 3.13 environment with PyInstaller, PyQt5 and paramiko is required. Python 3.14 is intentionally excluded from the release build."
+    throw "A Python 3.13 environment with PyInstaller, PyQt5, paramiko and XlsxWriter is required. Python 3.14 is intentionally excluded from the release build."
 }
 
 function Resolve-CodeSigningCertificate([string]$Thumbprint) {
@@ -227,7 +227,7 @@ if (Test-Path -LiteralPath $releaseFile -PathType Leaf) {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $backupFile = Join-Path $backupDirectory ($appName + ".previous-backup-" + $stamp + ".exe")
     Copy-Item -LiteralPath $releaseFile -Destination $backupFile
-    Write-Host "Previous v1.5 preserved: $backupFile"
+    Write-Host "Previous v1.5.1 preserved: $backupFile"
 }
 
 Copy-Item -LiteralPath $stageFile -Destination $releaseFile -Force

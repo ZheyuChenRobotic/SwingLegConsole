@@ -90,6 +90,51 @@ _COUNTDOWN_START_LINE = re.compile(r"^\s*\d+\s*s\s*后测试开始", re.IGNORECA
 _HARD_FUSE_FRAME_LINE = re.compile(
     r"^CD1_HARD_FUSE_FRAME mask=0x([0-9A-Fa-f]{4}) verified=1$"
 )
+_INSPECTION_PHASE_LINE = re.compile(
+    r"^CD1_INSPECTION_PHASE index=(\d+) count=(\d+) "
+    r"mask=0x([0-9A-Fa-f]{4}) elapsed_ns=(\d+)$"
+)
+_INSPECTION_COMPLETE_LINE = re.compile(
+    r"^CD1_INSPECTION_COMPLETE count=(\d+) elapsed_ns=(\d+)$"
+)
+_INSPECTION_FRAME_LINE = "CD1_INSPECTION_FRAME verified=1 inactive_passive=1"
+_STAGE_FRAME_LINE = re.compile(
+    r"^CD1_STAGE_FRAME mask=0x([0-9A-Fa-f]{4}) verified=1$"
+)
+_STAGE_HEARTBEAT_LINE = re.compile(
+    r"^CD1_STAGE_HEARTBEAT mask=0x([0-9A-Fa-f]{4}) "
+    r"frames=(\d+) monotonic_ns=(\d+)$"
+)
+
+
+def normalise_inspection_schedule(
+    value: str | None,
+) -> tuple[str, tuple[int, ...], int]:
+    """Validate a preload schedule without opening a transport."""
+
+    raw = str(value or "").strip()
+    if not raw:
+        return "", (), 0
+    parts = raw.split(",")
+    if len(parts) > 64:
+        raise RobotError("一键检测阶段数不能超过64")
+    masks: list[int] = []
+    total_seconds = 0
+    normalized: list[str] = []
+    for index, item in enumerate(parts, start=1):
+        match = re.fullmatch(r"([0-9A-Fa-f]{1,4}):(\d{1,5})", item.strip())
+        if match is None:
+            raise RobotError(f"一键检测第{index}阶段格式无效")
+        mask = int(match.group(1), 16)
+        seconds = int(match.group(2))
+        if not 1 <= mask <= 0xFFFF:
+            raise RobotError(f"一键检测第{index}阶段关节掩码无效")
+        if not 1 <= seconds <= 21600:
+            raise RobotError(f"一键检测第{index}阶段时长必须为1～21600秒")
+        masks.append(mask)
+        total_seconds += seconds
+        normalized.append(f"{mask:04X}:{seconds}")
+    return ",".join(normalized), tuple(masks), total_seconds
 
 
 def _finite_between(name: str, value: Any, minimum: float, maximum: float) -> float:
@@ -962,9 +1007,21 @@ class RobotConnection:
         self._vendor_test_started_seen = False
         self._vendor_countdown_seen = False
         self._vendor_startup_event = threading.Event()
+        self._vendor_reader_done = threading.Event()
+        self._vendor_reader_done.set()
         self._vendor_hard_fuse_expected_mask = 0
         self._vendor_hard_fuse_frame_seen = False
         self._vendor_hard_fuse_event = threading.Event()
+        self._inspection_expected_masks: tuple[int, ...] = ()
+        self._inspection_phase_index = 0
+        self._inspection_complete_seen = False
+        self._inspection_violation = ""
+        self._inspection_frame_event = threading.Event()
+        self._stage_expected_mask = 0
+        self._stage_frame_event = threading.Event()
+        self._stage_last_heartbeat_monotonic: float | None = None
+        self._stage_heartbeat_frames = 0
+        self._stage_violation = ""
         self._logs: deque[tuple[int, str]] = deque(maxlen=4000)
         self._log_sequence = 0
         self._telemetry: deque[tuple[int, str]] = deque(maxlen=64)
@@ -1047,6 +1104,41 @@ class RobotConnection:
         """True only while this connection still owns a live factory channel."""
         with self._lock:
             return bool(self._running and self._run_channel is not None)
+
+    @property
+    def inspection_phase_index(self) -> int:
+        with self._lock:
+            return self._inspection_phase_index
+
+    @property
+    def inspection_complete_seen(self) -> bool:
+        with self._lock:
+            return self._inspection_complete_seen
+
+    @property
+    def inspection_violation(self) -> str:
+        with self._lock:
+            return self._inspection_violation
+
+    @property
+    def stage_command_frame_seen(self) -> bool:
+        with self._lock:
+            return self._stage_frame_event.is_set() and not self._stage_violation
+
+    @property
+    def stage_command_heartbeat_age(self) -> float | None:
+        """Age of the latest verified per-stage command frame heartbeat."""
+        with self._lock:
+            observed = self._stage_last_heartbeat_monotonic
+            violation = self._stage_violation
+        if observed is None or violation:
+            return None
+        return max(0.0, time.monotonic() - observed)
+
+    @property
+    def stage_violation(self) -> str:
+        with self._lock:
+            return self._stage_violation
 
     @property
     def host_label(self) -> str:
@@ -4758,6 +4850,9 @@ class RobotConnection:
         hard_fused_joints: (
             list[tuple[int, int]] | tuple[tuple[int, int], ...]
         ) = (),
+        inspection_schedule: str | None = None,
+        stage_expected_mask: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Run the field-verified independent-joint package from a temp copy."""
         remote_dir = _remote_dir(remote_dir)
@@ -4765,18 +4860,56 @@ class RobotConnection:
         selected_joints = tuple(sorted(set(int(joint) for joint in (joints or ()))))
         fused_joints = normalise_hard_fused_joints(hard_fused_joints)
         hard_fuse_mask = build_hard_fuse_mask(fused_joints)
+        normalized_inspection_schedule, inspection_masks, inspection_seconds = (
+            normalise_inspection_schedule(inspection_schedule)
+        )
+        if stage_expected_mask is None:
+            normalized_stage_mask = 0
+        else:
+            if isinstance(stage_expected_mask, bool):
+                raise RobotError("阶段关节掩码必须是1～0xFFFF的整数")
+            try:
+                normalized_stage_mask = int(stage_expected_mask)
+            except (TypeError, ValueError) as exc:
+                raise RobotError("阶段关节掩码必须是1～0xFFFF的整数") from exc
+            if not 1 <= normalized_stage_mask <= 0xFFFF:
+                raise RobotError("阶段关节掩码必须在1～0xFFFF之间")
+        if normalized_inspection_schedule and normalized_stage_mask:
+            raise RobotError("单进程动态计划与逐阶段独立进程模式不能同时启用")
+        if normalized_inspection_schedule and (
+            selected_legs != (1, 2, 3, 4)
+            or selected_joints != (1, 2, 3, 4)
+        ):
+            raise RobotError("一键检测必须由程序自动启用四腿16关节，禁止使用局部选择")
         legs_mask, joint_switches = build_mxx5_joint_switches(
             selected_legs,
             selected_joints,
             fused_joints,
         )
         enabled_count = sum(joint_switches.values())
+        enabled_axis_mask = 0
+        for leg in range(1, 5):
+            for joint, joint_name in enumerate(MXX5_JOINT_KEYS, start=1):
+                if joint_switches[f"enable_leg{leg}_{joint_name}"]:
+                    enabled_axis_mask |= 1 << ((leg - 1) * 4 + joint - 1)
+        if normalized_stage_mask and normalized_stage_mask != enabled_axis_mask:
+            raise RobotError(
+                "阶段关节掩码与本次临时INI启用项不一致："
+                f"expected=0x{normalized_stage_mask:04X} "
+                f"ini=0x{enabled_axis_mask:04X}"
+            )
         if selected_legs and selected_joints and enabled_count == 0:
             raise RobotError(
                 "当前请求的关节全部处于硬熔断状态，没有可运行关节"
             )
         if self.running:
             raise RobotError("测试已经在运行")
+        previous_reader_deadline = time.monotonic() + 5.0
+        while not self._vendor_reader_done.wait(0.05):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RobotError("检测已取消；未启动下一阶段控制进程")
+            if time.monotonic() >= previous_reader_deadline:
+                raise RobotError("上一阶段日志线程5秒内未完全收尾，拒绝启动新控制进程")
         # Deliberately unused: the vendor process must not stop merely because
         # a PC-side timer elapsed.
         _ = motion_seconds
@@ -4889,6 +5022,74 @@ class RobotConnection:
             f"CD1_HARD_FUSE_READY mask=0x{hard_fuse_mask:04X} "
             "mode=passive_zero_gain_control1"
         )
+        inspection_ready_marker = (
+            f"CD1_INSPECTION_READY count={len(inspection_masks)} "
+            f"total_seconds={inspection_seconds} mode=frame_mask"
+        )
+        stage_ready_marker = (
+            f"CD1_STAGE_READY mask=0x{normalized_stage_mask:04X} "
+            "mode=process_per_stage"
+        )
+        inspection_probe_environment = (
+            "CD1_INSPECTION_SCHEDULE="
+            + shlex.quote(normalized_inspection_schedule)
+            + " "
+            if normalized_inspection_schedule
+            else ""
+        )
+        inspection_probe_check = (
+            f"printf '%s\\n' \"$fuse_probe\" | grep -qx "
+            f"{shlex.quote(inspection_ready_marker)}; "
+            if normalized_inspection_schedule
+            else ""
+        )
+        stage_probe_environment = (
+            f"CD1_STAGE_EXPECTED_MASK=0x{normalized_stage_mask:04X} "
+            if normalized_stage_mask
+            else ""
+        )
+        stage_probe_check = (
+            f"printf '%s\\n' \"$fuse_probe\" | grep -qx "
+            f"{shlex.quote(stage_ready_marker)}; "
+            if normalized_stage_mask
+            else ""
+        )
+        if normalized_stage_mask:
+            vendor_launch = (
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                f"CD1_STAGE_EXPECTED_MASK=0x{normalized_stage_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
+            )
+            remote_root_shell = "sh"
+        elif normalized_inspection_schedule:
+            vendor_launch = (
+                "set -o pipefail; "
+                "inspection_gate=\"$run_tmp_dir/inspection.started\"; "
+                "rm -f -- \"$inspection_gate\"; "
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"CD1_INSPECTION_SCHEDULE={shlex.quote(normalized_inspection_schedule)} "
+                "CD1_INSPECTION_GATE_FILE=\"$inspection_gate\" "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run 2>&1 | "
+                "while IFS= read -r line; do "
+                "printf '%s\\n' \"$line\"; "
+                "case \"$line\" in "
+                "*'后测试开始'*) ;; "
+                "*'测试开始'*) : >\"$inspection_gate\" ;; "
+                "esac; done"
+            )
+            remote_root_shell = "bash"
+        else:
+            vendor_launch = (
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
+            )
+            remote_root_shell = "sh"
         root_script = (
             "set -eu; "
             f"src_dir={shlex.quote(runtime_source_dir)}; "
@@ -4919,19 +5120,19 @@ class RobotConnection:
             f"grep -qx 'enable_legs_mask=0x{legs_mask:X}' \"$config\"; "
             "printf 'MXX5_CONFIG '; grep '^enable_legs_mask=' \"$config\"; "
             "grep -E '^enable_leg[1-4]_(hipx|hipy|knee|foot)=1$' \"$config\" || true; "
-            f"fuse_probe=$(env CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+            f"fuse_probe=$(env {inspection_probe_environment}{stage_probe_environment}"
+            f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
             f"LD_PRELOAD=\"$run_tmp_dir/{TEMPERATURE_TAP_LIBRARY_NAME}\" "
             "/bin/true 2>&1); "
             "printf '%s\\n' \"$fuse_probe\"; "
             f"printf '%s\\n' \"$fuse_probe\" | grep -qx {shlex.quote(fuse_ready_marker)}; "
+            f"{inspection_probe_check}"
+            f"{stage_probe_check}"
             "cd -- \"$run_tmp_dir\"; "
-            "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
-            f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
-            "CD1_FEEDBACK_BROKER_PRIMARY=1 "
-            f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
+            f"{vendor_launch}"
         )
         command = "sh -lc " + shlex.quote(
-            f"exec {sudo_runner} sh -c {shlex.quote(root_script)}"
+            f"exec {sudo_runner} {remote_root_shell} -c {shlex.quote(root_script)}"
         )
         channel = self._transport().open_session(timeout=15)
         # A real PTY is mandatory: byte 0x03 must be interpreted by the same
@@ -4951,14 +5152,36 @@ class RobotConnection:
             self._vendor_hard_fuse_expected_mask = hard_fuse_mask
             self._vendor_hard_fuse_frame_seen = False
             self._vendor_hard_fuse_event.clear()
+            self._inspection_expected_masks = inspection_masks
+            self._inspection_phase_index = 0
+            self._inspection_complete_seen = False
+            self._inspection_violation = ""
+            self._inspection_frame_event.clear()
+            self._stage_expected_mask = normalized_stage_mask
+            self._stage_frame_event.clear()
+            self._stage_last_heartbeat_monotonic = None
+            self._stage_heartbeat_frames = 0
+            self._stage_violation = ""
             self._exclusive_control = False
             self._vendor_startup_event.clear()
+            self._vendor_reader_done.clear()
         self._stop_requested.clear()
         self._append_log(
             f"[运行] MXX5独立关节程序：腿 {','.join(map(str, selected_legs)) or '无'}；"
             f"掩码=0x{legs_mask:X}；关节={selected_joint_names}；"
             f"启用开关数={enabled_count}；频率={ini_values['swing_frequency']:g}Hz；"
             f"硬熔断=0x{hard_fuse_mask:04X}({fused_joint_names})；"
+            + (
+                f"一键检测阶段={len(inspection_masks)}，计划={inspection_seconds}秒；"
+                if inspection_masks
+                else ""
+            )
+            + (
+                f"独立进程阶段掩码=0x{normalized_stage_mask:04X}；"
+                if normalized_stage_mask
+                else ""
+            )
+            +
             "源INI保持不变；停止只向当前PTY发送真实Ctrl+C（0x03）"
         )
         reader = threading.Thread(
@@ -4968,7 +5191,25 @@ class RobotConnection:
         )
         reader.start()
 
-        if hard_fuse_mask and not self._vendor_hard_fuse_event.wait(12.0):
+        def wait_for_event(event: threading.Event, timeout_seconds: float) -> bool:
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                if event.wait(0.05):
+                    return True
+                if cancel_event is not None and cancel_event.is_set():
+                    self._stop_requested.set()
+                    try:
+                        channel.sendall(b"\x03")
+                    except Exception:
+                        pass
+                    raise RobotError("检测已取消；已向当前阶段PTY发送Ctrl+C")
+                with self._lock:
+                    if not self._running:
+                        return False
+                if time.monotonic() >= deadline:
+                    return False
+
+        if hard_fuse_mask and not wait_for_event(self._vendor_hard_fuse_event, 12.0):
             self._stop_requested.set()
             try:
                 channel.sendall(b"\x03")
@@ -4982,7 +5223,7 @@ class RobotConnection:
         # Wait for the usual five-second countdown and exact marker, but never
         # kill a live process merely because vendor stdout is delayed. The
         # explicit Stop button remains the only software stop for a live run.
-        self._vendor_startup_event.wait(12.0)
+        wait_for_event(self._vendor_startup_event, 12.0)
         with self._lock:
             test_started = self._vendor_test_started_seen
             countdown_seen = self._vendor_countdown_seen
@@ -4995,6 +5236,16 @@ class RobotConnection:
                 "厂家程序启动后立即退出，未形成持续运动循环；"
                 f"exit={exit_code}。"
             )
+        if normalized_stage_mask and not test_started:
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "当前阶段在12秒内未确认厂家‘测试开始’标志；"
+                "已向当前PTY发送Ctrl+C，未开始阶段计时"
+            )
         if not test_started:
             if countdown_seen:
                 self._append_log(
@@ -5006,6 +5257,32 @@ class RobotConnection:
                     f"[运行提示] 掩码0x{legs_mask:X}进程仍在运行，但12秒内未见"
                     "倒计时或‘测试开始’标志。保持运行并开放停止按钮。"
                 )
+        if inspection_masks and not wait_for_event(self._inspection_frame_event, 12.0):
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "一键检测未确认首个动态掩码指令帧；已向本次PTY发送Ctrl+C，拒绝继续"
+            )
+        if normalized_stage_mask and not wait_for_event(self._stage_frame_event, 12.0):
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "当前阶段未确认首个有效关节指令帧；已向当前PTY发送Ctrl+C，"
+                "未开始阶段计时"
+            )
+        with self._lock:
+            inspection_violation = self._inspection_violation
+            stage_violation = self._stage_violation
+        if inspection_violation:
+            raise RobotError(inspection_violation)
+        if stage_violation:
+            raise RobotError(stage_violation)
 
     def _vendor_startup_diagnostics(
         self, remote_dir: str, sudo_password: str
@@ -5128,6 +5405,68 @@ class RobotConnection:
                 if line.startswith("CD1_TEMPERATURE_V1 "):
                     self._append_telemetry(line)
                     continue
+                stage_frame_match = _STAGE_FRAME_LINE.fullmatch(line)
+                if stage_frame_match:
+                    observed_mask = int(stage_frame_match.group(1), 16)
+                    violation = ""
+                    with self._lock:
+                        expected_mask = self._stage_expected_mask
+                        if not expected_mask:
+                            violation = "收到未请求的独立阶段指令帧标志"
+                        elif observed_mask != expected_mask:
+                            violation = (
+                                "独立阶段指令帧掩码不一致："
+                                f"expected=0x{expected_mask:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        else:
+                            self._stage_last_heartbeat_monotonic = time.monotonic()
+                            self._stage_heartbeat_frames = max(
+                                1, self._stage_heartbeat_frames
+                            )
+                            self._stage_frame_event.set()
+                        if violation:
+                            self._stage_violation = violation
+                    if violation:
+                        self._append_log("[阶段闭锁] " + violation)
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                stage_heartbeat_match = _STAGE_HEARTBEAT_LINE.fullmatch(line)
+                if stage_heartbeat_match:
+                    observed_mask = int(stage_heartbeat_match.group(1), 16)
+                    observed_frames = int(stage_heartbeat_match.group(2))
+                    violation = ""
+                    with self._lock:
+                        expected_mask = self._stage_expected_mask
+                        previous_frames = self._stage_heartbeat_frames
+                        if not expected_mask:
+                            violation = "收到未请求的独立阶段指令心跳"
+                        elif observed_mask != expected_mask:
+                            violation = (
+                                "独立阶段指令心跳掩码不一致："
+                                f"expected=0x{expected_mask:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        elif observed_frames < previous_frames:
+                            violation = (
+                                "独立阶段指令帧计数倒退："
+                                f"previous={previous_frames} observed={observed_frames}"
+                            )
+                        else:
+                            self._stage_heartbeat_frames = observed_frames
+                            self._stage_last_heartbeat_monotonic = time.monotonic()
+                        if violation:
+                            self._stage_violation = violation
+                    if violation:
+                        self._append_log("[阶段闭锁] " + violation)
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
                 hard_fuse_match = _HARD_FUSE_FRAME_LINE.fullmatch(line)
                 if hard_fuse_match:
                     observed_mask = int(hard_fuse_match.group(1), 16)
@@ -5147,6 +5486,62 @@ class RobotConnection:
                             channel.sendall(b"\x03")
                         except Exception:
                             pass
+                inspection_phase_match = _INSPECTION_PHASE_LINE.fullmatch(line)
+                if inspection_phase_match:
+                    observed_index = int(inspection_phase_match.group(1))
+                    observed_count = int(inspection_phase_match.group(2))
+                    observed_mask = int(inspection_phase_match.group(3), 16)
+                    violation = ""
+                    with self._lock:
+                        expected_masks = self._inspection_expected_masks
+                        expected_index = self._inspection_phase_index + 1
+                        if observed_count != len(expected_masks):
+                            violation = (
+                                "一键检测远端阶段总数不一致："
+                                f"expected={len(expected_masks)} observed={observed_count}"
+                            )
+                        elif observed_index != expected_index:
+                            violation = (
+                                "一键检测远端阶段顺序不连续："
+                                f"expected={expected_index} observed={observed_index}"
+                            )
+                        elif not 1 <= observed_index <= len(expected_masks):
+                            violation = "一键检测远端阶段编号越界"
+                        elif observed_mask != expected_masks[observed_index - 1]:
+                            violation = (
+                                f"一键检测第{observed_index}阶段掩码不一致："
+                                f"expected=0x{expected_masks[observed_index - 1]:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        else:
+                            self._inspection_phase_index = observed_index
+                        if violation:
+                            self._inspection_violation = violation
+                    if violation:
+                        self._append_log("[一键检测] " + violation + "；正在闭锁停止")
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                if line == _INSPECTION_FRAME_LINE:
+                    with self._lock:
+                        if self._inspection_expected_masks:
+                            self._inspection_frame_event.set()
+                inspection_complete_match = _INSPECTION_COMPLETE_LINE.fullmatch(line)
+                if inspection_complete_match:
+                    observed_count = int(inspection_complete_match.group(1))
+                    with self._lock:
+                        if (
+                            observed_count == len(self._inspection_expected_masks)
+                            and self._inspection_phase_index == observed_count
+                            and not self._inspection_violation
+                        ):
+                            self._inspection_complete_seen = True
+                        else:
+                            self._inspection_violation = (
+                                "一键检测完成标记与已执行阶段不一致"
+                            )
                 if _COUNTDOWN_START_LINE.search(line):
                     with self._lock:
                         self._vendor_countdown_seen = True
@@ -5219,6 +5614,7 @@ class RobotConnection:
                 self._running = False
             self._vendor_startup_event.set()
             self._stop_requested.set()
+            self._vendor_reader_done.set()
 
     def stop_vendor_motion(self, remote_dir: str, sudo_password: str) -> str:
         with self._vendor_stop_lock:
@@ -5245,7 +5641,7 @@ class RobotConnection:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 with self._lock:
-                    if not self._running:
+                    if not self._running and self._vendor_reader_done.is_set():
                         return "VENDOR_CTRL_C_ACKNOWLEDGED"
                 time.sleep(0.05)
             raise RobotError(

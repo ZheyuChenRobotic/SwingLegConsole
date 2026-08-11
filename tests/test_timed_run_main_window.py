@@ -144,10 +144,11 @@ class TimedRunMainWindowTests(unittest.TestCase):
             session.start_ns + 1_000_000_000,
         )
 
-    def test_presets_only_fill_editor_and_adopt_is_explicit(self) -> None:
+    def test_manual_editor_requires_explicit_adoption(self) -> None:
         self.assertIsNone(self.window._countdown_adopted_seconds)
         self.assertIn("当前配置：不限时", self.window.countdown_status_label.text())
-        self.window.countdown_preset_buttons[2].click()
+        self.assertEqual(self.window.countdown_preset_buttons, [])
+        self.window.countdown_hour_spin.setValue(2)
         self.assertEqual(self.window._countdown_editor_seconds(), 2 * 3600)
         self.assertIsNone(self.window._countdown_adopted_seconds)
         self.assertIn("当前测试仍使用 不限时", self.window.countdown_status_label.text())

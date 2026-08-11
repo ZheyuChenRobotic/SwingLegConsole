@@ -223,7 +223,11 @@ class RemotePathTests(unittest.TestCase):
             "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib",
             source,
         )
-        self.assertIn("_vendor_startup_event.wait(12.0)", source)
+        self.assertIn(
+            "wait_for_event(self._vendor_startup_event, 12.0)",
+            source,
+        )
+        self.assertIn("cancel_event is not None and cancel_event.is_set()", source)
         self.assertIn("源INI保持不变", source)
         self.assertIn('channel.get_pty(term="xterm"', source)
         self.assertNotIn("channel.shutdown_write()", source)

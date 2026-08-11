@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import inspect
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from controller.robot import MXX5_DEFAULT_PARAMETERS, RobotConnection
+from controller.robot import MXX5_DEFAULT_PARAMETERS, RobotConnection, RobotError
 from controller.runtime_package import (
     REMOTE_RUNTIME_DIR,
     RuntimePackageError,
@@ -29,6 +31,20 @@ class _CtrlCChannel:
         self.sent.append(data)
         # Simulate the reader acknowledging the vendor exit.
         self.robot._running = False  # type: ignore[attr-defined]
+        self.robot._vendor_reader_done.set()  # type: ignore[attr-defined]
+
+
+class _DelayedReaderChannel:
+    def __init__(self, robot: RobotConnection) -> None:
+        self.robot = robot
+        self.closed = False
+        self.ctrl_c_sent = threading.Event()
+
+    def sendall(self, data: bytes) -> None:
+        if data != b"\x03":
+            raise AssertionError(f"unexpected PTY data: {data!r}")
+        self.robot._running = False  # type: ignore[attr-defined]
+        self.ctrl_c_sent.set()
 
 
 class _Sftp:
@@ -293,6 +309,31 @@ class Runtime7Tests(unittest.TestCase):
             self.assertEqual(result, "VENDOR_CTRL_C_ACKNOWLEDGED")
             self.assertEqual(channel.sent, [b"\x03"])
 
+    def test_stop_ack_waits_until_the_owned_reader_thread_has_fully_exited(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        channel = _DelayedReaderChannel(robot)
+        robot._run_channel = channel  # type: ignore[assignment]
+        robot._running = True  # type: ignore[attr-defined]
+        robot._vendor_reader_done.clear()  # type: ignore[attr-defined]
+        result: list[str] = []
+        failure: list[BaseException] = []
+
+        def stop() -> None:
+            try:
+                result.append(robot.stop_vendor_motion("/home/user", "ignored"))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                failure.append(exc)
+
+        worker = threading.Thread(target=stop)
+        worker.start()
+        self.assertTrue(channel.ctrl_c_sent.wait(1.0))
+        self.assertTrue(worker.is_alive(), "stop returned before the reader thread was done")
+        robot._vendor_reader_done.set()  # type: ignore[attr-defined]
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failure, [])
+        self.assertEqual(result, ["VENDOR_CTRL_C_ACKNOWLEDGED"])
+
     def test_runtime7_start_does_not_block_on_an_untracked_vendor_process(self) -> None:
         source = inspect.getsource(RobotConnection.start_vendor_motion)
         self.assertNotIn("ensure_cd1_runtime_feedback(", source)
@@ -327,7 +368,11 @@ class Runtime7Tests(unittest.TestCase):
         self.assertIn("CD1_HARD_FUSE_FRAME", tap_source)
         self.assertIn("CD1_HARD_FUSE_FAIL_CLOSED", tap_source)
         self.assertIn("CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X}", start_source)
-        self.assertIn("_vendor_hard_fuse_event.wait(12.0)", start_source)
+        self.assertIn("wait_for_event(self._vendor_hard_fuse_event, 12.0)", start_source)
+        self.assertIn("CD1_STAGE_EXPECTED_MASK", start_source)
+        self.assertIn("wait_for_event(self._stage_frame_event, 12.0)", start_source)
+        self.assertIn("CD1_STAGE_FRAME", tap_source)
+        self.assertIn("CD1_STAGE_HEARTBEAT", tap_source)
 
     def test_temperature_telemetry_is_separate_from_operator_logs(self) -> None:
         robot = RobotConnection(Path("unused-known-hosts"))
@@ -395,6 +440,93 @@ class Runtime7Tests(unittest.TestCase):
         self.assertIn("CD1_HARD_FUSE_READY mask=0x0040", command)
         self.assertEqual(robot._vendor_hard_fuse_expected_mask, 0x0040)  # type: ignore[attr-defined]
         robot._running = False  # type: ignore[attr-defined]
+
+    def test_runtime7_stage_start_requires_exact_ini_mask_and_frame_contract(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        channel = Mock()
+        transport = Mock()
+        transport.is_active.return_value = True
+        transport.open_session.return_value = channel
+        client = Mock()
+        client.get_transport.return_value = transport
+        robot._client = client  # type: ignore[assignment]
+        robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+
+        class ImmediateStageThread:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                del args, kwargs
+
+            def start(self) -> None:
+                robot._vendor_test_started_seen = True  # type: ignore[attr-defined]
+                robot._vendor_startup_event.set()  # type: ignore[attr-defined]
+                robot._stage_last_heartbeat_monotonic = time.monotonic()  # type: ignore[attr-defined]
+                robot._stage_heartbeat_frames = 1  # type: ignore[attr-defined]
+                robot._stage_frame_event.set()  # type: ignore[attr-defined]
+
+        with patch("controller.robot.threading.Thread", ImmediateStageThread):
+            robot.start_vendor_motion(
+                REMOTE_RUNTIME_DIR,
+                [1],
+                "",
+                vendor_parameters={"mxx5_runtime_dir": REMOTE_RUNTIME_DIR},
+                joints=[2],
+                stage_expected_mask=0x0002,
+            )
+
+        command = channel.exec_command.call_args.args[0]
+        self.assertIn("enable_leg1_hipy 1", command)
+        self.assertIn("enable_leg1_hipx 0", command)
+        self.assertIn("CD1_STAGE_EXPECTED_MASK=0x0002", command)
+        self.assertIn(
+            "CD1_STAGE_READY mask=0x0002 mode=process_per_stage", command
+        )
+        self.assertEqual(robot._stage_expected_mask, 0x0002)  # type: ignore[attr-defined]
+        self.assertTrue(robot.stage_command_frame_seen)
+        self.assertIsNotNone(robot.stage_command_heartbeat_age)
+        robot._running = False  # type: ignore[attr-defined]
+
+    def test_runtime7_stage_mask_mismatch_fails_before_opening_transport(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+        robot._transport = Mock()  # type: ignore[method-assign]
+
+        with self.assertRaisesRegex(RobotError, "临时INI启用项不一致"):
+            robot.start_vendor_motion(
+                REMOTE_RUNTIME_DIR,
+                [1],
+                "",
+                vendor_parameters={"mxx5_runtime_dir": REMOTE_RUNTIME_DIR},
+                joints=[2],
+                stage_expected_mask=0x0004,
+            )
+
+        robot._transport.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_runtime7_reader_tracks_exact_stage_heartbeat_and_rejects_mismatch(self) -> None:
+        for observed_mask, expect_violation in ((0x0002, False), (0x0004, True)):
+            with self.subTest(observed_mask=observed_mask):
+                robot = RobotConnection(Path("unused-known-hosts"))
+                channel = Mock()
+                channel.recv_ready.side_effect = [True, False]
+                channel.recv.return_value = (
+                    f"CD1_STAGE_FRAME mask=0x{observed_mask:04X} verified=1\n"
+                    f"CD1_STAGE_HEARTBEAT mask=0x{observed_mask:04X} "
+                    "frames=7 monotonic_ns=123\n"
+                ).encode("ascii")
+                channel.recv_stderr_ready.return_value = False
+                channel.exit_status_ready.return_value = True
+                channel.recv_exit_status.return_value = 0
+                robot._stage_expected_mask = 0x0002  # type: ignore[attr-defined]
+                robot._running = True  # type: ignore[attr-defined]
+                robot._run_channel = channel  # type: ignore[assignment]
+
+                robot._read_vendor_output(channel)  # type: ignore[attr-defined]
+
+                self.assertEqual(bool(robot.stage_violation), expect_violation)
+                if expect_violation:
+                    channel.sendall.assert_called_with(b"\x03")
+                else:
+                    self.assertEqual(robot._stage_heartbeat_frames, 7)  # type: ignore[attr-defined]
 
     def test_directory_sync_stages_hashes_and_sets_safe_modes(self) -> None:
         package = inspect_runtime_package(PACKAGE_DIR)

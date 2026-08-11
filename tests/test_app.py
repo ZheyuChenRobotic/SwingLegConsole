@@ -41,8 +41,8 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertIn("build_release.ps1", wrapper)
         self.assertIn("check_release_signing.ps1", wrapper)
         self.assertIn("CD1_SwingLegConsole_20260807", build_script)
-        self.assertIn("CD1_SwingLegConsole_20260807_v1.5", build_script)
-        self.assertIn('$appVersion = "1.5"', build_script)
+        self.assertIn("CD1_SwingLegConsole_20260807_v1.5.1", build_script)
+        self.assertIn('$appVersion = "1.5.1"', build_script)
         self.assertIn("--onefile", build_script)
         self.assertIn("--noupx", build_script)
         self.assertIn("--version-file", build_script)
@@ -68,20 +68,20 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertIn("HasPrivateKey", preflight_script)
         self.assertIn("LocalChainValid", preflight_script)
         self.assertIn("Get-AuthenticodeSignature", preflight_script)
-        self.assertIn("CD1_SwingLegConsole_20260807_v1.5.exe", preflight_script)
+        self.assertIn("CD1_SwingLegConsole_20260807_v1.5.1.exe", preflight_script)
 
         version_resource = (
             Path(__file__).resolve().parents[1]
             / "resources"
             / "windows_version_info.txt"
         ).read_text(encoding="utf-8")
-        self.assertIn("filevers=(1, 4, 2, 0)", version_resource)
-        self.assertIn("FileVersion', u'1.5.0.0'", version_resource)
+        self.assertIn("filevers=(1, 5, 1, 0)", version_resource)
+        self.assertIn("FileVersion', u'1.5.1.0'", version_resource)
         self.assertIn(
-            "OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.exe'",
+            "OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.1.exe'",
             version_resource,
         )
-        self.assertIn("ProductVersion', u'1.5'", version_resource)
+        self.assertIn("ProductVersion', u'1.5.1'", version_resource)
 
     def test_frozen_app_finds_only_embedded_upload_inputs(self) -> None:
         project_root = Path(__file__).resolve().parents[1]

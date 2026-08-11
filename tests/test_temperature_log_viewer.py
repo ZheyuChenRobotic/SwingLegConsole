@@ -20,7 +20,9 @@ from tests.test_joint_feedback import cdr_payload
 from ui.temperature_log_viewer import (
     TemperatureLogViewerDialog,
     TemperatureManualDialog,
+    default_report_dialog_factory,
 )
+from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
 
 
 class TemperatureLogViewerTests(unittest.TestCase):
@@ -193,6 +195,59 @@ class TemperatureLogViewerTests(unittest.TestCase):
         self.assertIn("完整 JSON/TXT 报告尚未生成", dialog.run_preview.toPlainText())
         self.assertFalse(dialog.run_open_button.isEnabled())
         dialog.close()
+
+    def test_quick_and_complete_reports_reopen_with_excel_as_preferred_artifact(self) -> None:
+        report_directory = self.log_dir / "run_reports"
+        report_directory.mkdir()
+        stem = "quick-20260810-123000-123456"
+        excel_path = report_directory / f"{stem}.xlsx"
+        json_path = report_directory / f"{stem}.json"
+        excel_path.write_bytes(b"offline-xlsx-placeholder")
+        report = {
+            "format": "CD1_ONE_CLICK_INSPECTION_REPORT_V1",
+            "run_id": stem,
+            "test_name": "快速检测（约5分钟）",
+            "result": "warning",
+            "started_at": "2026-08-10T12:30:00+08:00",
+            "planned_seconds": 300,
+            "actual_seconds": 300.1,
+            "stop_reason": "inspection_complete",
+            "joint_stats": [{"axis": f"L{leg}J{joint}"} for leg in range(1, 5) for joint in range(1, 5)],
+            "stages": [],
+            "events": [],
+            "excel_path": str(excel_path),
+        }
+        json_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+
+        opened: list[dict[str, object]] = []
+
+        class StubDialog(QDialog):
+            def __init__(self, raw_report, parent=None) -> None:
+                super().__init__(parent)
+                opened.append(dict(raw_report))
+
+            def exec_(self) -> int:
+                return 0
+
+        dialog = TemperatureLogViewerDialog(
+            self.log_dir,
+            report_dialog_factory=StubDialog,
+        )
+        self.app.processEvents()
+        self.assertEqual(dialog.run_table.rowCount(), 1)
+        self.assertEqual(dialog.run_table.item(0, 1).text(), "预警")
+        self.assertEqual(dialog.run_table.item(0, 3).text(), "16")
+        self.assertEqual(dialog.run_table.item(0, 4).text(), "一键流程完成")
+        QApplication.clipboard().clear()
+        dialog._copy_selected_run_path()
+        self.assertEqual(QApplication.clipboard().text(), str(excel_path))
+        dialog.run_open_button.click()
+        self.assertEqual(opened[0]["run_id"], stem)
+        dialog.close()
+
+        default_dialog = default_report_dialog_factory(report)
+        self.assertIsInstance(default_dialog, OneClickInspectionReportDialog)
+        default_dialog.close()
 
     def test_manual_explains_frequency_curves_threshold_and_missing_data(self) -> None:
         manual = TemperatureManualDialog(65.0)

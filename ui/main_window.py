@@ -107,8 +107,19 @@ from controller.temperature_session_log import (
 from controller.precision_timer import AbsoluteDeadlineTimer, DeadlineSnapshot
 from controller.timed_run_power import TimedRunAwakeGuard, TimedRunPowerError
 from controller.timed_run_stability import TimedRunStabilitySession
+from controller.quick_check import (
+    COMPLETE_CHECK_PHASES,
+    QUICK_CHECK_PHASES,
+    OneClickInspectionSession,
+    QuickCheckPhase,
+)
+from controller.inspection_sequence import (
+    InspectionSequenceResult,
+    InspectionSequenceSupervisor,
+)
 from ui.temperature_log_viewer import TemperatureLogViewerDialog
 from ui.timed_run_report_dialog import TimedRunReportDialog
+from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
 from ui.folder_picker import choose_folder
 
 # Retain the historical test/injection name while the implementation now
@@ -124,6 +135,10 @@ TEMPERATURE_MONITORING_ENABLED = True
 TEMPERATURE_ALARM_THRESHOLD_SETTING = "temperature_alarm/threshold_celsius"
 TEMPERATURE_ALARM_AUTO_STOP_SETTING = "temperature_alarm/auto_stop"
 TEMPERATURE_ALARM_DEFAULT_CELSIUS = 65.0
+INSPECTION_PHASE_LOG_RE = re.compile(
+    r"(?:\[stderr\]\s*)?CD1_INSPECTION_PHASE index=(\d+) count=(\d+) "
+    r"mask=0x([0-9A-Fa-f]{4}) elapsed_ns=(\d+)"
+)
 TEMPERATURE_ALARM_MINIMUM_CELSIUS = 50.0
 TEMPERATURE_ALARM_MAXIMUM_CELSIUS = 120.0
 # This is an independent, non-configurable safety ceiling.  It applies to
@@ -1095,6 +1110,25 @@ class MainWindow(QMainWindow):
         self._timed_run_feedback_next_due_ns: int | None = None
         self._timed_run_last_feedback_identity: tuple[Any, ...] | None = None
         self._timed_run_metadata: dict[str, Any] = {}
+        self._inspection_active = False
+        self._inspection_mode = ""
+        self._inspection_phases: tuple[QuickCheckPhase, ...] = ()
+        self._inspection_session: OneClickInspectionSession | None = None
+        self._inspection_sequence: InspectionSequenceSupervisor | None = None
+        self._inspection_temperature_log: TemperatureSessionLog | None = None
+        self._inspection_feedback_next_due_ns: int | None = None
+        self._inspection_last_feedback_identity: tuple[Any, ...] | None = None
+        self._inspection_last_remote_phase_index = 0
+        self._inspection_previous_robot_running = False
+        self._inspection_generation = 0
+        self._inspection_cancel_event = threading.Event()
+        self._inspection_cancel_reason = ""
+        self._inspection_launch_in_progress = False
+        self._inspection_waiting_for_connection = False
+        self._inspection_warmup_deadline_monotonic = 0.0
+        self._inspection_report: dict[str, Any] | None = None
+        self._inspection_stop_requested_ns: int | None = None
+        self._inspection_high_temperature_recorded = False
         self._updating_motion_selection = False
         self._fixture_selection_signature: (
             tuple[tuple[int, ...], tuple[int, ...]] | None
@@ -1849,27 +1883,13 @@ class MainWindow(QMainWindow):
     def _build_control_card(self) -> QFrame:
         card, layout = self._card("03  运行测试")
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(8)
+        # The manual countdown editor remains available for ordinary tests.
+        # The old 30 min / 1 h / 2 h / 4 h quick buttons consumed a complete
+        # row while duplicating the editor, so they are deliberately removed.
+        # Keep the empty list for the shared enable-state code and backwards
+        # compatible settings/tests; no hidden clickable duration controls
+        # remain in this card.
         self.countdown_preset_buttons: list[QPushButton] = []
-        for label, seconds in (
-            ("30分钟", 30 * 60),
-            ("1小时", 60 * 60),
-            ("2小时", 2 * 60 * 60),
-            ("4小时", 4 * 60 * 60),
-        ):
-            button = QPushButton(label)
-            button.setToolTip(
-                "填写倒计时；点击下方“采用修改”后将用于后续每次测试"
-            )
-            button.clicked.connect(
-                lambda _checked=False, value=seconds: self._set_countdown_preset(
-                    value
-                )
-            )
-            preset_row.addWidget(button, 1)
-            self.countdown_preset_buttons.append(button)
-        layout.addLayout(preset_row)
 
         countdown_row = QHBoxLayout()
         countdown_row.setSpacing(6)
@@ -1899,6 +1919,31 @@ class MainWindow(QMainWindow):
         countdown_row.addWidget(self.countdown_adopt_button)
         countdown_row.addStretch(1)
         layout.addLayout(countdown_row)
+
+        inspection_row = QHBoxLayout()
+        inspection_row.setSpacing(8)
+        inspection_label = QLabel("自动检测")
+        inspection_label.setProperty("muted", True)
+        inspection_row.addWidget(inspection_label)
+        self.quick_inspection_button = QPushButton("快速检测（约5分钟）")
+        self.quick_inspection_button.setProperty("role", "primary")
+        self.quick_inspection_button.setToolTip(
+            "一键自动连接；自动连接成功后预热反馈10秒；随后连续执行21项/300秒并生成总报告"
+        )
+        self.quick_inspection_button.clicked.connect(
+            lambda: self._start_one_click_inspection("quick")
+        )
+        inspection_row.addWidget(self.quick_inspection_button, 1)
+        self.complete_inspection_button = QPushButton("一键检测（约1小时）")
+        self.complete_inspection_button.setProperty("role", "primary")
+        self.complete_inspection_button.setToolTip(
+            "一键自动连接；自动连接成功后预热反馈10秒；随后连续执行49项/3120秒并生成总报告"
+        )
+        self.complete_inspection_button.clicked.connect(
+            lambda: self._start_one_click_inspection("complete")
+        )
+        inspection_row.addWidget(self.complete_inspection_button, 1)
+        layout.addLayout(inspection_row)
         self.countdown_status_label = QLabel(
             "当前配置：不限时 · 启动后持续运行至人工停止或安全中断"
         )
@@ -2630,6 +2675,7 @@ class MainWindow(QMainWindow):
     def _record_timed_run_feedback(
         self, snapshot: TrackedJointFeedbackSnapshot
     ) -> None:
+        self._record_inspection_feedback(snapshot)
         session = self._timed_run_session
         if not self._timed_run_active or session is None or session.finalized:
             return
@@ -2709,6 +2755,229 @@ class MainWindow(QMainWindow):
                 "运行报告",
                 f"增量温度/角度统计写入失败：{exc}",
             )
+
+    def _record_inspection_feedback(
+        self,
+        snapshot: TrackedJointFeedbackSnapshot,
+    ) -> None:
+        session = self._inspection_session
+        if not self._inspection_active or session is None or session.finalized:
+            return
+        dedicated_log = self._inspection_temperature_log
+        if dedicated_log is not None:
+            try:
+                dedicated_log.record_if_due(snapshot)
+            except (OSError, ValueError) as exc:
+                try:
+                    session.record_event(
+                        "temperature_log_error",
+                        severity="error",
+                        message=f"一键检测2秒温度/角度日志写入失败：{exc}",
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                try:
+                    dedicated_log.close("write_error")
+                except OSError:
+                    pass
+                self._inspection_temperature_log = None
+
+        if session.active_phase_index is None:
+            return
+        identity = (
+            snapshot.source_timestamp_ns,
+            snapshot.source_frame_id,
+            snapshot.captured_at.isoformat(),
+        )
+        if identity == self._inspection_last_feedback_identity:
+            return
+        now_ns = time.monotonic_ns()
+        phase_deadline_ns = session.active_phase_deadline_ns
+        if phase_deadline_ns is not None and now_ns >= phase_deadline_ns:
+            return
+        next_due = self._inspection_feedback_next_due_ns
+        if next_due is None:
+            next_due = now_ns
+        if now_ns < next_due:
+            return
+        one_second_ns = 1_000_000_000
+        grace_ns = 500_000_000
+        try:
+            while (
+                next_due + grace_ns < now_ns
+                and (phase_deadline_ns is None or next_due < phase_deadline_ns)
+            ):
+                session.record_feedback_missing(
+                    "被动温度/角度固定1Hz记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += one_second_ns
+            samples = {
+                f"L{leg}J{joint}": {
+                    "angle_deg": math.degrees(tracked.raw.position_rad),
+                    "motor_celsius": tracked.raw.motor_celsius,
+                    "driver_celsius": tracked.raw.driver_celsius,
+                }
+                for (leg, joint), tracked in snapshot.joints.items()
+            }
+            session.record_feedback(samples, captured_ns=now_ns)
+            self._inspection_last_feedback_identity = identity
+            self._inspection_feedback_next_due_ns = next_due + one_second_ns
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            self._append_local_log("一键检测报告", f"反馈统计写入失败：{exc}")
+
+    def _record_inspection_missing_if_due(self) -> None:
+        session = self._inspection_session
+        next_due = self._inspection_feedback_next_due_ns
+        if (
+            not self._inspection_active
+            or session is None
+            or session.finalized
+            or session.active_phase_index is None
+            or next_due is None
+        ):
+            return
+        now_ns = time.monotonic_ns()
+        phase_deadline_ns = session.active_phase_deadline_ns
+        effective_now_ns = (
+            now_ns if phase_deadline_ns is None else min(now_ns, phase_deadline_ns)
+        )
+        one_second_ns = 1_000_000_000
+        grace_ns = 500_000_000
+        try:
+            while (
+                next_due + grace_ns < effective_now_ns
+                and (phase_deadline_ns is None or next_due < phase_deadline_ns)
+            ):
+                session.record_feedback_missing(
+                    "被动温度/角度固定1Hz记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += one_second_ns
+            self._inspection_feedback_next_due_ns = next_due
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._append_local_log("一键检测报告", f"反馈缺失记录失败：{exc}")
+
+    def _flush_inspection_feedback_slots(self, *, ended_ns: int) -> None:
+        session = self._inspection_session
+        next_due = self._inspection_feedback_next_due_ns
+        if session is None or session.finalized or next_due is None:
+            return
+        phase_deadline_ns = session.active_phase_deadline_ns
+        limit_ns = ended_ns if phase_deadline_ns is None else min(ended_ns, phase_deadline_ns)
+        try:
+            while next_due < limit_ns:
+                session.record_feedback_missing(
+                    "结束前固定1Hz记录点缺失",
+                    captured_ns=next_due,
+                )
+                next_due += 1_000_000_000
+            self._inspection_feedback_next_due_ns = next_due
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._append_local_log("一键检测报告", f"最终反馈槽补齐失败：{exc}")
+
+    def _finish_inspection_reporting(
+        self,
+        stop_reason: str,
+        *,
+        stop_confirmed: bool,
+    ) -> dict[str, Any] | None:
+        session = self._inspection_session
+        if session is None:
+            return None
+        ended_ns = time.monotonic_ns()
+        dedicated_log = self._inspection_temperature_log
+        temperature_path = dedicated_log.path if dedicated_log is not None else None
+        if dedicated_log is not None:
+            try:
+                dedicated_log.close(stop_reason)
+            except OSError as exc:
+                try:
+                    session.record_event(
+                        "temperature_log_error",
+                        severity="error",
+                        message=f"一键检测温度/角度日志收尾失败：{exc}",
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        self._flush_inspection_feedback_slots(ended_ns=ended_ns)
+        if self._inspection_stop_requested_ns is not None and not session.finalized:
+            try:
+                session.record_event(
+                    "control_process_stop_confirmation",
+                    severity="info" if stop_confirmed else "error",
+                    message=(
+                        "控制进程停止已确认；未验证机械关节停稳"
+                        if stop_confirmed
+                        else "控制进程停止未确认；未验证机械关节停稳"
+                    ),
+                    data={
+                        "ctrl_c_to_process_response_seconds": max(
+                            0.0,
+                            (ended_ns - self._inspection_stop_requested_ns)
+                            / 1_000_000_000.0,
+                        )
+                    },
+                    captured_ns=ended_ns,
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
+        report: dict[str, Any] | None = None
+        try:
+            materialization_error: Exception | None = None
+            for attempt in range(2):
+                try:
+                    report = dict(
+                        session.finalize(
+                            stop_reason=stop_reason,
+                            stop_confirmed=stop_confirmed,
+                            ended_ns=ended_ns,
+                            temperature_log_path=temperature_path,
+                            motion_log_path=self._motion_log_path,
+                        )
+                    )
+                    break
+                except (OSError, RuntimeError, ValueError) as exc:
+                    materialization_error = exc
+                    if attempt == 0:
+                        self._append_local_log(
+                            "一键检测报告",
+                            f"Excel/JSON报告物化首次失败，正在补写：{exc}",
+                        )
+            if report is None:
+                assert materialization_error is not None
+                raise materialization_error
+            self._inspection_report = report
+            self._append_local_log(
+                "一键检测报告",
+                f"{report.get('test_name')}结果={report.get('result')}；"
+                f"Excel={report.get('excel_path')}；JSON={report.get('json_path')}",
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._append_local_log("一键检测报告", f"报告收尾失败：{exc}")
+        try:
+            self._timed_run_awake_guard.release()
+        except TimedRunPowerError as exc:
+            self._append_local_log("一键检测", f"Windows防休眠状态恢复失败：{exc}")
+        display_name = self._inspection_display_name()
+        self._inspection_cancel_event.set()
+        self._inspection_launch_in_progress = False
+        self._inspection_active = False
+        self._inspection_session = None
+        self._inspection_sequence = None
+        self._inspection_temperature_log = None
+        self._inspection_feedback_next_due_ns = None
+        self._inspection_last_feedback_identity = None
+        self._inspection_previous_robot_running = False
+        self._inspection_waiting_for_connection = False
+        self._inspection_stop_requested_ns = None
+        self._inspection_high_temperature_recorded = False
+        self._inspection_phases = ()
+        self._inspection_generation += 1
+        self.countdown_status_label.setText(f"{display_name}已结束 · 下次仍可一键启动")
+        self.countdown_status_label.setStyleSheet("color: #7F90A9; font-weight: 600;")
+        self._update_controls()
+        return report
 
     def _record_timed_run_missing_if_due(self) -> None:
         session = self._timed_run_session
@@ -2827,7 +3096,10 @@ class MainWindow(QMainWindow):
             if math.isclose(observed_value, maximum, abs_tol=0.01):
                 axis_code = f"L{leg}J{joint}"
                 display_name = axis_display_name(leg, joint)
-        self._request_test_stop("high_temperature", disconnect_after=True)
+        if not self._cancel_active_inspection_sequence(
+            "high_temperature", disconnect_after=True
+        ):
+            self._request_test_stop("high_temperature", disconnect_after=True)
         if session is not None and not session.finalized:
             self._record_timed_run_event(
                 "high_temperature",
@@ -2874,17 +3146,65 @@ class MainWindow(QMainWindow):
         hottest_observation: tuple[tuple[int, int], str, float] | None = None,
     ) -> None:
         if hot_readings:
+            detail = "；".join(hot_readings)
             newly_active = not self._temperature_alarm_active
             self._temperature_alarm_active = True
             self._temperature_alarm_max_celsius = max(observed_temperatures)
             if newly_active:
                 self._temperature_alarm_stop_requested = False
-                detail = "；".join(hot_readings)
                 self._append_local_log(
                     "高温保护",
                     f"达到 {self.temperature_warning_celsius:.0f}°C 报警阈值：{detail}",
                 )
             self._refresh_temperature_alarm_button()
+            inspection_session = self._inspection_session
+            if (
+                self._inspection_active
+                and inspection_session is not None
+                and not inspection_session.finalized
+                and not self._inspection_high_temperature_recorded
+            ):
+                try:
+                    hottest_axis = None
+                    if hottest_observation is not None:
+                        (hot_leg, hot_joint), _sensor, hot_value = hottest_observation
+                        if math.isclose(
+                            hot_value,
+                            max(observed_temperatures),
+                            abs_tol=0.01,
+                        ):
+                            hottest_axis = f"L{hot_leg}J{hot_joint}"
+                    inspection_session.mark_high_temperature(
+                        maximum_celsius=max(observed_temperatures),
+                        configured_limit_celsius=self.temperature_warning_celsius,
+                        detail=(
+                            f"达到用户设置的预警阈值"
+                            f"{self.temperature_warning_celsius:.0f}°C：{detail}"
+                        ),
+                        axis=hottest_axis,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    # Report I/O must never suppress the actual safety stop.
+                    self._append_local_log(
+                        "一键检测报告",
+                        f"高温事件写入报告失败，但仍立即停止：{exc}",
+                    )
+                self._inspection_high_temperature_recorded = True
+                if self._cancel_active_inspection_sequence("high_temperature"):
+                    self._temperature_alarm_stop_requested = True
+                elif self.robot.running and not self._stop_in_progress:
+                    self._temperature_alarm_stop_requested = True
+                    self._request_test_stop("high_temperature")
+                elif not self.robot.running:
+                    generation = self._inspection_generation
+                    QTimer.singleShot(
+                        0,
+                        lambda: self._inspection_prestart_failed(
+                            generation,
+                            "high_temperature",
+                            RobotError("预热期间达到高温阈值，未发送运动指令"),
+                        ),
+                    )
             session = self._timed_run_session
             if (
                 self._timed_run_active
@@ -3368,6 +3688,9 @@ class MainWindow(QMainWindow):
         self,
         accept_host_key: bool,
         accept_companion_host_key: bool = False,
+        *,
+        on_connected: Callable[[], None] | None = None,
+        on_failed: Callable[[Exception], None] | None = None,
     ) -> None:
         if (
             not self._temperature_log_directory_ready
@@ -3378,6 +3701,8 @@ class MainWindow(QMainWindow):
                 "需要日志目录",
                 "未选择可写日志目录，本次不会连接设备。",
             )
+            if on_failed is not None:
+                on_failed(RobotError("未选择可写日志目录"))
             return
         # A hard-fuse list is scoped to one transport session and must never
         # cross even a retry/reconnect boundary.
@@ -3468,8 +3793,12 @@ class MainWindow(QMainWindow):
                 if not self._begin_temperature_session_log(
                     str(result["identity_host"])
                 ):
+                    if on_failed is not None:
+                        on_failed(RobotError("温度与角度日志无法启动"))
                     return
                 self._start_temperature_monitor()
+                if on_connected is not None:
+                    QTimer.singleShot(0, on_connected)
                 return
             self.preflight_ok = False
             self.deployed = result.get("controller_ready") == "1"
@@ -3531,8 +3860,12 @@ class MainWindow(QMainWindow):
                 )
             self._update_controls()
             if not self._begin_temperature_session_log(profile.identity_host):
+                if on_failed is not None:
+                    on_failed(RobotError("温度与角度日志无法启动"))
                 return
             self._start_temperature_monitor()
+            if on_connected is not None:
+                QTimer.singleShot(0, on_connected)
 
         def failed(exc: Exception) -> None:
             if isinstance(exc, HostKeyConfirmationRequired):
@@ -3549,6 +3882,8 @@ class MainWindow(QMainWindow):
                     self._connect_robot(
                         accept_host_key=not companion_confirmation,
                         accept_companion_host_key=companion_confirmation,
+                        on_connected=on_connected,
+                        on_failed=on_failed,
                     )
                 else:
                     self._end_temperature_session_log("host_key_rejected")
@@ -3557,6 +3892,8 @@ class MainWindow(QMainWindow):
                     self.compatibility_profile = None
                     self.deployed = False
                     self._update_controls()
+                    if on_failed is not None:
+                        on_failed(RobotError("用户未确认SSH主机密钥"))
                 return
             self._stop_temperature_monitor(silent=True)
             self._end_temperature_session_log("connection_failed")
@@ -3565,6 +3902,8 @@ class MainWindow(QMainWindow):
             self.compatibility_profile = None
             self.deployed = False
             self._show_error(exc)
+            if on_failed is not None:
+                on_failed(exc)
 
         self._run_task(
             "正在连接并按需准备ECAN、校验/home/user/7…",
@@ -3728,6 +4067,503 @@ class MainWindow(QMainWindow):
             deploy_packages,
             deployed_packages,
         )
+
+    def _start_one_click_inspection(self, mode: str) -> None:
+        """Start a quick/complete inspection without consuming editor state."""
+
+        normalized_mode = str(mode).strip().lower()
+        if normalized_mode not in {"quick", "complete"}:
+            raise ValueError(f"unknown inspection mode: {mode}")
+        if (
+            self._inspection_active
+            or self._timed_run_active
+            or self.robot.running
+            or self._stop_in_progress
+        ):
+            QMessageBox.warning(self, "检测入口被占用", "当前已有连接、检测或停止流程正在执行。")
+            return
+        if (
+            not self._temperature_log_directory_ready
+            and not self._choose_temperature_log_directory()
+        ):
+            QMessageBox.warning(self, "需要日志目录", "未选择可写日志目录，无法开始一键检测。")
+            return
+
+        phases = QUICK_CHECK_PHASES if normalized_mode == "quick" else COMPLETE_CHECK_PHASES
+        display_name = "快速检测（约5分钟）" if normalized_mode == "quick" else "一键检测（约1小时）"
+        report_directory = self.temperature_log_dir / "run_reports"
+        run_id = f"{normalized_mode}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+        try:
+            session = OneClickInspectionSession(
+                report_directory,
+                hard_fused_axes=tuple(sorted(self._hard_fused_joints)),
+                run_id=run_id,
+                phases=phases,
+                test_mode=normalized_mode,
+                test_name=display_name,
+                metadata={
+                    "robot_host": self.host_edit.text().strip(),
+                    "temperature_warning_celsius": self.temperature_warning_celsius,
+                    "parameters": self._parameters(),
+                    "feedback_interval_seconds": 1.0,
+                    "chart_log_interval_seconds": TEMPERATURE_LOG_INTERVAL_SECONDS,
+                },
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._show_error(exc)
+            return
+
+        self._inspection_active = True
+        self._inspection_mode = normalized_mode
+        self._inspection_phases = phases
+        self._inspection_session = session
+        self._inspection_sequence = None
+        self._inspection_temperature_log = None
+        self._inspection_feedback_next_due_ns = None
+        self._inspection_last_feedback_identity = None
+        self._inspection_last_remote_phase_index = 0
+        self._inspection_previous_robot_running = False
+        self._inspection_stop_requested_ns = None
+        self._inspection_high_temperature_recorded = False
+        self._inspection_cancel_event.clear()
+        self._inspection_cancel_reason = ""
+        self._inspection_launch_in_progress = False
+        self._timed_run_stop_reason = ""
+        self._timed_run_disconnect_after_stop = False
+        self._inspection_generation += 1
+        generation = self._inspection_generation
+        self._inspection_waiting_for_connection = not self.robot.connected
+        self.countdown_status_label.setText(f"{display_name} · 正在准备一键流程……")
+        self.countdown_status_label.setStyleSheet("color: #2DD4BF; font-weight: 700;")
+        self._append_local_log(
+            "一键检测",
+            f"{display_name}已请求：{len(phases)}项，计划运动{sum(item.duration_seconds for item in phases)}秒；"
+            "不读取或修改当前腿/关节选择和倒计时配置。",
+        )
+        self._update_controls()
+
+        if self.robot.connected:
+            if not self._temperature_monitor_enabled:
+                self._start_temperature_monitor()
+            fresh_feedback = (
+                self._temperature_last_sample_monotonic > 0.0
+                and time.monotonic() - self._temperature_last_sample_monotonic <= 3.0
+            )
+            if fresh_feedback:
+                self._launch_one_click_inspection(generation)
+            else:
+                self._begin_inspection_warmup(generation, automatic_connection=False)
+            return
+
+        self._connect_robot(
+            False,
+            on_connected=lambda: self._inspection_auto_connected(generation),
+            on_failed=lambda exc: self._inspection_prestart_failed(
+                generation, "connection_failed", exc
+            ),
+        )
+
+    def _inspection_auto_connected(self, generation: int) -> None:
+        """Start feedback capture before the required post-connect warm-up.
+
+        ``_connect_robot`` normally starts the monitor itself, but the
+        inspection path owns this explicit guarantee rather than depending on
+        a connection callback implementation detail. Temperature and angle
+        values share the same feedback source, so this activates both at the
+        first possible UI-thread point after connection and before any of the
+        ten passive warm-up seconds are counted.
+        """
+
+        if generation != self._inspection_generation or not self._inspection_active:
+            return
+        if not self._temperature_monitor_enabled:
+            self._start_temperature_monitor()
+        self._begin_inspection_warmup(generation, automatic_connection=True)
+
+    def _begin_inspection_warmup(
+        self,
+        generation: int,
+        *,
+        automatic_connection: bool,
+    ) -> None:
+        if generation != self._inspection_generation or not self._inspection_active:
+            return
+        self._inspection_waiting_for_connection = False
+        # A one-click automatic connection always receives the requested full
+        # ten-second passive feedback warm-up.  An already-connected session
+        # enters this path only when its feedback is stale/missing and gets the
+        # same conservative interval.
+        self._inspection_warmup_deadline_monotonic = time.monotonic() + 10.0
+        origin = "自动连接成功" if automatic_connection else "反馈尚未稳定"
+        self._append_local_log("一键检测", f"{origin}；被动等待10秒以启动温度/角度采集。")
+        self._inspection_warmup_tick(generation)
+
+    def _inspection_warmup_tick(self, generation: int) -> None:
+        if generation != self._inspection_generation or not self._inspection_active:
+            return
+        if not self.robot.connected:
+            self._inspection_prestart_failed(
+                generation,
+                "connection_lost_during_warmup",
+                RobotError("10秒预热期间SSH连接已断开"),
+            )
+            return
+        remaining = max(0.0, self._inspection_warmup_deadline_monotonic - time.monotonic())
+        if remaining > 0.0:
+            self.countdown_status_label.setText(
+                f"{self._inspection_display_name()} · 连接后温度/角度预热 {math.ceil(remaining)}秒"
+            )
+            QTimer.singleShot(250, lambda: self._inspection_warmup_tick(generation))
+            return
+        feedback_age = time.monotonic() - self._temperature_last_sample_monotonic
+        if self._temperature_last_sample_monotonic <= 0.0 or feedback_age > 3.0:
+            self._inspection_prestart_failed(
+                generation,
+                "feedback_unavailable",
+                RobotError("连接后等待10秒仍未获得完整16关节温度/角度反馈，未发送运动指令"),
+            )
+            return
+        self._launch_one_click_inspection(generation)
+
+    def _launch_one_click_inspection(self, generation: int) -> None:
+        if generation != self._inspection_generation or not self._inspection_active:
+            return
+        session = self._inspection_session
+        if session is None or session.finalized:
+            return
+        if not self.robot.connected:
+            self._inspection_prestart_failed(
+                generation, "connection_failed", RobotError("启动前SSH连接已断开")
+            )
+            return
+
+        report_directory = self.temperature_log_dir / "run_reports"
+        dedicated_log = TemperatureSessionLog(
+            report_directory,
+            log_interval_seconds=TEMPERATURE_LOG_INTERVAL_SECONDS,
+        )
+        try:
+            inspection_temperature_path = dedicated_log.start(
+                self.robot.host_label or self.host_edit.text().strip()
+            )
+            session.record_event(
+                "temperature_log_started",
+                severity="info",
+                message="一键检测2秒温度/角度曲线日志已启动",
+                data={"path": str(inspection_temperature_path)},
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            try:
+                dedicated_log.close("temperature_log_error")
+            except OSError:
+                pass
+            try:
+                session.record_event(
+                    "temperature_log_error",
+                    severity="error",
+                    message=f"一键检测2秒温度/角度日志创建失败：{exc}",
+                )
+            except (OSError, RuntimeError, ValueError):
+                self._append_local_log(
+                    "一键检测报告",
+                    f"温度日志与事件日志均无法写入：{exc}",
+                )
+            # The dedicated two-second log is the source for the required
+            # temperature and angle worksheets.  Do not run motion when that
+            # audit trail cannot be created: fail closed before the local
+            # motion log, runtime upload, or remote start path is entered.
+            self._inspection_temperature_log = None
+            self._inspection_prestart_failed(
+                generation,
+                "temperature_log_error",
+                RobotError(f"一键检测温度/角度日志无法启动，未发送运动指令：{exc}"),
+            )
+            return
+        self._inspection_temperature_log = dedicated_log
+        params = self._parameters()
+        hard_fused_joints = tuple(sorted(self._hard_fused_joints))
+        remote_dir = self.remote_dir_edit.text()
+        sudo_password = self.sudo_edit.text()
+        try:
+            self._begin_local_motion_log(
+                [1, 2, 3, 4],
+                [1, 2, 3, 4],
+                params,
+                hard_fused_joints=hard_fused_joints,
+            )
+            self._timed_run_awake_guard.acquire()
+        except (OSError, TimedRunPowerError) as exc:
+            self._inspection_prestart_failed(generation, "local_setup_failed", exc)
+            return
+
+        self.countdown_status_label.setText(
+            f"{self._inspection_display_name()} · 正在准备逐阶段独立控制进程……"
+        )
+
+        def prepare() -> None:
+            if self._inspection_cancel_event.is_set():
+                raise RobotError("一键检测已取消，未发送运动指令")
+            if self.runtime_package is None:
+                raise RobotError(self.runtime_package_error or "CD1/7运行包不可用")
+            self.robot.ensure_runtime_directory_uploaded(
+                self.runtime_package.directory,
+                REMOTE_RUNTIME_DIR,
+            )
+            if self._inspection_cancel_event.is_set():
+                raise RobotError("一键检测在运行包准备期间被取消，未发送运动指令")
+            self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
+            if self._inspection_cancel_event.is_set():
+                raise RobotError("一键检测在安全层准备期间被取消，未发送运动指令")
+
+        def start_stage(
+            phase: QuickCheckPhase,
+            effective_axes: tuple[str, ...],
+            expected_mask: int,
+            cancel_event: threading.Event,
+        ) -> None:
+            legs = sorted({int(axis[1]) for axis in effective_axes})
+            joints = sorted({int(axis[3]) for axis in effective_axes})
+            self.robot.start_vendor_motion(
+                remote_dir,
+                legs,
+                sudo_password,
+                motion_seconds=float(phase.duration_seconds),
+                vendor_parameters=params,
+                joints=joints,
+                hard_fused_joints=hard_fused_joints,
+                stage_expected_mask=expected_mask,
+                cancel_event=cancel_event,
+            )
+
+        supervisor = InspectionSequenceSupervisor(
+            self._inspection_phases,
+            hard_fused_axes=tuple(
+                f"L{leg}J{joint}" for leg, joint in hard_fused_joints
+            ),
+            prepare=prepare,
+            start_stage=start_stage,
+            stop_stage=lambda: self.robot.stop_vendor_motion(
+                remote_dir, sudo_password
+            ),
+            is_running=lambda: self.robot.factory_segment_active,
+            is_connected=lambda: self.robot.connected,
+            command_heartbeat_age=lambda: self.robot.stage_command_heartbeat_age,
+            cancel_event=self._inspection_cancel_event,
+            cancel_reason=lambda: self._inspection_cancel_reason or "manual_stop",
+        )
+        self._inspection_sequence = supervisor
+
+        def completed(result: InspectionSequenceResult) -> None:
+            self._inspection_launch_in_progress = False
+            if generation != self._inspection_generation or not self._inspection_active:
+                return
+            self._drain_inspection_sequence_events()
+            self.deployed = True
+            self._append_local_log(
+                "一键检测",
+                f"逐阶段独立进程序列结束：完成记录{result.completed_phases}/"
+                f"{result.phase_count}，停止原因={result.stop_reason}，"
+                f"控制进程停止确认={result.stop_confirmed}。",
+            )
+            self._maintain_temperature_feedback_source("rtps")
+            report = self._finish_inspection_reporting(
+                result.stop_reason,
+                stop_confirmed=result.stop_confirmed,
+            )
+            if self._timed_run_disconnect_after_stop and self.robot.connected:
+                self._disconnect_robot()
+            self._show_inspection_report(report)
+
+        def failed(exc: Exception) -> None:
+            self._inspection_launch_in_progress = False
+            self._drain_inspection_sequence_events()
+            self._maintain_temperature_feedback_source("rtps")
+            if generation != self._inspection_generation or not self._inspection_active:
+                return
+            self._inspection_sequence = None
+            self._show_error(exc)
+            self._inspection_prestart_failed(generation, "runtime_error", exc)
+
+        try:
+            self._inspection_launch_in_progress = True
+            self._run_task(
+                f"正在执行{self._inspection_display_name()}的逐阶段控制进程……",
+                supervisor.run,
+                completed,
+                failed,
+            )
+        except Exception as exc:
+            self._inspection_launch_in_progress = False
+            self._inspection_sequence = None
+            self._maintain_temperature_feedback_source("rtps")
+            self._inspection_prestart_failed(generation, "runtime_start_failed", exc)
+
+    def _drain_inspection_sequence_events(self) -> None:
+        supervisor = self._inspection_sequence
+        session = self._inspection_session
+        if supervisor is None or session is None or session.finalized:
+            return
+        for event in supervisor.drain_events():
+            phase_index = event.phase_index
+            data = dict(event.data)
+            try:
+                if event.kind == "stage_starting" and phase_index is not None:
+                    phase = self._inspection_phases[phase_index - 1]
+                    self.countdown_status_label.setText(
+                        f"{self._inspection_display_name()} · {phase_index}/"
+                        f"{len(self._inspection_phases)} 正在启动 {phase.display_name}"
+                    )
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"STARTING {phase.display_name} "
+                        f"mask={data.get('expected_mask', '')}"
+                    )
+                elif event.kind == "stage_started" and phase_index is not None:
+                    session.phase_started(phase_index, captured_ns=event.captured_ns)
+                    self._inspection_last_remote_phase_index = phase_index
+                    self._inspection_feedback_next_due_ns = event.captured_ns
+                    self._inspection_last_feedback_identity = None
+                    phase = self._inspection_phases[phase_index - 1]
+                    self.countdown_status_label.setText(
+                        f"{self._inspection_display_name()} · {phase_index}/"
+                        f"{len(self._inspection_phases)} {phase.display_name} · "
+                        f"有效运动{phase.duration_seconds}秒"
+                    )
+                    self._maintain_temperature_feedback_source("process")
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        "ACTIVE_START_CONFIRMED"
+                    )
+                elif event.kind == "stage_finished" and phase_index is not None:
+                    self._flush_inspection_feedback_slots(ended_ns=event.captured_ns)
+                    session.phase_finished(
+                        captured_ns=event.captured_ns,
+                        command_stream_confirmed=True,
+                        process_stop_confirmed=bool(data.get("stop_confirmed")),
+                        process_stop_detail=str(data.get("stop_detail") or ""),
+                    )
+                    session.record_event(
+                        "stage_process_stopped",
+                        severity="info",
+                        message=f"第{phase_index}项控制进程停止已确认",
+                        data=data,
+                        captured_ns=event.captured_ns,
+                    )
+                    self._maintain_temperature_feedback_source("rtps")
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"FINISHED stop={data.get('stop_detail', '')}"
+                    )
+                elif event.kind == "stage_failed" and phase_index is not None:
+                    reason = str(data.get("reason") or "stage_failed")
+                    message = str(data.get("message") or reason)
+                    if bool(data.get("started")) and session.active_phase_index == phase_index:
+                        self._flush_inspection_feedback_slots(ended_ns=event.captured_ns)
+                        session.phase_finished(
+                            captured_ns=event.captured_ns,
+                            interrupted=True,
+                            runtime_failure=message,
+                            command_stream_confirmed=True,
+                            process_stop_confirmed=bool(data.get("stop_confirmed")),
+                            process_stop_detail=str(data.get("stop_detail") or ""),
+                        )
+                    else:
+                        session.phase_not_started(
+                            phase_index,
+                            message,
+                            captured_ns=event.captured_ns,
+                        )
+                    session.record_event(
+                        reason,
+                        severity="error",
+                        message=f"第{phase_index}项失败：{message}",
+                        data=data,
+                        captured_ns=event.captured_ns,
+                    )
+                    self._maintain_temperature_feedback_source("rtps")
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"FAILED reason={reason} detail={message}"
+                    )
+                elif event.kind == "stage_skipped" and phase_index is not None:
+                    reason = str(data.get("reason") or "阶段被硬熔断跳过")
+                    session.phase_not_started(
+                        phase_index,
+                        reason,
+                        status="warning",
+                        captured_ns=event.captured_ns,
+                    )
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"WARNING {reason}"
+                    )
+                elif event.kind in {
+                    "sequence_failed",
+                    "sequence_cancelled",
+                    "sequence_finished",
+                }:
+                    reason = str(data.get("reason") or event.kind)
+                    session.record_event(
+                        event.kind,
+                        severity=(
+                            "info" if event.kind == "sequence_finished" else "error"
+                        ),
+                        message=reason,
+                        data=data,
+                        captured_ns=event.captured_ns,
+                    )
+            except (OSError, RuntimeError, ValueError, IndexError) as exc:
+                self._append_local_log(
+                    "一键检测报告",
+                    f"阶段{phase_index or '-'}事件{event.kind}写入失败：{exc}",
+                )
+
+    def _inspection_prestart_failed(
+        self,
+        generation: int,
+        reason: str,
+        exc: Exception,
+    ) -> None:
+        if generation != self._inspection_generation or not self._inspection_active:
+            return
+        self._inspection_cancel_event.set()
+        if (
+            not self._inspection_cancel_reason
+            or self._stop_reason_priority(reason)
+            > self._stop_reason_priority(self._inspection_cancel_reason)
+        ):
+            self._inspection_cancel_reason = reason
+        session = self._inspection_session
+        if session is not None and not session.finalized:
+            try:
+                session.record_event(
+                    reason,
+                    severity="error",
+                    message=str(exc),
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self._append_local_log("一键检测", f"未进入运动：{exc}")
+        if self._inspection_launch_in_progress:
+            self.countdown_status_label.setText(
+                f"{self._inspection_display_name()} · 正在取消后台启动准备……"
+            )
+            return
+        if self.robot.running and not self._stop_in_progress:
+            self._request_test_stop(reason)
+            return
+        report = self._finish_inspection_reporting(reason, stop_confirmed=not self.robot.running)
+        self._show_inspection_report(report)
+
+    def _inspection_display_name(self) -> str:
+        return "快速检测（约5分钟）" if self._inspection_mode == "quick" else "一键检测（约1小时）"
+
+    def _show_inspection_report(self, report: dict[str, Any] | None) -> None:
+        if report is None:
+            return
+        # Imported lazily by the module; keeping display in one method makes
+        # headless lifecycle tests able to replace it without opening a modal.
+        OneClickInspectionReportDialog(report, self).exec_()
 
     def _start_test(self) -> None:
         if not self.robot.connected:
@@ -4015,7 +4851,78 @@ class MainWindow(QMainWindow):
             complete,
         )
 
+    def _cancel_active_inspection_sequence(
+        self,
+        reason: str,
+        *,
+        disconnect_after: bool = False,
+    ) -> bool:
+        """Latch a supervisor stop; its worker owns the exact PTY Ctrl+C."""
+        supervisor = self._inspection_sequence
+        if not self._inspection_active or supervisor is None:
+            return False
+        normalized = str(reason).strip() or "runtime_error"
+        if (
+            not self._inspection_cancel_reason
+            or self._stop_reason_priority(normalized)
+            > self._stop_reason_priority(self._inspection_cancel_reason)
+        ):
+            self._inspection_cancel_reason = normalized
+        self._timed_run_disconnect_after_stop = (
+            self._timed_run_disconnect_after_stop or disconnect_after
+        )
+        if self._inspection_stop_requested_ns is None:
+            self._inspection_stop_requested_ns = time.monotonic_ns()
+        self._inspection_cancel_event.set()
+        self.countdown_status_label.setText(
+            f"{self._inspection_display_name()} · 已请求停止，正在确认当前控制进程退出……"
+        )
+        self._append_local_log(
+            "一键检测",
+            f"已锁存停止原因={normalized}；由阶段监督器向当前唯一PTY发送Ctrl+C。",
+        )
+        self._update_controls()
+        return True
+
     def _stop_test(self) -> None:
+        if self._inspection_active:
+            # Latch cancellation before reading ``robot.running``.  The
+            # background starter checks this token before every remote start
+            # boundary; if the process appears concurrently, the normal
+            # Ctrl+C path below or the 100 ms poll catches it.
+            self._inspection_cancel_event.set()
+            if not self._inspection_cancel_reason:
+                self._inspection_cancel_reason = "manual_stop"
+            if self._cancel_active_inspection_sequence("manual_stop"):
+                return
+            if self.robot.running:
+                self._request_test_stop("manual_stop")
+                return
+            session = self._inspection_session
+            if session is not None and not session.finalized:
+                try:
+                    session.record_event(
+                        "manual_stop",
+                        severity="warning",
+                        message="人工在连接/10秒预热/启动准备阶段取消一键检测；未发送运动指令",
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            if self._inspection_launch_in_progress:
+                self.countdown_status_label.setText(
+                    f"{self._inspection_display_name()} · 已请求取消，等待后台启动准备退出……"
+                )
+                self._append_local_log(
+                    "一键检测",
+                    "人工停止已锁存；后台准备完成前不会发送运动指令，也不会提前关闭报告会话。",
+                )
+                return
+            report = self._finish_inspection_reporting(
+                "manual_stop",
+                stop_confirmed=True,
+            )
+            self._show_inspection_report(report)
+            return
         self._request_test_stop("manual_stop")
 
     @staticmethod
@@ -4057,8 +4964,11 @@ class MainWindow(QMainWindow):
             return
         remote_dir = self.remote_dir_edit.text()
         sudo_password = self.sudo_edit.text()
+        inspection_stop = self._inspection_active
         self._stop_in_progress = True
         self._timed_run_stop_requested_ns = time.monotonic_ns()
+        if inspection_stop:
+            self._inspection_stop_requested_ns = self._timed_run_stop_requested_ns
         if self._deadline_timer.snapshot().running:
             self._deadline_timer.cancel()
         self.countdown_display_timer.stop()
@@ -4069,25 +4979,43 @@ class MainWindow(QMainWindow):
             # worker.  Return it to the standard feedback source immediately;
             # do not wait behind report materialisation or a modal dialog.
             self._maintain_temperature_feedback_source("rtps")
-            report = self._finish_run_reporting(
-                self._timed_run_stop_reason or normalized_reason,
-                stop_confirmed=True,
-            )
+            if inspection_stop:
+                report = self._finish_inspection_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=True,
+                )
+            else:
+                report = self._finish_run_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=True,
+                )
             if self._timed_run_disconnect_after_stop and self.robot.connected:
                 self._disconnect_robot()
             self._update_controls()
             if report is not None:
-                TimedRunReportDialog(report, self).exec_()
+                if inspection_stop:
+                    self._show_inspection_report(report)
+                else:
+                    TimedRunReportDialog(report, self).exec_()
 
         def stop_failed(exc: Exception) -> None:
             self._stop_in_progress = False
-            report = self._finish_run_reporting(
-                self._timed_run_stop_reason or normalized_reason,
-                stop_confirmed=False,
-            )
+            if inspection_stop:
+                report = self._finish_inspection_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=False,
+                )
+            else:
+                report = self._finish_run_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=False,
+                )
             self._show_error(exc)
             if report is not None:
-                TimedRunReportDialog(report, self).exec_()
+                if inspection_stop:
+                    self._show_inspection_report(report)
+                else:
+                    TimedRunReportDialog(report, self).exec_()
 
         try:
             self._run_task(
@@ -4099,13 +5027,22 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             # A local scheduling failure is not a remote stop confirmation.
             self._stop_in_progress = False
-            report = self._finish_run_reporting(
-                self._timed_run_stop_reason or normalized_reason,
-                stop_confirmed=False,
-            )
+            if inspection_stop:
+                report = self._finish_inspection_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=False,
+                )
+            else:
+                report = self._finish_run_reporting(
+                    self._timed_run_stop_reason or normalized_reason,
+                    stop_confirmed=False,
+                )
             self._show_error(exc)
             if report is not None:
-                TimedRunReportDialog(report, self).exec_()
+                if inspection_stop:
+                    self._show_inspection_report(report)
+                else:
+                    TimedRunReportDialog(report, self).exec_()
             return
 
         # Schedule the single Ctrl+C worker first.  Incremental report I/O is
@@ -4122,12 +5059,25 @@ class MainWindow(QMainWindow):
             }
             else "info"
         )
-        self._record_timed_run_event(
-            "stop_requested",
-            severity=severity,
-            message=f"请求停止：{normalized_reason}",
-            data={"reason": normalized_reason},
-        )
+        if inspection_stop:
+            session = self._inspection_session
+            if session is not None and not session.finalized:
+                try:
+                    session.record_event(
+                        "stop_requested",
+                        severity=severity,
+                        message=f"请求停止：{normalized_reason}",
+                        data={"reason": normalized_reason},
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        else:
+            self._record_timed_run_event(
+                "stop_requested",
+                severity=severity,
+                message=f"请求停止：{normalized_reason}",
+                data={"reason": normalized_reason},
+            )
 
     def _finish_run_reporting(
         self,
@@ -4423,6 +5373,29 @@ class MainWindow(QMainWindow):
             self._stop_temperature_monitor(silent=True)
             self._end_temperature_session_log("transport_disconnected")
             self._reset_joint_hard_fuses("transport_disconnected")
+            if self._inspection_active:
+                self._drain_inspection_sequence_events()
+                session = self._inspection_session
+                if session is not None and not session.finalized:
+                    try:
+                        session.record_event(
+                            "ssh_disconnect",
+                            severity="error",
+                            message="SSH控制连接在一键检测中断开；不会自动恢复运动",
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                report = self._finish_inspection_reporting(
+                    "ssh_disconnect",
+                    stop_confirmed=False,
+                )
+                QMessageBox.critical(
+                    self,
+                    "一键检测异常中断",
+                    "SSH控制连接已断开，程序不会自动恢复运动。\n"
+                    "控制进程停止和机械关节停稳均未确认，请立即现场检查并准备实体急停。",
+                )
+                self._show_inspection_report(report)
             if self._timed_run_active:
                 session = self._timed_run_session
                 if session is not None and not session.finalized:
@@ -4449,6 +5422,11 @@ class MainWindow(QMainWindow):
                 if report is not None:
                     TimedRunReportDialog(report, self).exec_()
         self._last_robot_connected = connected_now
+        # Apply process-boundary events before consuming the newest feedback
+        # snapshot.  This prevents restart/countdown samples from being
+        # attributed to the phase that just ended and ensures the first valid
+        # sample after CD1_STAGE_FRAME belongs to the new phase.
+        self._drain_inspection_sequence_events()
         self._drain_temperature_worker()
         telemetry_sequence, _telemetry_lines = self.robot.telemetry_after(
             self._temperature_telemetry_sequence
@@ -4463,6 +5441,35 @@ class MainWindow(QMainWindow):
             self.log_view.append(html.escape(humanize_runtime_text(line)))
             self._append_motion_file_log(line)
             self._update_limit_status_from_log(line)
+            inspection_phase = INSPECTION_PHASE_LOG_RE.search(line)
+            if (
+                inspection_phase
+                and self._inspection_active
+                and self._inspection_sequence is None
+            ):
+                observed_index = int(inspection_phase.group(1))
+                observed_count = int(inspection_phase.group(2))
+                session = self._inspection_session
+                if (
+                    session is not None
+                    and not session.finalized
+                    and observed_count == len(self._inspection_phases)
+                    and observed_index == self._inspection_last_remote_phase_index + 1
+                ):
+                    marker_ns = time.monotonic_ns()
+                    try:
+                        session.phase_started(observed_index, captured_ns=marker_ns)
+                        self._inspection_last_remote_phase_index = observed_index
+                        self._inspection_feedback_next_due_ns = marker_ns
+                        self._inspection_last_feedback_identity = None
+                        phase = self._inspection_phases[observed_index - 1]
+                        self.countdown_status_label.setText(
+                            f"{self._inspection_display_name()} · "
+                            f"{observed_index}/{observed_count} {phase.display_name} · "
+                            f"本阶段{phase.duration_seconds}秒"
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        self._append_local_log("一键检测报告", f"阶段标记写入失败：{exc}")
             if (
                 self._timed_run_active
                 and "硬熔断" in line
@@ -4478,11 +5485,70 @@ class MainWindow(QMainWindow):
                         session=session,
                     )
                 self._promote_stop_reason("hard_fuse")
+            if self._inspection_active and self._inspection_sequence is None and (
+                "一键检测远端阶段" in line
+                or "一键检测完成标记" in line
+                or "正在闭锁停止" in line
+            ):
+                session = self._inspection_session
+                if session is not None and not session.finalized:
+                    try:
+                        session.record_event(
+                            "runtime_protocol_error",
+                            severity="error",
+                            message=line,
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
         if lines:
             bar = self.log_view.verticalScrollBar()
             bar.setValue(bar.maximum())
+        self._drain_inspection_sequence_events()
         self._record_timed_run_missing_if_due()
+        self._record_inspection_missing_if_due()
         running_now = self.robot.running
+        if (
+            self._inspection_active
+            and self._inspection_sequence is None
+            and self._inspection_cancel_event.is_set()
+            and running_now
+            and not self._stop_in_progress
+        ):
+            self._request_test_stop(
+                self._inspection_cancel_reason or "manual_stop"
+            )
+        if (
+            self._inspection_active
+            and self._inspection_sequence is None
+            and self._inspection_previous_robot_running
+            and not running_now
+            and not self._stop_in_progress
+        ):
+            self._maintain_temperature_feedback_source("rtps")
+            if self.robot.inspection_complete_seen and not self.robot.inspection_violation:
+                reason = "inspection_complete"
+                stop_confirmed = True
+            else:
+                reason = "remote_process_exit"
+                stop_confirmed = True
+                session = self._inspection_session
+                if session is not None and not session.finalized:
+                    try:
+                        session.record_event(
+                            "runtime_error",
+                            severity="error",
+                            message=(
+                                "远端控制进程在全部阶段完成前退出："
+                                + (self.robot.inspection_violation or "未收到完整完成标记")
+                            ),
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            report = self._finish_inspection_reporting(
+                reason,
+                stop_confirmed=stop_confirmed,
+            )
+            self._show_inspection_report(report)
         if (
             self._timed_run_active
             and self._timed_run_previous_robot_running
@@ -4505,6 +5571,9 @@ class MainWindow(QMainWindow):
             if report is not None:
                 TimedRunReportDialog(report, self).exec_()
         self._timed_run_previous_robot_running = running_now
+        self._inspection_previous_robot_running = (
+            running_now if self._inspection_active else False
+        )
         self._maintain_temperature_feedback_source()
         self._update_controls()
 
@@ -4727,7 +5796,16 @@ class MainWindow(QMainWindow):
             and motion_supported
             and not running
             and not busy
+            and not self._inspection_active
         )
+        inspection_entry_enabled = (
+            not running
+            and not busy
+            and not self._inspection_active
+            and not self._timed_run_active
+        )
+        self.quick_inspection_button.setEnabled(inspection_entry_enabled)
+        self.complete_inspection_button.setEnabled(inspection_entry_enabled)
         self.deploy_button.setToolTip(
             "按需检查ECAN并将缺失DEB上传到/home/user；同时按SHA256同步电脑CD1/7到/home/user/7"
         )
@@ -4740,7 +5818,11 @@ class MainWindow(QMainWindow):
         # for the countdown, but disable it after the first request so two
         # callbacks cannot race on the same PTY.
         self.stop_button.setEnabled(
-            connected and running and not self._stop_in_progress
+            not self._stop_in_progress
+            and (
+                (connected and running)
+                or (self._inspection_active and not running)
+            )
         )
         self.restore_button.setEnabled(connected and not running and not busy)
         self.temperature_monitor_button.setEnabled(True)
@@ -4748,7 +5830,7 @@ class MainWindow(QMainWindow):
         self.temperature_log_directory_button.setEnabled(
             not self._temperature_session_log.is_open and not busy
         )
-        selectors_enabled = not running and not busy
+        selectors_enabled = not running and not busy and not self._inspection_active
         for button in self.leg_buttons:
             button.setEnabled(selectors_enabled)
         joints_enabled = selectors_enabled
@@ -4766,7 +5848,12 @@ class MainWindow(QMainWindow):
         self.hard_fuse_button.setEnabled(
             connected and not running and not busy
         )
-        countdown_editor_enabled = not running and not busy and not self._timed_run_active
+        countdown_editor_enabled = (
+            not running
+            and not busy
+            and not self._timed_run_active
+            and not self._inspection_active
+        )
         for button in self.countdown_preset_buttons:
             button.setEnabled(countdown_editor_enabled)
         self.countdown_hour_spin.setEnabled(countdown_editor_enabled)
@@ -4776,7 +5863,9 @@ class MainWindow(QMainWindow):
 
         if busy:
             return
-        if running:
+        if self._inspection_active:
+            self.status_pill.set_state("warn", self._inspection_display_name())
+        elif running:
             self.status_pill.set_state("warn", "测试运行中")
         elif connected:
             self.status_pill.set_state("ok", self.robot.host_label)
@@ -4784,10 +5873,15 @@ class MainWindow(QMainWindow):
             self.status_pill.set_state("idle", "未连接")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.robot.running or self.busy_count or self._timed_run_active:
+        if (
+            self.robot.running
+            or self.busy_count
+            or self._timed_run_active
+            or self._inspection_active
+        ):
             if self.robot.running:
                 reason = "motion_running"
-            elif self._timed_run_active:
+            elif self._timed_run_active or self._inspection_active:
                 reason = "run_report_pending"
             else:
                 reason = "background_task_running"
@@ -4801,7 +5895,7 @@ class MainWindow(QMainWindow):
                 if self.robot.running
                 else (
                     "本次运行正在生成最终报告，请等待结束弹窗出现后再关闭窗口。"
-                    if self._timed_run_active
+                    if self._timed_run_active or self._inspection_active
                     else "连接、预检或部署任务仍在后台执行，请等待任务结束后再关闭窗口。"
                 )
             )
