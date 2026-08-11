@@ -146,10 +146,6 @@ TEMPERATURE_ALARM_MAXIMUM_CELSIUS = 120.0
 # Missing feedback is represented by an absent value and must never be
 # converted into a temperature that could trigger this limit.
 TEMPERATURE_HARD_STOP_CELSIUS = 100.0
-# One-click inspections no longer impose a fixed ten-second warm-up.  They
-# launch as soon as the first fresh, complete 16-joint feedback frame arrives;
-# this short timeout only prevents an unsafe start when feedback never arrives.
-INSPECTION_FEEDBACK_READY_TIMEOUT_SECONDS = 3.0
 
 # The ECAN installer is always staged in the operator account's home.  Keep
 # this independent from the editable legacy work-directory field so a user
@@ -1129,7 +1125,6 @@ class MainWindow(QMainWindow):
         self._inspection_cancel_reason = ""
         self._inspection_launch_in_progress = False
         self._inspection_waiting_for_connection = False
-        self._inspection_warmup_deadline_monotonic = 0.0
         self._inspection_report: dict[str, Any] | None = None
         self._inspection_stop_requested_ns: int | None = None
         self._inspection_high_temperature_recorded = False
@@ -1932,7 +1927,7 @@ class MainWindow(QMainWindow):
         self.quick_inspection_button = QPushButton("快速检测（约5分钟）")
         self.quick_inspection_button.setProperty("role", "primary")
         self.quick_inspection_button.setToolTip(
-            "一键自动连接；温度/角度完整反馈就绪后立即执行21项/300秒并生成总报告"
+            "一键自动连接；立即启动温度/角度监听并执行21项/300秒，结束后生成总报告"
         )
         self.quick_inspection_button.clicked.connect(
             lambda: self._start_one_click_inspection("quick")
@@ -1941,7 +1936,7 @@ class MainWindow(QMainWindow):
         self.complete_inspection_button = QPushButton("一键检测（约1小时）")
         self.complete_inspection_button.setProperty("role", "primary")
         self.complete_inspection_button.setToolTip(
-            "一键自动连接；温度/角度完整反馈就绪后立即执行49项/3120秒并生成总报告"
+            "一键自动连接；立即启动温度/角度监听并执行49项/3120秒，结束后生成总报告"
         )
         self.complete_inspection_button.clicked.connect(
             lambda: self._start_one_click_inspection("complete")
@@ -4149,14 +4144,11 @@ class MainWindow(QMainWindow):
         if self.robot.connected:
             if not self._temperature_monitor_enabled:
                 self._start_temperature_monitor()
-            fresh_feedback = (
-                self._temperature_last_sample_monotonic > 0.0
-                and time.monotonic() - self._temperature_last_sample_monotonic <= 3.0
+            self._append_local_log(
+                "一键检测",
+                "温度/角度监听已请求；不再要求启动前先收到完整反馈，立即进入第一阶段。",
             )
-            if fresh_feedback:
-                self._launch_one_click_inspection(generation)
-            else:
-                self._begin_inspection_warmup(generation, automatic_connection=False)
+            self._launch_one_click_inspection(generation)
             return
 
         self._connect_robot(
@@ -4168,67 +4160,26 @@ class MainWindow(QMainWindow):
         )
 
     def _inspection_auto_connected(self, generation: int) -> None:
-        """Start feedback capture before checking first-frame readiness.
+        """Start feedback capture and launch the inspection immediately.
 
         ``_connect_robot`` normally starts the monitor itself, but the
         inspection path owns this explicit guarantee rather than depending on
         a connection callback implementation detail. Temperature and angle
         values share the same feedback source, so this activates both at the
-        first possible UI-thread point after connection and before any of the
-        motion is allowed to start.
+        first possible UI-thread point after connection. Some controllers do
+        not publish a complete feedback frame until motion starts, so feedback
+        availability is deliberately not a precondition for launching.
         """
 
         if generation != self._inspection_generation or not self._inspection_active:
             return
         if not self._temperature_monitor_enabled:
             self._start_temperature_monitor()
-        self._begin_inspection_warmup(generation, automatic_connection=True)
-
-    def _begin_inspection_warmup(
-        self,
-        generation: int,
-        *,
-        automatic_connection: bool,
-    ) -> None:
-        if generation != self._inspection_generation or not self._inspection_active:
-            return
-        self._inspection_waiting_for_connection = False
-        self._inspection_warmup_deadline_monotonic = (
-            time.monotonic() + INSPECTION_FEEDBACK_READY_TIMEOUT_SECONDS
-        )
-        origin = "自动连接成功" if automatic_connection else "反馈尚未稳定"
         self._append_local_log(
             "一键检测",
-            f"{origin}；已取消固定10秒等待，完整温度/角度反馈就绪后立即启动。",
+            "自动连接成功；温度/角度监听已请求，取消启动前反馈门槛并立即进入第一阶段。",
         )
-        self._inspection_warmup_tick(generation)
-
-    def _inspection_warmup_tick(self, generation: int) -> None:
-        if generation != self._inspection_generation or not self._inspection_active:
-            return
-        if not self.robot.connected:
-            self._inspection_prestart_failed(
-                generation,
-                "connection_lost_during_warmup",
-                RobotError("等待首帧反馈期间SSH连接已断开"),
-            )
-            return
-        feedback_age = time.monotonic() - self._temperature_last_sample_monotonic
-        if self._temperature_last_sample_monotonic > 0.0 and feedback_age <= 3.0:
-            self._launch_one_click_inspection(generation)
-            return
-        remaining = max(0.0, self._inspection_warmup_deadline_monotonic - time.monotonic())
-        if remaining > 0.0:
-            self.countdown_status_label.setText(
-                f"{self._inspection_display_name()} · 等待温度/角度完整反馈（最长{math.ceil(remaining)}秒）"
-            )
-            QTimer.singleShot(250, lambda: self._inspection_warmup_tick(generation))
-            return
-        self._inspection_prestart_failed(
-            generation,
-            "feedback_unavailable",
-            RobotError("连接后3秒内未获得完整16关节温度/角度反馈，未发送运动指令"),
-        )
+        self._launch_one_click_inspection(generation)
 
     def _launch_one_click_inspection(self, generation: int) -> None:
         if generation != self._inspection_generation or not self._inspection_active:
@@ -4909,7 +4860,7 @@ class MainWindow(QMainWindow):
                     session.record_event(
                         "manual_stop",
                         severity="warning",
-                        message="人工在连接/首帧反馈/启动准备阶段取消一键检测；未发送运动指令",
+                        message="人工在连接/监听启动/启动准备阶段取消一键检测；未发送运动指令",
                     )
                 except (OSError, RuntimeError, ValueError):
                     pass

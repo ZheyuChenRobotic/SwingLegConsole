@@ -108,53 +108,11 @@ class OneClickInspectionUiTests(unittest.TestCase):
         self.assertEqual(self.window._selected_joints(), original_joints)
         self.assertEqual(self.window._countdown_adopted_seconds, 30)
 
-    def test_automatic_connection_with_fresh_feedback_skips_fixed_ten_seconds(self) -> None:
+    def test_automatic_connection_does_not_require_prestart_feedback(self) -> None:
         self.window._inspection_active = True
         self.window._inspection_mode = "quick"
         self.window._inspection_generation = 7
-        self.window._temperature_last_sample_monotonic = 99.0
-        with (
-            patch.object(
-                type(self.window.robot),
-                "connected",
-                new_callable=PropertyMock,
-                return_value=True,
-            ),
-            patch("ui.main_window.time.monotonic", return_value=100.0),
-            patch("ui.main_window.QTimer.singleShot") as single_shot,
-            patch.object(self.window, "_launch_one_click_inspection") as launch,
-        ):
-            self.window._begin_inspection_warmup(7, automatic_connection=True)
-        self.assertEqual(self.window._inspection_warmup_deadline_monotonic, 103.0)
-        launch.assert_called_once_with(7)
-        single_shot.assert_not_called()
-
-    def test_automatic_connection_without_feedback_polls_for_at_most_three_seconds(self) -> None:
-        self.window._inspection_active = True
-        self.window._inspection_mode = "quick"
-        self.window._inspection_generation = 9
         self.window._temperature_last_sample_monotonic = 0.0
-        with (
-            patch.object(
-                type(self.window.robot),
-                "connected",
-                new_callable=PropertyMock,
-                return_value=True,
-            ),
-            patch("ui.main_window.time.monotonic", return_value=100.0),
-            patch("ui.main_window.QTimer.singleShot") as single_shot,
-            patch.object(self.window, "_launch_one_click_inspection") as launch,
-        ):
-            self.window._begin_inspection_warmup(9, automatic_connection=True)
-        self.assertEqual(self.window._inspection_warmup_deadline_monotonic, 103.0)
-        self.assertIn("最长3秒", self.window.countdown_status_label.text())
-        single_shot.assert_called_once()
-        launch.assert_not_called()
-
-    def test_auto_connection_starts_temperature_and_angle_capture_before_warmup(self) -> None:
-        self.window._inspection_active = True
-        self.window._inspection_mode = "quick"
-        self.window._inspection_generation = 8
         self.window._temperature_monitor_enabled = False
         order: list[str] = []
 
@@ -162,17 +120,36 @@ class OneClickInspectionUiTests(unittest.TestCase):
             order.append("capture")
             self.window._temperature_monitor_enabled = True
 
-        def begin_warmup(generation: int, *, automatic_connection: bool) -> None:
-            self.assertEqual(generation, 8)
-            self.assertTrue(automatic_connection)
-            order.append("warmup")
+        def launch(generation: int) -> None:
+            self.assertEqual(generation, 7)
+            order.append("launch")
 
         with (
+            patch("ui.main_window.QTimer.singleShot") as single_shot,
             patch.object(self.window, "_start_temperature_monitor", side_effect=start_monitor),
-            patch.object(self.window, "_begin_inspection_warmup", side_effect=begin_warmup),
+            patch.object(self.window, "_launch_one_click_inspection", side_effect=launch),
         ):
-            self.window._inspection_auto_connected(8)
-        self.assertEqual(order, ["capture", "warmup"])
+            self.window._inspection_auto_connected(7)
+        self.assertEqual(order, ["capture", "launch"])
+        single_shot.assert_not_called()
+
+    def test_already_connected_without_feedback_launches_without_alarm_or_timer(self) -> None:
+        self.window._temperature_last_sample_monotonic = 0.0
+        self.window._temperature_monitor_enabled = True
+        with (
+            patch.object(
+                type(self.window.robot),
+                "connected",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
+            patch("ui.main_window.QTimer.singleShot") as single_shot,
+            patch.object(self.window, "_launch_one_click_inspection") as launch,
+        ):
+            self.window._start_one_click_inspection("quick")
+        launch.assert_called_once_with(self.window._inspection_generation)
+        single_shot.assert_not_called()
+        self.assertNotIn("反馈不可用", self.window.countdown_status_label.text())
 
     def test_already_connected_with_fresh_feedback_skips_reconnect_and_keeps_settings(self) -> None:
         self.window._temperature_last_sample_monotonic = 99.0
@@ -332,7 +309,7 @@ class OneClickInspectionUiTests(unittest.TestCase):
         start_motion.assert_not_called()
         show_report.assert_called_once()
 
-    def test_manual_stop_during_warmup_invalidates_timer_and_never_launches_motion(self) -> None:
+    def test_stale_auto_connect_callback_after_manual_stop_never_launches_motion(self) -> None:
         self.window._inspection_active = True
         self.window._inspection_mode = "quick"
         self.window._inspection_phases = QUICK_CHECK_PHASES
@@ -353,7 +330,7 @@ class OneClickInspectionUiTests(unittest.TestCase):
             patch.object(self.window, "_launch_one_click_inspection") as launch,
         ):
             self.window._stop_test()
-            self.window._inspection_warmup_tick(12)
+            self.window._inspection_auto_connected(12)
 
         self.assertFalse(self.window._inspection_active)
         self.assertGreater(self.window._inspection_generation, 12)
