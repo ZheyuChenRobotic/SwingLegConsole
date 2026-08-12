@@ -212,6 +212,7 @@ class _JointAccumulator:
         motor_celsius: float,
         driver_celsius: float,
         session_start_ns: int,
+        check_stationary: bool = True,
     ) -> tuple[bool, tuple[str, ...]]:
         self.opportunities += 1
         self.sample_count += 1
@@ -253,22 +254,24 @@ class _JointAccumulator:
             self.driver_zero_temperature_failure = True
             zero_failures.append("驱动器")
 
-        self._angle_window.append((captured_ns, angle_deg))
-        cutoff = captured_ns - STATIONARY_WINDOW_NS
-        # Preserve the last value at/before the left edge so a window spanning
-        # exactly sixty seconds remains measurable with irregular samples.
-        while len(self._angle_window) > 1 and self._angle_window[1][0] <= cutoff:
-            self._angle_window.popleft()
         became_stationary = False
-        if (
-            not self.stationary
-            and self._angle_window
-            and captured_ns - self._angle_window[0][0] >= STATIONARY_WINDOW_NS
-        ):
-            values = [value for _, value in self._angle_window]
-            if max(values) - min(values) < STATIONARY_RANGE_DEG:
-                self.stationary = True
-                became_stationary = True
+        if check_stationary:
+            self._angle_window.append((captured_ns, angle_deg))
+            cutoff = captured_ns - STATIONARY_WINDOW_NS
+            # Preserve the last value at/before the left edge so a window
+            # spanning exactly sixty seconds remains measurable with irregular
+            # samples.
+            while len(self._angle_window) > 1 and self._angle_window[1][0] <= cutoff:
+                self._angle_window.popleft()
+            if (
+                not self.stationary
+                and self._angle_window
+                and captured_ns - self._angle_window[0][0] >= STATIONARY_WINDOW_NS
+            ):
+                values = [value for _, value in self._angle_window]
+                if max(values) - min(values) < STATIONARY_RANGE_DEG:
+                    self.stationary = True
+                    became_stationary = True
         return became_stationary, tuple(zero_failures)
 
     def evaluate_read_gap(self, now_ns: int, session_start_ns: int) -> bool:
@@ -359,13 +362,13 @@ class TimedRunStabilitySession:
         self.start_ns = self._clock_value(self._clock_ns())
         self.start_wall = self._wall_clock_value(self._wall_clock())
         self._last_capture_ns = self.start_ns
-        # The ECAN protocol is a fixed 16-axis frame, but a run report owns
-        # only the axes that this run actually enables.  Unselected and
-        # hard-fused axes are deliberately never copied into its JSONL,
-        # statistics, charts, or summary.
+        # The ECAN protocol is a fixed 16-axis frame, so reports retain all 16
+        # joints.  Motion selection only decides which axes are allowed to fail
+        # the stationary-angle rule; temperature/data quality remains visible
+        # for every joint.
         self._joints = {
             axis: _JointAccumulator()
-            for axis in sorted(self.effective_selected_axes)
+            for axis in ALL_AXES
         }
         self._events: list[dict[str, Any]] = []
         self._writer = self.incremental_jsonl_path.open(
@@ -530,11 +533,12 @@ class TimedRunStabilitySession:
         *,
         captured_ns: int | None = None,
     ) -> dict[str, Any]:
-        """Record one expected selected-axis feedback opportunity.
+        """Record one expected 16-axis feedback opportunity.
 
-        Every enabled report axis absent from ``samples`` (or lacking one of
-        the three finite values) is counted as a passive missing sample.
-        Values for any other axis are ignored and never copied to disk.
+        Every report axis absent from ``samples`` (or lacking one of the three
+        finite values) is counted as a passive missing sample.  Unselected
+        joints still retain temperature/angle values, but their stationary
+        angle can never fail the run.
         """
         normalized = self._normalize_samples(samples)
         with self._lock:
@@ -561,6 +565,7 @@ class TimedRunStabilitySession:
                     motor_celsius=motor,
                     driver_celsius=driver,
                     session_start_ns=self.start_ns,
+                    check_stationary=axis in self.effective_selected_axes,
                 )
                 valid_axes.append(axis)
                 payload[axis] = {
@@ -612,9 +617,9 @@ class TimedRunStabilitySession:
     ) -> dict[str, Any]:
         """Record a passive missing opportunity; never raises a stop signal."""
         target_axes = (
-            set(self.effective_selected_axes)
+            set(ALL_AXES)
             if axes is None
-            else set(_axis_set(axes)) & set(self.effective_selected_axes)
+            else set(_axis_set(axes)) & set(ALL_AXES)
         )
         with self._lock:
             self._ensure_open_locked()
@@ -669,6 +674,7 @@ class TimedRunStabilitySession:
         else:
             assessment = "warning"
         return {
+            "selected_for_motion": axis in self.effective_selected_axes,
             "sample_count": accumulator.sample_count,
             "expected_records": accumulator.opportunities,
             "missing_records": accumulator.missing_count,
@@ -731,7 +737,7 @@ class TimedRunStabilitySession:
                 message = event["message"] or event["event_type"]
                 reasons.append(f"错误事件：{message}")
 
-        for axis in sorted(self.effective_selected_axes):
+        for axis in ALL_AXES:
             stats = joint_stats[axis]
             for reason in stats["reasons"]:
                 reasons.append(f"{axis}：{reason}")
@@ -984,7 +990,7 @@ class TimedRunStabilitySession:
                 normalized_stop_reason = str(stop_reason).strip() or "unknown"
                 joint_stats = {
                     axis: self._joint_report_locked(axis, timestamp)
-                    for axis in sorted(self.effective_selected_axes)
+                    for axis in ALL_AXES
                 }
                 reasons = self._verdict_reasons_locked(
                     ended_ns=timestamp,

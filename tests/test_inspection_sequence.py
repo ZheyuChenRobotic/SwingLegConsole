@@ -159,11 +159,11 @@ class InspectionSequenceTests(unittest.TestCase):
             self.assertEqual([event.sequence for event in observed], list(range(1, len(observed) + 1)))
             self.assertEqual(
                 len([event for event in observed if event.kind == "stage_started"]),
-                49,
+                7,
             )
             self.assertEqual(
                 len([event for event in observed if event.kind == "stage_finished"]),
-                49,
+                7,
             )
 
     def test_quick_runs_21_separate_non_overlapping_processes_in_exact_order(self) -> None:
@@ -186,16 +186,16 @@ class InspectionSequenceTests(unittest.TestCase):
         self.assertEqual(runtime.maximum_concurrent, 1)
         self.assertGreaterEqual(clock.monotonic(), 2.1)
 
-    def test_complete_runs_all_49_as_independent_processes(self) -> None:
+    def test_complete_runs_all_7_as_independent_processes(self) -> None:
         phases = _short(COMPLETE_CHECK_PHASES)
         clock = _Clock()
         runtime = _FakeStageRuntime(clock)
 
         result = _supervisor(phases, runtime).run()
 
-        self.assertEqual(result.completed_phases, 49)
-        self.assertEqual(len(runtime.starts), 49)
-        self.assertEqual(runtime.stops, list(range(1, 50)))
+        self.assertEqual(result.completed_phases, 7)
+        self.assertEqual(len(runtime.starts), 7)
+        self.assertEqual(runtime.stops, list(range(1, 8)))
         self.assertEqual(runtime.maximum_concurrent, 1)
 
     def test_ordinary_start_failure_is_recorded_and_next_stage_still_runs(self) -> None:

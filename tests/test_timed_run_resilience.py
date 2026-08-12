@@ -39,11 +39,13 @@ class FakeClock:
 
 def historical_sample(angle_deg: float) -> dict[str, dict[str, float]]:
     return {
-        "L1J1": {
+        f"L{leg}J{joint}": {
             "angle_deg": angle_deg,
             "motor_celsius": 40.0,
             "driver_celsius": 41.0,
         }
+        for leg in range(1, 5)
+        for joint in range(1, 5)
     }
 
 
@@ -83,7 +85,7 @@ class StabilityResilienceTests(unittest.TestCase):
         later = session.record_feedback(
             historical_sample(12.0), captured_ns=self.clock.at(61.0)
         )
-        self.assertEqual(later["valid_axes"], ["L1J1"])
+        self.assertEqual(len(later["valid_axes"]), 16)
         self.assertFalse(session.finalized)
 
         report = session.finalize(
@@ -116,8 +118,8 @@ class StabilityResilienceTests(unittest.TestCase):
         final_sample = session.record_feedback(
             historical_sample(9.0), captured_ns=self.clock.at(33.0)
         )
-        self.assertEqual(resumed["valid_axes"], ["L1J1"])
-        self.assertEqual(final_sample["valid_axes"], ["L1J1"])
+        self.assertEqual(len(resumed["valid_axes"]), 16)
+        self.assertEqual(len(final_sample["valid_axes"]), 16)
         self.assertFalse(session.finalized)
 
         report = session.finalize(

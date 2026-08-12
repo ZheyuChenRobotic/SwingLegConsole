@@ -158,6 +158,220 @@ def _reasons(value: object) -> str:
     return text or "-"
 
 
+def _axis_code(value: object) -> str | None:
+    if isinstance(value, str):
+        normalized = value.strip().upper()
+        if len(normalized) == 4 and normalized[0] == "L" and normalized[2] == "J":
+            try:
+                leg, joint = int(normalized[1]), int(normalized[3])
+            except ValueError:
+                return None
+            if 1 <= leg <= 4 and 1 <= joint <= 4:
+                return normalized
+    if (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes))
+        and len(value) == 2
+    ):
+        try:
+            leg, joint = int(value[0]), int(value[1])
+        except (TypeError, ValueError):
+            return None
+        if 1 <= leg <= 4 and 1 <= joint <= 4:
+            return f"L{leg}J{joint}"
+    return None
+
+
+def _worst(*statuses: str) -> str:
+    if "failure" in statuses:
+        return "failure"
+    if "warning" in statuses:
+        return "warning"
+    return "success"
+
+
+def normalize_timed_run_report(report: Mapping[str, object]) -> dict[str, object]:
+    """Adapt a timed/unlimited JSON report to the shared three-page schema.
+
+    Stability verdicts remain sourced from the selected moving joints.  The
+    dedicated two-second log is used to add the remaining joints to the visual
+    temperature/angle report; their lack of movement is never a stationary
+    failure because they were not commanded to move.
+    """
+
+    normalized = dict(report)
+    normalized["format"] = "CD1_TIMED_RUN_REPORT_V2"
+    normalized["show_stage_results"] = False
+    normalized["stages"] = []
+    normalized["started_at"] = report.get("started_at") or report.get("start")
+    normalized["ended_at"] = report.get("ended_at") or report.get("end")
+    timed = report.get("planned_seconds") is not None
+    normalized["test_mode"] = "timed" if timed else "unlimited"
+    normalized["test_name"] = "定时检测" if timed else "不限时检测"
+
+    selected_axes = {
+        axis
+        for axis in (_axis_code(value) for value in report.get("selected_axes", []))
+        if axis is not None
+    }
+    hard_fused_axes = {
+        axis
+        for axis in (_axis_code(value) for value in report.get("hard_fused_axes", []))
+        if axis is not None
+    }
+    effective_axes = selected_axes - hard_fused_axes
+    normalized["selected_axes"] = sorted(selected_axes)
+    normalized["hard_fused_axes"] = sorted(hard_fused_axes)
+
+    visual_rows = report.get("visual_joint_stats")
+    if isinstance(visual_rows, Sequence) and not isinstance(visual_rows, (str, bytes)):
+        normalized["joint_stats"] = [
+            dict(row) for row in visual_rows if isinstance(row, Mapping)
+        ]
+        return normalized
+
+    try:
+        log_data = read_inspection_log(str(report.get("temperature_log_path") or ""))
+    except OSError:
+        log_data = InspectionLogData((), 0)
+    samples_by_axis: dict[str, list[InspectionLogSample]] = {
+        f"L{leg}J{joint}": []
+        for leg in range(1, 5)
+        for joint in range(1, 5)
+    }
+    for sample in log_data.samples:
+        samples_by_axis[sample.axis].append(sample)
+
+    raw_stats = report.get("joint_stats")
+    stats_by_axis = raw_stats if isinstance(raw_stats, Mapping) else {}
+    warning_limit = _finite(report.get("temperature_warning_celsius")) or 65.0
+    joint_rows: list[dict[str, object]] = []
+    for leg in range(1, 5):
+        for joint in range(1, 5):
+            axis = f"L{leg}J{joint}"
+            raw = stats_by_axis.get(axis)
+            stat = dict(raw) if isinstance(raw, Mapping) else {}
+            logged = samples_by_axis[axis]
+
+            angles = [sample.angle_deg for sample in logged]
+            motors = [sample.motor_celsius for sample in logged]
+            drivers = [sample.driver_celsius for sample in logged]
+            samples = int(stat.get("sample_count", len(logged)) or 0)
+            angle_min = _finite(stat.get("angle_min_deg"))
+            angle_max = _finite(stat.get("angle_max_deg"))
+            motor_avg = _finite(stat.get("motor_temperature_average_c"))
+            motor_max = _finite(stat.get("motor_temperature_max_c"))
+            driver_avg = _finite(stat.get("driver_temperature_average_c"))
+            driver_max = _finite(stat.get("driver_temperature_max_c"))
+            if angle_min is None and angles:
+                angle_min = min(angles)
+            if angle_max is None and angles:
+                angle_max = max(angles)
+            if motor_avg is None and motors:
+                motor_avg = sum(motors) / len(motors)
+            if motor_max is None and motors:
+                motor_max = max(motors)
+            if driver_avg is None and drivers:
+                driver_avg = sum(drivers) / len(drivers)
+            if driver_max is None and drivers:
+                driver_max = max(drivers)
+
+            quality_status = "success"
+            quality_reasons: list[str] = []
+            completeness = _finite(stat.get("completeness"))
+            if stat:
+                if completeness is None or completeness < 0.70:
+                    quality_status = "failure"
+                    quality_reasons.append(
+                        "从未获得完整数据"
+                        if samples == 0
+                        else f"记录完整率低于70%（{(completeness or 0.0):.2%}）"
+                    )
+                elif completeness < 0.80:
+                    quality_status = "warning"
+                    quality_reasons.append(f"记录完整率低于80%（{completeness:.2%}）")
+                if stat.get("long_time_read_failure"):
+                    quality_status = "failure"
+                    quality_reasons.append("存在连续30秒无完整数据")
+            elif not logged:
+                quality_status = "failure"
+                quality_reasons.append("本次报告没有该关节的可用反馈")
+
+            temperature_reasons = list(quality_reasons)
+            temperature_status = quality_status
+            motor_zero = bool(stat.get("motor_zero_temperature_failure"))
+            driver_zero = bool(stat.get("driver_zero_temperature_failure"))
+            if motor_zero:
+                temperature_status = "failure"
+                temperature_reasons.append("电机温度连续30秒为0°C")
+            if driver_zero:
+                temperature_status = "failure"
+                temperature_reasons.append("驱动器温度连续30秒为0°C")
+            hottest = max(
+                (value for value in (motor_max, driver_max) if value is not None),
+                default=None,
+            )
+            if hottest is not None and hottest > warning_limit:
+                temperature_status = "failure"
+                temperature_reasons.append(
+                    f"最高温度 {hottest:.1f}°C 超过预警阈值 {warning_limit:.1f}°C"
+                )
+
+            angle_reasons = list(quality_reasons)
+            angle_status = quality_status
+            stationary = bool(stat.get("long_time_stationary")) and axis in effective_axes
+            if stationary:
+                angle_status = "failure"
+                angle_reasons.append("指定运动关节存在长时间不摆动")
+            joint_rows.append(
+                {
+                    "axis": axis,
+                    "leg": leg,
+                    "joint": joint,
+                    "display_name": axis_display_name(leg, joint),
+                    "selected_for_motion": axis in effective_axes,
+                    "samples": samples if stat else len(logged),
+                    "completeness": completeness,
+                    "angle_min_deg": angle_min,
+                    "angle_max_deg": angle_max,
+                    "angle_range_deg": (
+                        angle_max - angle_min
+                        if angle_min is not None and angle_max is not None
+                        else None
+                    ),
+                    "motor_avg_c": motor_avg,
+                    "motor_max_c": motor_max,
+                    "driver_avg_c": driver_avg,
+                    "driver_max_c": driver_max,
+                    "motor_zero_temperature_failure": motor_zero,
+                    "driver_zero_temperature_failure": driver_zero,
+                    "stationary": stationary,
+                    "data_timeout": bool(stat.get("long_time_read_failure")),
+                    "temperature_status": temperature_status,
+                    "angle_status": angle_status,
+                    "status": _worst(temperature_status, angle_status),
+                    "temperature_reasons": list(dict.fromkeys(temperature_reasons)),
+                    "angle_reasons": list(dict.fromkeys(angle_reasons)),
+                    "reasons": list(
+                        dict.fromkeys(temperature_reasons + angle_reasons)
+                    ),
+                }
+            )
+    normalized["joint_stats"] = joint_rows
+    normalized["visual_joint_stats"] = joint_rows
+    normalized["events"] = [
+        {
+            **dict(event),
+            "event": event.get("event_type", "事件"),
+            "level": event.get("severity", "info"),
+            "at": f"+{float(event.get('elapsed_seconds', 0.0)):.3f}s",
+        }
+        for event in report.get("events", [])
+        if isinstance(event, Mapping)
+    ]
+    return normalized
+
+
 def _axis_label(axis: object) -> str:
     text = str(axis)
     if len(text) == 4 and text[0] == "L" and text[2] == "J":
@@ -217,6 +431,8 @@ def _xlsxwriter_module() -> Any:
 def generate_inspection_workbook(
     report: Mapping[str, object],
     destination: str | Path,
+    *,
+    include_stage_sheet: bool | None = None,
 ) -> Path:
     """Write one atomic, coloured .xlsx workbook and return its final path."""
 
@@ -257,7 +473,10 @@ def generate_inspection_workbook(
     formats = _create_formats(workbook)
     try:
         _write_overview_sheet(workbook, formats, report, log_data, log_error)
-        _write_stage_sheet(workbook, formats, report)
+        if include_stage_sheet is None:
+            include_stage_sheet = bool(report.get("show_stage_results", True))
+        if include_stage_sheet:
+            _write_stage_sheet(workbook, formats, report)
         _write_temperature_sheet(workbook, formats, report, log_data, log_error)
         _write_angle_sheet(workbook, formats, report, log_data, log_error)
         workbook.close()
@@ -273,6 +492,21 @@ def generate_inspection_workbook(
             pass
         raise
     return target
+
+
+def generate_timed_run_workbook(
+    report: Mapping[str, object],
+    destination: str | Path,
+) -> tuple[Path, dict[str, object]]:
+    """Generate the shared three-sheet workbook for timed/unlimited runs."""
+
+    normalized = normalize_timed_run_report(report)
+    path = generate_inspection_workbook(
+        normalized,
+        destination,
+        include_stage_sheet=False,
+    )
+    return path, normalized
 
 
 def _create_formats(workbook: Any) -> dict[str, Any]:
@@ -357,12 +591,18 @@ def _write_overview_sheet(
             key=lambda item: str(item[0]),
         )
     ) or "-"
+    planned_value = report.get("planned_seconds")
+    planned_text = (
+        "不限时"
+        if planned_value is None
+        else f"{_number(planned_value) or 0.0:g}秒"
+    )
     info = (
         ("运行ID", report.get("run_id") or "-"),
         ("检测模式", report.get("test_mode") or "-"),
         ("开始时间", report.get("started_at") or "-"),
         ("结束时间", report.get("ended_at") or "-"),
-        ("计划/实际", f"{report.get('planned_seconds') or 0}秒 / {_number(report.get('actual_seconds')) or 0.0:.3f}秒"),
+        ("计划/实际", f"{planned_text} / {_number(report.get('actual_seconds')) or 0.0:.3f}秒"),
         ("温度预警阈值", f"{report.get('temperature_warning_celsius') or 65}°C"),
         ("反馈/曲线间隔", f"{report.get('feedback_interval_seconds') or 1}秒 / {report.get('chart_log_interval_seconds') or 2}秒"),
         ("硬熔断关节", "、".join(str(item) for item in report.get("hard_fused_axes", [])) or "无"),
@@ -377,14 +617,16 @@ def _write_overview_sheet(
     sheet.merge_range("D4:H7", f"总结果：{STATUS_TEXT[result]}", formats[f"card_{result}"])
     stages = report.get("stages") if isinstance(report.get("stages"), Sequence) else []
     joints = report.get("joint_stats") if isinstance(report.get("joint_stats"), Sequence) else []
-    for row, (label, items, field) in enumerate(
+    summary_items = []
+    if report.get("show_stage_results", True):
+        summary_items.append(("流程", stages, "status"))
+    summary_items.extend(
         (
-            ("流程", stages, "status"),
             ("关节温度", joints, "temperature_status"),
             ("关节角度", joints, "angle_status"),
-        ),
-        start=8,
-    ):
+        )
+    )
+    for row, (label, items, field) in enumerate(summary_items, start=8):
         summary, status = _status_summary(items, field)
         sheet.merge_range(
             row, 3, row, 7, f"{label}：{summary}", formats[f"status_{status}"]
@@ -494,7 +736,6 @@ def _write_stage_sheet(workbook: Any, formats: Mapping[str, Any], report: Mappin
         )
     last_row = max(1, len(stages))
     sheet.autofilter(0, 0, last_row, len(headers) - 1)
-    sheet.freeze_panes(1, 2)
     sheet.set_landscape()
     sheet.fit_to_pages(1, 0)
     sheet.repeat_rows(0)
@@ -626,8 +867,6 @@ def _write_temperature_sheet(
                 cell_format = text_format
             sheet.write(row, column, value, cell_format)
         sheet.set_row(row, _wrapped_row_height((values[0], 22), (values[-1], 58)))
-    sheet.freeze_panes(5, 2)
-
     data_start = 68
     elapsed, motor = _time_grid(log_data, "motor")
     _, driver = _time_grid(log_data, "driver")
@@ -663,7 +902,9 @@ def _write_temperature_sheet(
 def _insert_temperature_charts(workbook: Any, sheet: Any, header_row: int, point_count: int, helper_col: int) -> None:
     first_row = header_row + 1
     last_row = header_row + point_count
-    anchors = ((23, 0), (23, 18), (45, 0), (45, 18))
+    # Keep the two chart columns adjacent.  Anchoring the right charts on the
+    # hidden helper columns makes WPS/Excel preserve a large horizontal gap.
+    anchors = ((23, 0), (23, 8), (45, 0), (45, 8))
     for leg in range(1, 5):
         chart = workbook.add_chart({"type": "line"})
         for joint in range(1, 5):
@@ -738,8 +979,6 @@ def _write_angle_sheet(
                 cell_format = text_format
             sheet.write(row, column, value, cell_format)
         sheet.set_row(row, _wrapped_row_height((values[0], 22), (values[-1], 64)))
-    sheet.freeze_panes(5, 2)
-
     data_start = 68
     elapsed, angles = _time_grid(log_data, "angle")
     # Keep chart helper data clear of the visible summary columns.
@@ -768,7 +1007,7 @@ def _write_angle_sheet(
 def _insert_angle_charts(workbook: Any, sheet: Any, header_row: int, point_count: int, helper_col: int) -> None:
     first_row = header_row + 1
     last_row = header_row + point_count
-    anchors = ((23, 0), (23, 12), (45, 0), (45, 12))
+    anchors = ((23, 0), (23, 6), (45, 0), (45, 6))
     for leg in range(1, 5):
         chart = workbook.add_chart({"type": "line"})
         for joint in range(1, 5):

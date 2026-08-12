@@ -54,11 +54,11 @@ class OneClickInspectionUiTests(unittest.TestCase):
 
     def test_two_named_one_click_buttons_are_available_while_disconnected(self) -> None:
         self.assertEqual(self.window.quick_inspection_button.text(), "快速检测（约5分钟）")
-        self.assertEqual(self.window.complete_inspection_button.text(), "一键检测（约1小时）")
+        self.assertEqual(self.window.complete_inspection_button.text(), "一键检测（约15分钟）")
         self.assertTrue(self.window.quick_inspection_button.isEnabled())
         self.assertTrue(self.window.complete_inspection_button.isEnabled())
         self.assertIn("21项/300秒", self.window.quick_inspection_button.toolTip())
-        self.assertIn("49项/3120秒", self.window.complete_inspection_button.toolTip())
+        self.assertIn("7项/780秒", self.window.complete_inspection_button.toolTip())
 
     def test_two_one_click_buttons_remain_side_by_side_at_1366_width(self) -> None:
         self.window.resize(1366, 768)
@@ -171,7 +171,48 @@ class OneClickInspectionUiTests(unittest.TestCase):
         launch.assert_called_once_with(self.window._inspection_generation)
         connect.assert_not_called()
         self.assertEqual(self.window._countdown_adopted_seconds, 45)
-        self.assertEqual(len(self.window._inspection_phases), 49)
+        self.assertEqual(len(self.window._inspection_phases), 7)
+
+    def test_one_click_status_shows_phase_and_total_remaining_countdowns(self) -> None:
+        self.window._inspection_active = True
+        self.window._inspection_mode = "complete"
+        self.window._inspection_phases = COMPLETE_CHECK_PHASES
+        session = OneClickInspectionSession(
+            Path(self.temporary.name) / "countdown-report",
+            run_id="countdown-display",
+            phases=COMPLETE_CHECK_PHASES,
+            test_mode="complete",
+        )
+        self.window._inspection_session = session
+        session.phase_started(1, captured_ns=session.start_ns)
+        self.window._inspection_last_remote_phase_index = 1
+
+        with patch(
+            "ui.main_window.time.monotonic_ns",
+            return_value=session.start_ns + 23_000_000_000,
+        ):
+            self.window._refresh_active_countdown_display()
+
+        status = self.window.countdown_status_label.text()
+        self.assertIn("1/7", status)
+        self.assertIn(COMPLETE_CHECK_PHASES[0].display_name, status)
+        self.assertIn("本项剩余", status)
+        self.assertIn("总流程计划运动剩余", status)
+        self.assertIn(self.window._format_countdown(37), status)
+        self.assertIn(self.window._format_countdown(757), status)
+
+        session.phase_finished(captured_ns=session.start_ns + 60_000_000_000)
+        session.phase_started(5, captured_ns=session.start_ns + 70_000_000_000)
+        self.window._inspection_last_remote_phase_index = 5
+        with patch(
+            "ui.main_window.time.monotonic_ns",
+            return_value=session.start_ns + 93_000_000_000,
+        ):
+            self.window._refresh_active_countdown_display()
+        status = self.window.countdown_status_label.text()
+        self.assertIn("5/7", status)
+        self.assertIn(self.window._format_countdown(97), status)
+        self.assertIn(self.window._format_countdown(517), status)
 
     def test_launch_builds_process_per_stage_supervisor_without_dynamic_schedule(self) -> None:
         self.window._inspection_active = True
@@ -509,7 +550,7 @@ class OneClickInspectionUiTests(unittest.TestCase):
         relaunch.assert_not_called()
         show_report.assert_called_once()
 
-    def test_all_49_phase_markers_finish_once_when_remote_completion_is_verified(self) -> None:
+    def test_all_7_phase_markers_finish_once_when_remote_completion_is_verified(self) -> None:
         self.window._inspection_active = True
         self.window._inspection_mode = "complete"
         self.window._inspection_phases = COMPLETE_CHECK_PHASES
@@ -522,7 +563,7 @@ class OneClickInspectionUiTests(unittest.TestCase):
         )
         lines = [
             (
-                f"CD1_INSPECTION_PHASE index={phase.index} count=49 "
+                f"CD1_INSPECTION_PHASE index={phase.index} count=7 "
                 f"mask=0x{phase.axis_mask:04X} elapsed_ns={phase.index}"
             )
             for phase in COMPLETE_CHECK_PHASES
@@ -552,7 +593,7 @@ class OneClickInspectionUiTests(unittest.TestCase):
                 new_callable=PropertyMock,
                 return_value="",
             ),
-            patch.object(self.window.robot, "logs_after", return_value=(49, lines)),
+            patch.object(self.window.robot, "logs_after", return_value=(7, lines)),
             patch.object(self.window.robot, "telemetry_after", return_value=(0, [])),
             patch.object(self.window, "_drain_temperature_worker"),
             patch.object(self.window, "_record_inspection_missing_if_due"),
@@ -563,8 +604,8 @@ class OneClickInspectionUiTests(unittest.TestCase):
             self.window._poll_state()
 
         self.assertEqual(self.window._inspection_report["stop_reason"], "inspection_complete")
-        self.assertEqual(len(self.window._inspection_report["stages"]), 49)
-        self.assertEqual(self.window._inspection_last_remote_phase_index, 49)
+        self.assertEqual(len(self.window._inspection_report["stages"]), 7)
+        self.assertEqual(self.window._inspection_last_remote_phase_index, 7)
         show_report.assert_called_once()
 
 
@@ -575,13 +616,14 @@ class OneClickInspectionReportUiTests(unittest.TestCase):
 
     def test_empty_or_missing_curve_report_is_stable(self) -> None:
         report = {
-            "test_name": "一键检测（约1小时）",
+            "test_name": "一键检测（约15分钟）",
             "result": "failure",
             "stages": [],
             "joint_stats": [],
             "temperature_log_path": "Z:/does-not-exist.txt",
         }
         dialog = OneClickInspectionReportDialog(report)
+        self.assertTrue(dialog.isMaximized())
         self.assertEqual(dialog.tabs.count(), 4)
         self.assertEqual(
             [dialog.tabs.tabText(index) for index in range(dialog.tabs.count())],
@@ -593,7 +635,29 @@ class OneClickInspectionReportUiTests(unittest.TestCase):
         self.assertEqual(dialog.save_excel_button.text(), "Excel另存为…")
         dialog.close()
 
-    def test_49_stage_rows_and_16_joint_rows_are_rendered(self) -> None:
+    def test_light_report_surfaces_use_high_contrast_black_text(self) -> None:
+        dialog = OneClickInspectionReportDialog(
+            {
+                "test_name": "定时检测",
+                "result": "failure",
+                "show_stage_results": False,
+                "run_id": "contrast-check",
+                "joint_stats": [],
+            }
+        )
+        self.assertEqual(
+            dialog.overview_table.item(0, 0).foreground().color().name(),
+            "#111111",
+        )
+        self.assertEqual(
+            dialog.overview_table.item(0, 1).foreground().color().name(),
+            "#111111",
+        )
+        self.assertIn("color: #111111", dialog.overview_table.styleSheet())
+        self.assertIn("color: #000000", dialog.tabs.styleSheet())
+        dialog.close()
+
+    def test_7_stage_rows_and_16_joint_rows_are_rendered(self) -> None:
         stages = [
             {
                 **phase.to_dict(),
@@ -629,13 +693,13 @@ class OneClickInspectionReportUiTests(unittest.TestCase):
         ]
         dialog = OneClickInspectionReportDialog(
             {
-                "test_name": "一键检测（约1小时）",
+                "test_name": "一键检测（约15分钟）",
                 "result": "warning",
                 "stages": stages,
                 "joint_stats": joints,
             }
         )
-        self.assertEqual(dialog.stage_table.rowCount(), 49)
+        self.assertEqual(dialog.stage_table.rowCount(), 7)
         self.assertEqual(dialog.joint_table.rowCount(), 16)
         self.assertEqual(dialog.angle_table.rowCount(), 16)
         self.assertEqual(dialog.stage_table.item(0, 7).text(), "预警")

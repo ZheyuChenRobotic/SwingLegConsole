@@ -46,6 +46,21 @@ def sample(angle: float = 0.0, motor: float = 40.0, driver: float = 42.0) -> dic
     }
 
 
+def full_feedback(
+    axis: str = "L1J1",
+    axis_sample: dict | None = None,
+    *,
+    background_angle: float = 0.0,
+) -> dict[str, dict]:
+    result = {
+        f"L{leg}J{joint}": sample(background_angle, 40.0, 42.0)
+        for leg in range(1, 5)
+        for joint in range(1, 5)
+    }
+    result[axis] = axis_sample or sample(background_angle, 40.0, 42.0)
+    return result
+
+
 class TimedRunStabilitySessionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -87,7 +102,11 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         for elapsed in seconds:
             angle = 10.0 if constant else float(elapsed % 5)
             session.record_feedback(
-                {axis: sample(angle, 40.0 + elapsed / 100, 42.0 + elapsed / 100)},
+                full_feedback(
+                    axis,
+                    sample(angle, 40.0 + elapsed / 100, 42.0 + elapsed / 100),
+                    background_angle=float(elapsed % 5),
+                ),
                 captured_ns=self.clock.at_seconds(elapsed),
             )
 
@@ -120,7 +139,8 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertAlmostEqual(stats["driver_temperature_average_c"], 42.05)
         self.assertEqual(stats["driver_temperature_max_c"], 42.1)
         self.assertEqual(stats["assessment"], "normal")
-        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
+        self.assertEqual(len(report["joint_stats"]), 16)
+        self.assertFalse(report["joint_stats"]["L1J2"]["selected_for_motion"])
 
         required = {
             "run_id",
@@ -151,7 +171,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             Path(report["summary_text_path"]).read_text(encoding="utf-8"),
         )
         summary = Path(report["summary_text_path"]).read_text(encoding="utf-8")
-        self.assertIn("一眼结论：\n- 全部成功：本次实际测试的 1 个关节", summary)
+        self.assertIn("一眼结论：\n- 全部成功：本次实际测试的 16 个关节", summary)
 
     def test_timed_manual_early_stop_and_unconfirmed_stop_fail(self) -> None:
         session = self.make_session(run_id="early")
@@ -188,11 +208,11 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             ended_ns=self.clock.at_seconds(10),
         )
         self.assertEqual(report["result"], "success")
-        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
+        self.assertEqual(len(report["joint_stats"]), 16)
         self.assertEqual(report["hard_fused_axes"], ["L1J2"])
         records = load_recoverable_records(session.incremental_jsonl_path)
         self.assertTrue(
-            all("L1J2" not in record.get("samples", {}) for record in records)
+            any("L1J2" in record.get("samples", {}) for record in records)
         )
 
     def test_missing_data_is_only_a_final_failure_and_session_keeps_accepting_input(
@@ -200,7 +220,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
     ) -> None:
         session = self.make_session(planned_seconds=40, run_id="read-failure")
         session.record_feedback(
-            {"L1J1": sample(1)}, captured_ns=self.clock.at_seconds(0)
+            full_feedback("L1J1", sample(1)), captured_ns=self.clock.at_seconds(0)
         )
         missing = session.record_feedback_missing(
             "historical replay gap", captured_ns=self.clock.at_seconds(31)
@@ -209,7 +229,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertFalse(session.finalized)
         # A later sample is still accepted: feedback problems never interrupt.
         session.record_feedback(
-            {"L1J1": sample(2)}, captured_ns=self.clock.at_seconds(32)
+            full_feedback("L1J1", sample(2)), captured_ns=self.clock.at_seconds(32)
         )
         report = session.finalize(
             stop_reason="timer_expired",
@@ -241,6 +261,27 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertEqual(stats["assessment"], "failed")
         self.assertTrue(any("长时间不动" in reason for reason in stats["reasons"]))
 
+    def test_unselected_static_joints_are_recorded_but_never_fail_stationary(self) -> None:
+        session = self.make_session(planned_seconds=61, run_id="unselected-static")
+        for elapsed in range(62):
+            session.record_feedback(
+                full_feedback(
+                    "L1J1",
+                    sample(float(elapsed % 2)),
+                    background_angle=5.0,
+                ),
+                captured_ns=self.clock.at_seconds(elapsed),
+            )
+        report = session.finalize(
+            stop_reason="timer_expired",
+            stop_confirmed=True,
+            ended_ns=self.clock.at_seconds(61),
+        )
+        self.assertEqual(report["result"], "success")
+        self.assertFalse(report["joint_stats"]["L1J2"]["selected_for_motion"])
+        self.assertFalse(report["joint_stats"]["L1J2"]["long_time_stationary"])
+        self.assertEqual(report["joint_stats"]["L1J2"]["angle_range_deg"], 0.0)
+
     def test_motor_or_driver_temperature_at_zero_for_thirty_seconds_fails(
         self,
     ) -> None:
@@ -258,13 +299,11 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
                     motor = 0.0 if sensor == "motor" else 40.0
                     driver = 0.0 if sensor == "driver" else 42.0
                     session.record_feedback(
-                        {
-                            "L1J1": sample(
-                                float(elapsed % 2),
-                                motor,
-                                driver,
-                            )
-                        },
+                        full_feedback(
+                            "L1J1",
+                            sample(float(elapsed % 2), motor, driver),
+                            background_angle=float(elapsed % 2),
+                        ),
                         captured_ns=self.clock.at_seconds(elapsed),
                     )
                 report = session.finalize(
@@ -298,11 +337,15 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         )
         for elapsed in range(30):
             session.record_feedback(
-                {"L1J1": sample(float(elapsed % 2), 0.0, 42.0)},
+                full_feedback(
+                    "L1J1",
+                    sample(float(elapsed % 2), 0.0, 42.0),
+                    background_angle=float(elapsed % 2),
+                ),
                 captured_ns=self.clock.at_seconds(elapsed),
             )
         session.record_feedback(
-            {"L1J1": sample(0.0, 40.0, 42.0)},
+            full_feedback("L1J1", sample(0.0, 40.0, 42.0)),
             captured_ns=self.clock.at_seconds(30),
         )
         report = session.finalize(
@@ -321,10 +364,10 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
     ) -> None:
         session = self.make_session(planned_seconds=30, run_id="exact-thirty")
         session.record_feedback(
-            {"L1J1": sample(0)}, captured_ns=self.clock.at_seconds(0)
+            full_feedback("L1J1", sample(0)), captured_ns=self.clock.at_seconds(0)
         )
         session.record_feedback(
-            {"L1J1": sample(1)}, captured_ns=self.clock.at_seconds(30)
+            full_feedback("L1J1", sample(1)), captured_ns=self.clock.at_seconds(30)
         )
         self.assertFalse(session.finalized)
         report = session.finalize(
@@ -337,7 +380,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertEqual(stats["longest_read_interval_seconds"], 30.0)
         self.assertEqual(report["result"], "failure")
 
-    def test_selected_axis_without_any_data_fails_but_unselected_does_not(self) -> None:
+    def test_all_16_axes_without_data_fail_at_finalize(self) -> None:
         session = self.make_session(run_id="never-data")
         for elapsed in range(11):
             session.record_feedback_missing(
@@ -353,7 +396,10 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         selected = report["joint_stats"]["L1J1"]
         self.assertEqual(selected["assessment"], "failed")
         self.assertTrue(any("从未获得" in reason for reason in selected["reasons"]))
-        self.assertEqual(set(report["joint_stats"]), {"L1J1"})
+        self.assertEqual(len(report["joint_stats"]), 16)
+        self.assertTrue(
+            all(stat["assessment"] == "failed" for stat in report["joint_stats"].values())
+        )
 
     def test_longest_gap_is_informational_when_completeness_is_normal(
         self,
@@ -367,11 +413,15 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
                 )
             else:
                 session.record_feedback(
-                    {"L1J1": sample(elapsed % 5)},
+                    full_feedback(
+                        "L1J1",
+                        sample(elapsed % 5),
+                        background_angle=float(elapsed % 5),
+                    ),
                     captured_ns=self.clock.at_seconds(elapsed),
                 )
         session.record_feedback(
-            {"L1J1": sample(0)}, captured_ns=self.clock.at_seconds(100)
+            full_feedback("L1J1", sample(0)), captured_ns=self.clock.at_seconds(100)
         )
         report = session.finalize(
             stop_reason="timer_expired",
@@ -389,10 +439,10 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
     ) -> None:
         session = self.make_session(planned_seconds=11, run_id="gap-report-only")
         session.record_feedback(
-            {"L1J1": sample(0)}, captured_ns=self.clock.at_seconds(0)
+            full_feedback("L1J1", sample(0)), captured_ns=self.clock.at_seconds(0)
         )
         session.record_feedback(
-            {"L1J1": sample(1)}, captured_ns=self.clock.at_seconds(11)
+            full_feedback("L1J1", sample(1)), captured_ns=self.clock.at_seconds(11)
         )
         report = session.finalize(
             stop_reason="timer_expired",
@@ -433,7 +483,11 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
                         )
                     else:
                         session.record_feedback(
-                            {"L1J1": sample(elapsed % 7)},
+                            full_feedback(
+                                "L1J1",
+                                sample(elapsed % 7),
+                                background_angle=float(elapsed % 7),
+                            ),
                             captured_ns=self.clock.at_seconds(elapsed),
                         )
 
@@ -480,7 +534,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             run_id="headline-failure",
         )
         session.record_feedback(
-            {"L1J2": sample(1.0, 111.2, 45.0)},
+            full_feedback("L1J2", sample(1.0, 111.2, 45.0), background_angle=1.0),
             captured_ns=self.clock.at_seconds(0),
         )
         session.record_feedback_missing(
@@ -516,12 +570,12 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             "左前腿 髋关节完整率低：完整率 33.33%，低于 70% 失败阈值",
             conclusion,
         )
-        self.assertNotIn("右前腿", summary)
+        self.assertIn("右前腿", summary)
 
     def test_recoverable_jsonl_ignores_only_truncated_last_record(self) -> None:
         session = self.make_session(run_id="recovery")
         session.record_feedback(
-            {"L1J1": sample(1)}, captured_ns=self.clock.at_seconds(0)
+            full_feedback("L1J1", sample(1)), captured_ns=self.clock.at_seconds(0)
         )
         report = session.finalize(
             stop_reason="manual_stop",

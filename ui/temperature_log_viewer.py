@@ -39,7 +39,7 @@ from controller.temperature_session_log import (
 )
 from ui.temperature_history_chart import TemperatureHistoryChart
 from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
-from ui.timed_run_report_dialog import TimedRunReportDialog
+from controller.inspection_excel_report import normalize_timed_run_report
 
 
 @dataclass(frozen=True)
@@ -299,7 +299,7 @@ def default_report_dialog_factory(
 ) -> QDialog:
     if str(report.get("format") or "") == "CD1_ONE_CLICK_INSPECTION_REPORT_V1":
         return OneClickInspectionReportDialog(report, parent)
-    return TimedRunReportDialog(report, parent)
+    return OneClickInspectionReportDialog(normalize_timed_run_report(report), parent)
 
 
 class TemperatureLogViewerDialog(QDialog):
@@ -664,6 +664,7 @@ class TemperatureLogViewerDialog(QDialog):
             return
         try:
             dialog = self.report_dialog_factory(entry.report, self)
+            dialog.showMaximized()
             dialog.exec_()
         except Exception as exc:  # noqa: BLE001 - third-party Qt dialog boundary
             QMessageBox.warning(self, "运行报告打开失败", str(exc))

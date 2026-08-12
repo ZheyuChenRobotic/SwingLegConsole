@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, PropertyMock, call, patch
 
@@ -19,7 +20,7 @@ from controller.joint_feedback import (
 )
 from tests.test_joint_feedback import cdr_payload
 from ui.main_window import MainWindow
-from ui.timed_run_report_dialog import TimedRunDetailedReportDialog
+from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -366,20 +367,41 @@ class TimedRunMainWindowTests(unittest.TestCase):
         self.assertIsNotNone(report)
         assert report is not None
         self.assertEqual(report["result"], "success")
-        self.assertEqual(len(report["joint_stats"]), 1)
+        self.assertEqual(len(report["joint_stats"]), 16)
         self.assertEqual(report["joint_stats"][0]["leg"], 1)
         self.assertEqual(report["joint_stats"][0]["joint"], 1)
+        self.assertTrue(report["joint_stats"][0]["selected_for_motion"])
+        self.assertFalse(report["joint_stats"][1]["selected_for_motion"])
         summary_path = Path(report["summary_text_path"])
         summary = summary_path.read_text(encoding="utf-8")
         self.assertIn("左前腿 侧摆关节", summary)
         self.assertIn("电机平均/最高", summary)
         self.assertIn("swing_frequency=0.1", summary)
-        detail = TimedRunDetailedReportDialog(report)
-        self.assertIn("swing_frequency=0.1", detail.parameters_label.text())
-        self.assertIn("左前腿 侧摆关节", detail.basic_table.item(6, 1).text())
+        excel_path = Path(str(report["excel_path"]))
+        self.assertTrue(excel_path.is_file())
+        with zipfile.ZipFile(excel_path) as archive:
+            workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")
+            shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+        self.assertEqual(workbook_xml.count("<sheet "), 3)
+        self.assertIn("主页面", workbook_xml)
+        self.assertNotIn("流程结果", workbook_xml)
+        self.assertIn("关节温度", workbook_xml)
+        self.assertIn("关节角度", workbook_xml)
+        self.assertNotIn("流程：成功", shared_strings)
+        detail = OneClickInspectionReportDialog(report)
+        self.assertTrue(detail.isMaximized())
+        self.assertEqual(detail.tabs.count(), 3)
+        self.assertEqual(
+            [detail.tabs.tabText(index) for index in range(detail.tabs.count())],
+            ["主页面", "关节温度", "关节角度"],
+        )
+        self.assertEqual(detail.joint_table.rowCount(), 16)
+        self.assertEqual(detail.save_excel_button.text(), "Excel另存为…")
+        self.assertTrue(detail.save_excel_button.isEnabled())
+        self.assertFalse(hasattr(detail, "save_summary_button"))
         detail.close()
 
-    def test_three_enabled_axes_are_the_only_feedback_copied_to_run_artifacts(
+    def test_all_16_feedback_axes_are_copied_but_only_selected_axes_move(
         self,
     ) -> None:
         self.window.robot._host_label = "offline-history"
@@ -400,11 +422,15 @@ class TimedRunMainWindowTests(unittest.TestCase):
         self.assertIsNotNone(report)
         assert report is not None
         self.assertEqual(
-            {(item["leg"], item["joint"]) for item in report["joint_stats"]},
+            {
+                (item["leg"], item["joint"])
+                for item in report["joint_stats"]
+                if item["selected_for_motion"]
+            },
             {(1, 1), (1, 2), (2, 3)},
         )
         raw_report = json.loads(Path(report["json_path"]).read_text(encoding="utf-8"))
-        self.assertEqual(set(raw_report["joint_stats"]), {"L1J1", "L1J2", "L2J3"})
+        self.assertEqual(len(raw_report["joint_stats"]), 16)
         records = [
             json.loads(line)
             for line in Path(report["incremental_jsonl_path"])
@@ -413,7 +439,7 @@ class TimedRunMainWindowTests(unittest.TestCase):
             if line.strip()
         ]
         feedback = next(record for record in records if record["record_type"] == "feedback")
-        self.assertEqual(set(feedback["samples"]), {"L1J1", "L1J2", "L2J3"})
+        self.assertEqual(len(feedback["samples"]), 16)
         temperature_rows = [
             line.split("\t")
             for line in Path(report["temperature_log_path"])
@@ -421,10 +447,10 @@ class TimedRunMainWindowTests(unittest.TestCase):
             .splitlines()
             if line[:4].isdigit()
         ]
-        self.assertEqual(len(temperature_rows), 3)
+        self.assertEqual(len(temperature_rows), 16)
         self.assertEqual(
             {(int(row[2]), int(row[3])) for row in temperature_rows},
-            {(1, 1), (1, 2), (2, 3)},
+            {(leg, joint) for leg in range(1, 5) for joint in range(1, 5)},
         )
 
     def test_global_100_degree_hard_limit_covers_every_active_run_mode(
@@ -534,7 +560,7 @@ class TimedRunMainWindowTests(unittest.TestCase):
         run_task.assert_called_once()
         self.assertEqual(self.window._timed_run_stop_reason, "high_temperature")
         stop_complete = run_task.call_args.args[2]
-        with patch("ui.main_window.TimedRunReportDialog") as report_dialog:
+        with patch.object(self.window, "_show_timed_run_report") as report_dialog:
             stop_complete("VENDOR_CTRL_C_ACKNOWLEDGED")
         report_dialog.assert_called_once()
         self.assertFalse(self.window._timed_run_active)
@@ -578,7 +604,7 @@ class TimedRunMainWindowTests(unittest.TestCase):
                 side_effect=RuntimeError("offline worker scheduling failure"),
             ),
             patch.object(self.window, "_show_error") as show_error,
-            patch("ui.main_window.TimedRunReportDialog") as report_dialog,
+            patch.object(self.window, "_show_timed_run_report") as report_dialog,
         ):
             self.window._request_test_stop("manual_stop")
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Overview plus three auditable report views for 21/49-stage inspections."""
+"""Overview plus three auditable report views for quick/one-click inspections."""
 
 import math
 import shutil
@@ -45,6 +45,25 @@ AXIS_COLORS = (
     "#F97316", "#60A5FA", "#E879F9", "#2DD4BF",
     "#FACC15", "#818CF8", "#F472B6", "#A3E635",
 )
+REPORT_LIGHT_SURFACE_TEXT = QColor("#111111")
+REPORT_LIGHT_SURFACE_STYLESHEET = """
+QTableWidget {
+    color: #111111;
+    background-color: #FFFFFF;
+    gridline-color: #D1D5DB;
+    selection-color: #000000;
+    selection-background-color: #BFDBFE;
+}
+QHeaderView::section {
+    color: #111111;
+    background-color: #F3F4F6;
+    border: 0;
+    border-right: 1px solid #D1D5DB;
+    border-bottom: 1px solid #D1D5DB;
+    padding: 5px;
+    font-weight: 700;
+}
+"""
 
 
 @dataclass(frozen=True)
@@ -268,9 +287,14 @@ class OneClickInspectionReportDialog(QDialog):
     def __init__(self, report: Mapping[str, Any] | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.report = dict(report or {})
+        self.show_stage_results = bool(self.report.get("show_stage_results", True))
         self.setWindowTitle(f"{self.report.get('test_name') or '一键检测'}报告 - CD1关节测试控制台")
         self.resize(1240, 820)
         self.setMinimumSize(900, 600)
+        # The status tables and trend chart need the available screen area.
+        # Set the state here so both newly-finished and historical reports use
+        # the same maximized presentation.
+        self.setWindowState(self.windowState() | Qt.WindowMaximized)
 
         root = QVBoxLayout(self)
         title = QLabel(str(self.report.get("test_name") or "一键检测总报告"))
@@ -278,13 +302,18 @@ class OneClickInspectionReportDialog(QDialog):
         root.addWidget(title)
         result = str(self.report.get("result") or "failure")
         background, foreground = STATUS_COLORS.get(result, STATUS_COLORS["failure"])
-        summary = QLabel(
-            f"总结果：{STATUS_TEXT.get(result, '失败')}  ·  "
-            f"环节：{len(self.report.get('stages') or [])}  ·  "
-            f"计划/实际：{_value_text(self.report.get('planned_seconds'), '秒', 0)} / "
-            f"{_value_text(self.report.get('actual_seconds'), '秒', 1)}  ·  "
-            f"控制进程停止已确认：{'是' if self.report.get('stop_confirmed') else '否'}"
+        summary_parts = [f"总结果：{STATUS_TEXT.get(result, '失败')}"]
+        if self.show_stage_results:
+            summary_parts.append(f"环节：{len(self.report.get('stages') or [])}")
+        planned = self.report.get("planned_seconds")
+        planned_text = "不限时" if planned is None else _value_text(planned, "秒", 0)
+        summary_parts.extend(
+            (
+                f"计划/实际：{planned_text} / {_value_text(self.report.get('actual_seconds'), '秒', 1)}",
+                f"控制进程停止已确认：{'是' if self.report.get('stop_confirmed') else '否'}",
+            )
         )
+        summary = QLabel("  ·  ".join(summary_parts))
         summary.setWordWrap(True)
         summary.setStyleSheet(
             f"background: {background.name()}; color: {foreground.name()}; "
@@ -294,8 +323,13 @@ class OneClickInspectionReportDialog(QDialog):
         root.addWidget(summary)
 
         self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabBar::tab { color: #111111; background: #E5E7EB; padding: 8px 16px; }"
+            "QTabBar::tab:selected { color: #000000; background: #FFFFFF; font-weight: 700; }"
+        )
         self.tabs.addTab(self._overview_tab(), "主页面")
-        self.tabs.addTab(self._stage_tab(), "流程结果")
+        if self.show_stage_results:
+            self.tabs.addTab(self._stage_tab(), "流程结果")
         self.tabs.addTab(self._joint_signal_tab("temperature"), "关节温度")
         self.tabs.addTab(self._joint_signal_tab("angle"), "关节角度")
         root.addWidget(self.tabs, 1)
@@ -309,6 +343,9 @@ class OneClickInspectionReportDialog(QDialog):
         buttons.addStretch(1)
         save_button = QPushButton("Excel另存为…")
         self.save_excel_button = save_button
+        save_button.setEnabled(Path(str(self.report.get("excel_path") or "")).is_file())
+        if not save_button.isEnabled():
+            save_button.setToolTip("正式Excel尚未生成或已被移动")
         save_button.clicked.connect(self.save_excel_as)
         buttons.addWidget(save_button)
         close_button = QPushButton("关闭")
@@ -339,8 +376,12 @@ class OneClickInspectionReportDialog(QDialog):
         self.overview_table = table
         table.setHorizontalHeaderLabels(("项目", "值"))
         for row, (name, value) in enumerate(rows):
-            table.setItem(row, 0, QTableWidgetItem(str(name)))
-            table.setItem(row, 1, QTableWidgetItem(str(value)))
+            name_item = QTableWidgetItem(str(name))
+            value_item = QTableWidgetItem(str(value))
+            name_item.setForeground(REPORT_LIGHT_SURFACE_TEXT)
+            value_item.setForeground(REPORT_LIGHT_SURFACE_TEXT)
+            table.setItem(row, 0, name_item)
+            table.setItem(row, 1, value_item)
         self._configure_table(table)
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -529,6 +570,10 @@ class OneClickInspectionReportDialog(QDialog):
 
     @staticmethod
     def _configure_table(table: QTableWidget) -> None:
+        # The application palette is dark, while native Windows table
+        # viewports are light.  Pin both the cell fallback and header text to
+        # near-black so report contents never inherit the pale global text.
+        table.setStyleSheet(REPORT_LIGHT_SURFACE_STYLESHEET)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setAlternatingRowColors(False)

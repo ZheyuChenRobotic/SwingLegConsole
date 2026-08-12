@@ -62,8 +62,8 @@ class TemperatureSessionLog:
 
     Incoming telemetry continues at 5 Hz.  The first complete snapshot is
     recorded immediately, then one snapshot is recorded every two monotonic
-    seconds.  Connection history keeps all 16 joints; a run-specific log may
-    include only that run's enabled axes. Every row repeats the full local
+    seconds. Connection history and run-specific logs keep all 16 joints by
+    default. Every row repeats the full local
     date/time so each data point remains self-describing when copied alone.
     """
 
