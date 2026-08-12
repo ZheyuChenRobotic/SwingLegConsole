@@ -47,20 +47,24 @@ class InspectionPlanTests(unittest.TestCase):
         self.assertEqual(phases[15].axes, ("L4J4",))
         self.assertEqual(phases[-1].axes, ALL_AXES)
 
-    def test_complete_plan_matches_worksheet_49_stages_and_3120_seconds(self) -> None:
+    def test_complete_plan_matches_optimized_7_stages_and_780_seconds(self) -> None:
         phases = build_complete_check_phases()
-        self.assertEqual(len(phases), 49)
-        self.assertEqual(sum(item.duration_seconds for item in phases), 3120)
-        self.assertEqual([item.duration_seconds for item in phases[:7]], [30, 30, 30, 30, 60, 90, 120])
-        self.assertEqual(phases[28].display_name, "左前、右前：侧摆关节联动")
-        self.assertEqual(phases[40].display_name, "右前、左后：侧摆关节联动")
+        self.assertEqual(len(phases), 7)
+        self.assertEqual(sum(item.duration_seconds for item in phases), 780)
+        self.assertEqual(
+            [item.duration_seconds for item in phases],
+            [60, 60, 60, 60, 120, 120, 300],
+        )
+        self.assertEqual([len(item.axes) for item in phases], [4, 4, 4, 4, 8, 12, 16])
+        self.assertEqual(phases[0].display_name, "四腿侧摆关节联动")
+        self.assertEqual(phases[4].display_name, "四腿侧摆与髋关节联动")
         self.assertEqual(phases[-1].display_name, "四腿16关节联动")
-        self.assertEqual(phases[-1].duration_seconds, 120)
+        self.assertEqual(phases[-1].duration_seconds, 300)
 
     def test_runtime_schedule_round_trips_through_robot_validator(self) -> None:
         for phases, expected_seconds in (
             (QUICK_CHECK_PHASES, 300),
-            (COMPLETE_CHECK_PHASES, 3120),
+            (COMPLETE_CHECK_PHASES, 780),
         ):
             encoded = encode_runtime_schedule(phases)
             normalized, masks, seconds = normalise_inspection_schedule(encoded)
@@ -157,7 +161,7 @@ class InspectionSessionTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.output = Path(self.temporary.name)
 
-    def test_complete_quick_run_is_green_and_writes_all_artifacts(self) -> None:
+    def test_complete_quick_run_is_green_and_keeps_internal_txt(self) -> None:
         start = 10 * SECOND
         session = OneClickInspectionSession(
             self.output,
@@ -192,21 +196,15 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertEqual(len(report["stages"]), 21)
         self.assertEqual(len(report["joint_stats"]), 16)
         self.assertTrue(all(stage["status"] == "success" for stage in report["stages"]))
-        for key in ("summary_text_path", "excel_path", "json_path", "jsonl_path"):
+        for key in ("excel_path", "json_path", "jsonl_path", "summary_text_path"):
             self.assertTrue(Path(str(report[key])).is_file(), key)
+        self.assertEqual(Path(str(report["summary_text_path"])), session.summary_text_path)
+        self.assertIn(
+            "CD1 快速检测（约5分钟）总报告",
+            session.summary_text_path.read_text(encoding="utf-8"),
+        )
         saved = json.loads(Path(str(report["json_path"])).read_text(encoding="utf-8"))
         self.assertEqual(saved["test_name"], "快速检测（约5分钟）")
-        summary = Path(str(report["summary_text_path"])).read_text(encoding="utf-8")
-        self.assertIn("【总体结论】", summary)
-        self.assertIn("流程统计：成功21、预警0、失败0（共21项）", summary)
-        self.assertIn("关节温度：成功16、预警0、失败0（共16项）", summary)
-        self.assertIn("关节角度：成功16、预警0、失败0（共16项）", summary)
-        self.assertIn("控制进程停止已确认：是", summary)
-        self.assertIn("未验证机械关节停稳", summary)
-        self.assertIn("【异常与预警】\n- 无", summary)
-        self.assertNotIn("每个流程状态", summary)
-        self.assertNotIn("流程01｜", summary)
-        self.assertLessEqual(len(summary.splitlines()), 25)
         jsonl_rows = [
             json.loads(line)
             for line in Path(str(report["jsonl_path"])).read_text(encoding="utf-8").splitlines()
@@ -220,7 +218,12 @@ class InspectionSessionTests(unittest.TestCase):
             names = set(archive.namelist())
             workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")
             shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+            main_xml = archive.read("xl/worksheets/sheet1.xml").decode("utf-8")
             stage_xml = archive.read("xl/worksheets/sheet2.xml").decode("utf-8")
+            temperature_xml = archive.read("xl/worksheets/sheet3.xml").decode("utf-8")
+            angle_xml = archive.read("xl/worksheets/sheet4.xml").decode("utf-8")
+            temperature_drawing = archive.read("xl/drawings/drawing1.xml").decode("utf-8")
+            angle_drawing = archive.read("xl/drawings/drawing2.xml").decode("utf-8")
         self.assertIn("主页面", workbook_xml)
         self.assertIn("流程结果", workbook_xml)
         self.assertIn("关节温度", workbook_xml)
@@ -228,7 +231,23 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertNotIn("16关节汇总", workbook_xml)
         self.assertEqual(workbook_xml.count("<sheet "), 4)
         self.assertIn("总结果：成功", shared_strings)
+        self.assertIn("流程：成功 21", shared_strings)
+        self.assertIn("关节温度：成功 16", shared_strings)
+        self.assertIn("关节角度：成功 16", shared_strings)
         self.assertTrue(any(name.startswith("xl/charts/chart") for name in names))
+        self.assertIn("<pane", main_xml)
+        self.assertNotIn("<pane", stage_xml)
+        self.assertNotIn("<pane", temperature_xml)
+        self.assertNotIn("<pane", angle_xml)
+        drawing_from_pattern = r"<xdr:from>.*?<xdr:col>(\d+)</xdr:col>"
+        self.assertEqual(
+            [int(value) for value in re.findall(drawing_from_pattern, temperature_drawing)],
+            [0, 8, 0, 8],
+        )
+        self.assertEqual(
+            [int(value) for value in re.findall(drawing_from_pattern, angle_drawing)],
+            [0, 6, 0, 6],
+        )
         # The operator report is intentionally concise: even the 16-axis final
         # stage remains a compact one-line summary instead of a very tall row.
         final_stage_row = re.search(
@@ -399,7 +418,7 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertEqual(target["temperature_status"], "failure")
         self.assertTrue(target["motor_zero_temperature_failure"])
 
-    def test_high_temperature_early_stop_marks_failure_and_keeps_49_rows(self) -> None:
+    def test_high_temperature_early_stop_marks_failure_and_keeps_7_rows(self) -> None:
         session = OneClickInspectionSession(
             self.output,
             start_ns=0,
@@ -422,17 +441,19 @@ class InspectionSessionTests(unittest.TestCase):
             ended_ns=3 * SECOND,
         )
         self.assertEqual(report["result"], "failure")
-        self.assertEqual(len(report["stages"]), 49)
+        self.assertEqual(len(report["stages"]), 7)
         self.assertEqual(report["stages"][0]["status"], "failure")
         self.assertTrue(all(item["status"] == "warning" for item in report["stages"][1:]))
         hottest = next(item for item in report["joint_stats"] if item["axis"] == "L1J1")
         self.assertEqual(hottest["temperature_status"], "failure")
         self.assertIn("达到66.0°C", "；".join(hottest["temperature_reasons"]))
-        summary = Path(str(report["summary_text_path"])).read_text(encoding="utf-8")
-        self.assertIn("异常与预警", summary)
-        self.assertIn("流程统计：成功0、预警48、失败1（共49项）", summary)
-        self.assertIn("环节01", summary)
-        self.assertNotIn("每个流程状态", summary)
+        self.assertEqual(Path(str(report["summary_text_path"])), session.summary_text_path)
+        self.assertTrue(session.summary_text_path.is_file())
+        with zipfile.ZipFile(str(report["excel_path"])) as archive:
+            shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+        self.assertIn("异常与预警前置说明", shared_strings)
+        self.assertIn("流程：成功 0　预警 6　失败 1", shared_strings)
+        self.assertIn("四腿侧摆关节联动", shared_strings)
 
     def test_hard_fused_active_axis_is_warning_not_false_stationary_failure(self) -> None:
         session = OneClickInspectionSession(

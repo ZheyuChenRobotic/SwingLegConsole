@@ -4,7 +4,7 @@ from __future__ import annotations
 
 The module deliberately contains no Qt, SSH, network, or robot-control code.
 It consumes already-observed one-hertz feedback and remote phase markers, then
-materialises an auditable JSON/JSONL/TXT report.  Ordinary quality failures do
+materialises an auditable Excel/JSON/JSONL/TXT report. Ordinary quality failures do
 not request a stop; the UI/controller layer owns the high-temperature and
 manual emergency-stop paths.
 """
@@ -180,11 +180,14 @@ QUICK_CHECK_PHASES = build_quick_check_phases()
 
 
 def build_complete_check_phases() -> tuple[QuickCheckPhase, ...]:
-    """Build the 49-stage plan from the supplied CD1(S10) acceptance sheet."""
+    """Build the optimized seven-stage all-leg inspection plan.
+
+    The 10 seconds shown in the source worksheet is an estimated process
+    switching overhead, not a mandatory dwell.  The supervisor starts the
+    next phase as soon as the previous control process has stopped.
+    """
 
     phases: list[QuickCheckPhase] = []
-    leg_names = {1: "左前腿", 2: "右前腿", 3: "左后腿", 4: "右后腿"}
-
     def append(
         code: str,
         display_name: str,
@@ -203,55 +206,14 @@ def build_complete_check_phases() -> tuple[QuickCheckPhase, ...]:
             )
         )
 
-    single_leg_items = (
-        ("侧摆关节动作", 30, (1,)),
-        ("髋关节动作", 30, (2,)),
-        ("膝关节动作", 30, (3,)),
-        ("轮关节动作", 30, (4,)),
-        ("侧摆关节与髋关节", 60, (1, 2)),
-        ("侧摆关节与髋、膝关节", 90, (1, 2, 3)),
-        ("四个关节联动", 120, (1, 2, 3, 4)),
-    )
-    for leg in range(1, 5):
-        for item_index, (name, seconds, joints) in enumerate(single_leg_items, start=1):
-            append(
-                f"complete-leg-{leg}-{item_index}",
-                f"{leg_names[leg]}：{name}",
-                "complete_single_leg",
-                seconds,
-                (f"L{leg}J{joint}" for joint in joints),
-            )
-
-    pair_items = (
-        ("侧摆关节联动", 60, (1,)),
-        ("髋、膝关节联动", 60, (2, 3)),
-        ("侧摆关节与髋、膝关节联动", 60, (1, 2, 3)),
-        ("两腿联动", 120, (1, 2, 3, 4)),
-    )
-    pairs = (
-        ((1, 2), "左前、右前"),
-        ((3, 4), "左后、右后"),
-        ((1, 4), "左前、右后"),
-        # The worksheet section heading says 右前、左后; its following row
-        # says 右前、左前, which is treated as a clerical typo.
-        ((2, 3), "右前、左后"),
-    )
-    for pair_index, (legs, pair_name) in enumerate(pairs, start=1):
-        for item_index, (name, seconds, joints) in enumerate(pair_items, start=1):
-            append(
-                f"complete-pair-{pair_index}-{item_index}",
-                f"{pair_name}：{name}",
-                "complete_leg_pair",
-                seconds,
-                (f"L{leg}J{joint}" for leg in legs for joint in joints),
-            )
-
     all_leg_items = (
         ("四腿侧摆关节联动", 60, (1,)),
-        ("四腿髋、膝关节联动", 60, (2, 3)),
-        ("四腿侧摆与髋、膝关节联动", 60, (1, 2, 3)),
-        ("四轮联动", 60, (4,)),
-        ("四腿16关节联动", 120, (1, 2, 3, 4)),
+        ("四腿髋关节联动", 60, (2,)),
+        ("四腿膝关节联动", 60, (3,)),
+        ("四腿轮关节联动", 60, (4,)),
+        ("四腿侧摆与髋关节联动", 120, (1, 2)),
+        ("四腿侧摆、髋与膝关节联动", 120, (1, 2, 3)),
+        ("四腿16关节联动", 300, (1, 2, 3, 4)),
     )
     for item_index, (name, seconds, joints) in enumerate(all_leg_items, start=1):
         append(
@@ -263,8 +225,8 @@ def build_complete_check_phases() -> tuple[QuickCheckPhase, ...]:
         )
 
     result = tuple(phases)
-    if len(result) != 49 or sum(item.duration_seconds for item in result) != 3120:
-        raise AssertionError("complete-check phase plan must be 49 stages / 3120 seconds")
+    if len(result) != 7 or sum(item.duration_seconds for item in result) != 780:
+        raise AssertionError("complete-check phase plan must be 7 stages / 780 seconds")
     return result
 
 
@@ -456,7 +418,7 @@ class OneClickInspectionSession:
         self.test_mode = str(test_mode).strip() or "quick"
         self.test_name = str(
             test_name
-            or ("快速检测（约5分钟）" if self.test_mode == "quick" else "一键检测（约1小时）")
+            or ("快速检测（约5分钟）" if self.test_mode == "quick" else "一键检测（约15分钟）")
         )
         self.hard_fused_axes = frozenset(canonical_axis(axis) for axis in hard_fused_axes)
         self.start_ns = time.monotonic_ns() if start_ns is None else int(start_ns)
@@ -807,6 +769,8 @@ class OneClickInspectionSession:
                     "hard_fused_axes": sorted(self.hard_fused_axes),
                     "temperature_log_path": str(temperature_log_path or ""),
                     "motion_log_path": str(motion_log_path or ""),
+                    # XLSX is the only operator-facing export, while this
+                    # concise TXT remains an internal audit/recovery source.
                     "summary_text_path": str(self.summary_text_path),
                     "excel_path": str(self.excel_path),
                     "json_path": str(self.json_path),
@@ -1015,6 +979,11 @@ class OneClickInspectionSession:
         self._stream.flush()
 
     def _write_report_files(self, report: Mapping[str, object]) -> None:
+        temporary_summary = self.summary_text_path.with_suffix(".txt.tmp")
+        temporary_summary.write_text(
+            self._summary_text(report), encoding="utf-8", newline="\n"
+        )
+        os.replace(temporary_summary, self.summary_text_path)
         temporary_json = self.json_path.with_suffix(".json.tmp")
         temporary_json.write_text(
             json.dumps(_safe_json(dict(report)), ensure_ascii=False, indent=2, allow_nan=False)
@@ -1022,9 +991,6 @@ class OneClickInspectionSession:
             encoding="utf-8",
         )
         os.replace(temporary_json, self.json_path)
-        temporary_txt = self.summary_text_path.with_suffix(".txt.tmp")
-        temporary_txt.write_text(self._summary_text(report), encoding="utf-8", newline="\n")
-        os.replace(temporary_txt, self.summary_text_path)
         generate_inspection_workbook(report, self.excel_path)
 
     @staticmethod

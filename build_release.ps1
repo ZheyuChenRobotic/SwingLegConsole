@@ -5,11 +5,20 @@ param(
 
     [string]$CertificateThumbprint = $env:CD1_SIGN_CERT_THUMBPRINT,
 
-    [string]$TimestampServer = "http://timestamp.digicert.com"
+    [string]$TimestampServer = "http://timestamp.digicert.com",
+
+    [ValidateSet("1.6", "2.0", "2.1")]
+    [string]$AppVersion = "1.6",
+
+    [string]$RuntimeDirectory = "",
+
+    [string]$OutputDirectory = "",
+
+    [switch]$PublishUnsigned
 )
 
 <#
-CD1 v1.5.1 release-security design
+CD1 dual-runtime release-security design
 
 Smart App Control evaluates publisher trust before application code runs.
 The old bare PyInstaller output was unsigned, so every changed EXE hash could
@@ -18,8 +27,9 @@ the build PC. Requesting administrator rights, renaming the file, wrapping it
 in a ZIP, or asking users to disable protection would not fix that trust gate.
 
 Rules enforced here for this and all later exports:
-1. UnsignedTest is isolated under .build and is never copied to the release
-   location. It proves packaging/startup only, not Smart App Control trust.
+1. UnsignedTest is isolated under .build by default. It may be copied to a
+   user-selected local output only when -PublishUnsigned is explicitly passed;
+   that proves packaging/startup only, not Smart App Control trust.
 2. Release fails before packaging unless a currently valid Code Signing EKU
    certificate with an accessible private key is selected.
 3. Release uses a stable Python, disables UPX, embeds Windows version metadata,
@@ -35,21 +45,28 @@ $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $workspaceRoot = Split-Path -Parent $projectRoot
-$appName = "CD1_SwingLegConsole_20260807_v1.5.1"
-$appVersion = "1.5.1"
-$appFileVersion = "1.5.1.0"
-$releaseFile = Join-Path $workspaceRoot ($appName + ".exe")
+$appName = "CD1_SwingLegConsole_20260807_v$AppVersion"
+$appFileVersion = "$AppVersion.0.0"
+if ([string]::IsNullOrWhiteSpace($RuntimeDirectory)) {
+    $RuntimeDirectory = Join-Path $workspaceRoot "7"
+}
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = $workspaceRoot
+}
+$RuntimeDirectory = [IO.Path]::GetFullPath($RuntimeDirectory)
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+$releaseFile = Join-Path $OutputDirectory ($appName + ".exe")
 $buildRoot = Join-Path $projectRoot ".build\release_exe"
 $modeDirectory = if ($Mode -eq "Release") { "signed-staging" } else { "unsigned-test" }
-$stageRoot = Join-Path (Join-Path $buildRoot $appVersion) $modeDirectory
+$stageRoot = Join-Path (Join-Path $buildRoot $AppVersion) $modeDirectory
 $workDirectory = Join-Path $stageRoot "work"
 $specDirectory = Join-Path $stageRoot "spec"
 $distDirectory = Join-Path $stageRoot "dist"
 $stageFile = Join-Path $distDirectory ($appName + ".exe")
-$versionFile = Join-Path $projectRoot "resources\windows_version_info.txt"
-$runtimeDirectory = Join-Path $workspaceRoot "7"
-$runtimeBinary = Join-Path $runtimeDirectory "swing_leg_run"
-$runtimeIni = Join-Path $runtimeDirectory "swing_leg_run.ini"
+$versionFile = Join-Path $stageRoot "windows_version_info.txt"
+$runtimeHook = Join-Path $stageRoot "cd1_build_identity_hook.py"
+$runtimeBinary = Join-Path $RuntimeDirectory "swing_leg_run"
+$runtimeIni = Join-Path $RuntimeDirectory "swing_leg_run.ini"
 $ecanFile = Join-Path $workspaceRoot "ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb"
 
 function Assert-File([string]$Path, [string]$Description) {
@@ -129,22 +146,9 @@ function Invoke-OfflineSmokeTest([string]$Executable) {
 Assert-File $runtimeBinary "embedded Runtime7 binary"
 Assert-File $runtimeIni "embedded Runtime7 INI"
 Assert-File $ecanFile "embedded ECAN package"
-Assert-File $versionFile "Windows version resource"
-
-$versionResourceSource = Get-Content -Raw -LiteralPath $versionFile
-foreach ($requiredVersionText in @(
-    "FileVersion', u'$appFileVersion'",
-    "OriginalFilename', u'$appName.exe'",
-    "ProductVersion', u'$appVersion'"
-)) {
-    if (-not $versionResourceSource.Contains($requiredVersionText)) {
-        throw "Windows version resource does not match release $appVersion`: missing $requiredVersionText"
-    }
-}
-
 $appSource = Get-Content -Raw -LiteralPath (Join-Path $projectRoot "app.py")
-if (-not $appSource.Contains("app.setApplicationVersion(`"$appVersion-cd1-runtime7`")")) {
-    throw "app.py application version does not match release $appVersion."
+if (-not $appSource.Contains("CD1_BUNDLED_APP_VERSION")) {
+    throw "app.py does not consume the build identity runtime hook."
 }
 
 $certificate = $null
@@ -155,6 +159,49 @@ if ($Mode -eq "Release") {
 
 $python = Resolve-BuildPython
 New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+$parts = $AppVersion.Split(".")
+$major = [int]$parts[0]
+$minor = [int]$parts[1]
+$versionResourceSource = @"
+# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($major, $minor, 0, 0),
+    prodvers=($major, $minor, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        u'080404B0',
+        [
+          StringStruct(u'CompanyName', u'SwingLegRobotTools'),
+          StringStruct(u'FileDescription', u'CD1 Joint Test Console'),
+          StringStruct(u'FileVersion', u'$appFileVersion'),
+          StringStruct(u'InternalName', u'CD1_SwingLegConsole'),
+          StringStruct(u'LegalCopyright', u'Copyright (c) 2026'),
+          StringStruct(u'OriginalFilename', u'$appName.exe'),
+          StringStruct(u'ProductName', u'CD1 Joint Test Console'),
+          StringStruct(u'ProductVersion', u'$AppVersion')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct(u'Translation', [2052, 1200])])
+  ]
+)
+"@
+Set-Content -LiteralPath $versionFile -Encoding utf8 -Value $versionResourceSource
+Set-Content -LiteralPath $runtimeHook -Encoding utf8 -Value @(
+    "import os",
+    "os.environ['CD1_BUNDLED_APP_VERSION'] = '$AppVersion'"
+)
+Assert-File $versionFile "generated Windows version resource"
+Assert-File $runtimeHook "generated application-version runtime hook"
 
 # PyInstaller documents both values as the controls for repeatable Windows
 # bundles. Stable unsigned bytes make internal comparisons meaningful.
@@ -169,9 +216,11 @@ try {
         "--name", $appName,
         "--icon", (Join-Path $projectRoot "resources\app.ico"),
         "--version-file", $versionFile,
+        "--runtime-hook", $runtimeHook,
         "--add-data", ((Join-Path $projectRoot "resources") + ";resources"),
         "--add-data", ((Join-Path $projectRoot "payload") + ";payload"),
-        "--add-data", ($runtimeDirectory + ";7"),
+        "--add-data", ($runtimeBinary + ";7"),
+        "--add-data", ($runtimeIni + ";7"),
         "--add-data", ($ecanFile + ";resources"),
         "--paths", $projectRoot,
         "--workpath", $workDirectory,
@@ -199,6 +248,13 @@ if ($Mode -eq "UnsignedTest") {
     Invoke-OfflineSmokeTest $stageFile
     Write-Host "Unsigned local test passed: $stageFile"
     Write-Warning "This file is not a distributable release and will be blocked by Smart App Control."
+    if ($PublishUnsigned) {
+        New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+        Copy-Item -LiteralPath $stageFile -Destination $releaseFile -Force
+        $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseFile).Hash
+        Write-Host "User-authorized unsigned build copied to: $releaseFile"
+        Write-Host "SHA256: $digest"
+    }
     exit 0
 }
 
@@ -227,7 +283,7 @@ if (Test-Path -LiteralPath $releaseFile -PathType Leaf) {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $backupFile = Join-Path $backupDirectory ($appName + ".previous-backup-" + $stamp + ".exe")
     Copy-Item -LiteralPath $releaseFile -Destination $backupFile
-    Write-Host "Previous v1.5.1 preserved: $backupFile"
+    Write-Host "Previous $AppVersion preserved: $backupFile"
 }
 
 Copy-Item -LiteralPath $stageFile -Destination $releaseFile -Force

@@ -117,8 +117,11 @@ from controller.inspection_sequence import (
     InspectionSequenceResult,
     InspectionSequenceSupervisor,
 )
+from controller.inspection_excel_report import (
+    generate_timed_run_workbook,
+    normalize_timed_run_report,
+)
 from ui.temperature_log_viewer import TemperatureLogViewerDialog
-from ui.timed_run_report_dialog import TimedRunReportDialog
 from ui.one_click_inspection_report_dialog import OneClickInspectionReportDialog
 from ui.folder_picker import choose_folder
 
@@ -1933,10 +1936,10 @@ class MainWindow(QMainWindow):
             lambda: self._start_one_click_inspection("quick")
         )
         inspection_row.addWidget(self.quick_inspection_button, 1)
-        self.complete_inspection_button = QPushButton("一键检测（约1小时）")
+        self.complete_inspection_button = QPushButton("一键检测（约15分钟）")
         self.complete_inspection_button.setProperty("role", "primary")
         self.complete_inspection_button.setToolTip(
-            "一键自动连接；立即启动温度/角度监听并执行49项/3120秒，结束后生成总报告"
+            "一键自动连接；立即启动温度/角度监听并执行7项/780秒，结束后生成总报告"
         )
         self.complete_inspection_button.clicked.connect(
             lambda: self._start_one_click_inspection("complete")
@@ -2126,9 +2129,9 @@ class MainWindow(QMainWindow):
         dedicated_temperature_log = TemperatureSessionLog(
             report_directory,
             log_interval_seconds=TEMPERATURE_LOG_INTERVAL_SECONDS,
-            included_axes=(
-                set(selected_axes) - set(hard_fused_axes)
-            ),
+            # Every timed/unlimited report keeps all 16 joints. Selection
+            # affects the motion/stationary verdict only, not observability.
+            included_axes=None,
         )
         try:
             dedicated_temperature_log.start(
@@ -2240,6 +2243,9 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_active_countdown_display(self) -> None:
+        if self._inspection_active:
+            self._refresh_inspection_countdown_display()
+            return
         if not self._timed_run_active or not self._deadline_timer.snapshot().running:
             return
         snapshot = self._deadline_timer.snapshot()
@@ -2247,6 +2253,51 @@ class MainWindow(QMainWindow):
             f"倒计时 {self._format_countdown(snapshot.remaining_seconds)}"
         )
         color = "#F3B65A" if snapshot.remaining_seconds <= 300.0 else "#2DD4BF"
+        self.countdown_status_label.setStyleSheet(
+            f"color: {color}; font-weight: 700;"
+        )
+
+    def _refresh_inspection_countdown_display(self) -> None:
+        """Show the remaining motion time of the current inspection phase."""
+
+        session = self._inspection_session
+        phases = self._inspection_phases
+        if not self._inspection_active or session is None or not phases:
+            return
+        phase_count = len(phases)
+        active_index = session.active_phase_index
+        if active_index is not None:
+            deadline_ns = session.active_phase_deadline_ns
+            active_remaining = (
+                max(0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000.0)
+                if deadline_ns is not None
+                else float(phases[active_index - 1].duration_seconds)
+            )
+            phase_remaining_seconds = active_remaining
+            total_remaining_seconds = active_remaining + sum(
+                phase.duration_seconds for phase in phases[active_index:]
+            )
+            phase = phases[active_index - 1]
+            phase_text = f"{active_index}/{phase_count} {phase.display_name}"
+        else:
+            completed = max(
+                0,
+                min(int(self._inspection_last_remote_phase_index), phase_count),
+            )
+            next_index = min(completed + 1, phase_count)
+            phase = phases[next_index - 1]
+            phase_remaining_seconds = float(phase.duration_seconds)
+            total_remaining_seconds = float(
+                sum(item.duration_seconds for item in phases[completed:])
+            )
+            activity = "正在准备" if completed == 0 else "正在切换"
+            phase_text = f"{next_index}/{phase_count} {activity} {phase.display_name}"
+        self.countdown_status_label.setText(
+            f"{self._inspection_display_name()} · {phase_text} · "
+            f"本项剩余 {self._format_countdown(phase_remaining_seconds)} · "
+            f"总流程计划运动剩余 {self._format_countdown(total_remaining_seconds)}"
+        )
+        color = "#F3B65A" if total_remaining_seconds <= 300.0 else "#2DD4BF"
         self.countdown_status_label.setStyleSheet(
             f"color: {color}; font-weight: 700;"
         )
@@ -2738,13 +2789,12 @@ class MainWindow(QMainWindow):
                 self._timed_run_feedback_next_due_ns = next_due
                 return
             samples = {
-                axis: {
+                f"L{axis[0]}J{axis[1]}": {
                     "angle_deg": math.degrees(tracked.raw.position_rad),
                     "motor_celsius": tracked.raw.motor_celsius,
                     "driver_celsius": tracked.raw.driver_celsius,
                 }
                 for axis, tracked in snapshot.joints.items()
-                if f"L{axis[0]}J{axis[1]}" in session.effective_selected_axes
             }
             session.record_feedback(samples, captured_ns=now_ns)
             self._timed_run_last_feedback_identity = identity
@@ -2881,6 +2931,7 @@ class MainWindow(QMainWindow):
         *,
         stop_confirmed: bool,
     ) -> dict[str, Any] | None:
+        self.countdown_display_timer.stop()
         session = self._inspection_session
         if session is None:
             return None
@@ -4089,7 +4140,7 @@ class MainWindow(QMainWindow):
             return
 
         phases = QUICK_CHECK_PHASES if normalized_mode == "quick" else COMPLETE_CHECK_PHASES
-        display_name = "快速检测（约5分钟）" if normalized_mode == "quick" else "一键检测（约1小时）"
+        display_name = "快速检测（约5分钟）" if normalized_mode == "quick" else "一键检测（约15分钟）"
         report_directory = self.temperature_log_dir / "run_reports"
         run_id = f"{normalized_mode}-{datetime.now():%Y%m%d-%H%M%S-%f}"
         try:
@@ -4134,6 +4185,8 @@ class MainWindow(QMainWindow):
         self._inspection_waiting_for_connection = not self.robot.connected
         self.countdown_status_label.setText(f"{display_name} · 正在准备一键流程……")
         self.countdown_status_label.setStyleSheet("color: #2DD4BF; font-weight: 700;")
+        self.countdown_display_timer.start()
+        self._refresh_inspection_countdown_display()
         self._append_local_log(
             "一键检测",
             f"{display_name}已请求：{len(phases)}项，计划运动{sum(item.duration_seconds for item in phases)}秒；"
@@ -4512,14 +4565,16 @@ class MainWindow(QMainWindow):
         self._show_inspection_report(report)
 
     def _inspection_display_name(self) -> str:
-        return "快速检测（约5分钟）" if self._inspection_mode == "quick" else "一键检测（约1小时）"
+        return "快速检测（约5分钟）" if self._inspection_mode == "quick" else "一键检测（约15分钟）"
 
     def _show_inspection_report(self, report: dict[str, Any] | None) -> None:
         if report is None:
             return
         # Imported lazily by the module; keeping display in one method makes
         # headless lifecycle tests able to replace it without opening a modal.
-        OneClickInspectionReportDialog(report, self).exec_()
+        dialog = OneClickInspectionReportDialog(report, self)
+        dialog.showMaximized()
+        dialog.exec_()
 
     def _start_test(self) -> None:
         if not self.robot.connected:
@@ -4952,7 +5007,7 @@ class MainWindow(QMainWindow):
                 if inspection_stop:
                     self._show_inspection_report(report)
                 else:
-                    TimedRunReportDialog(report, self).exec_()
+                    self._show_timed_run_report(report)
 
         def stop_failed(exc: Exception) -> None:
             self._stop_in_progress = False
@@ -4971,7 +5026,7 @@ class MainWindow(QMainWindow):
                 if inspection_stop:
                     self._show_inspection_report(report)
                 else:
-                    TimedRunReportDialog(report, self).exec_()
+                    self._show_timed_run_report(report)
 
         try:
             self._run_task(
@@ -4998,7 +5053,7 @@ class MainWindow(QMainWindow):
                 if inspection_stop:
                     self._show_inspection_report(report)
                 else:
-                    TimedRunReportDialog(report, self).exec_()
+                    self._show_timed_run_report(report)
             return
 
         # Schedule the single Ctrl+C worker first.  Incremental report I/O is
@@ -5102,6 +5157,11 @@ class MainWindow(QMainWindow):
                 raw_report.update(self._timed_run_metadata)
                 raw_report["started_at"] = raw_report.get("start")
                 raw_report["ended_at"] = raw_report.get("end")
+                raw_report["format"] = "CD1_TIMED_RUN_REPORT_V2"
+                raw_report["show_stage_results"] = False
+                raw_report["excel_path"] = str(
+                    Path(str(raw_report["json_path"])).with_suffix(".xlsx")
+                )
                 stop_requested_ns = self._timed_run_stop_requested_ns
                 if stop_requested_ns is not None:
                     raw_report["stop_requested_elapsed_seconds"] = max(
@@ -5113,12 +5173,34 @@ class MainWindow(QMainWindow):
                         (time.monotonic_ns() - stop_requested_ns)
                         / 1_000_000_000.0,
                     )
+                workbook_error: Exception | None = None
+                normalized_report: dict[str, Any] | None = None
+                for attempt in range(2):
+                    try:
+                        _excel_path, normalized = generate_timed_run_workbook(
+                            raw_report,
+                            raw_report["excel_path"],
+                        )
+                        normalized_report = dict(normalized)
+                        break
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        workbook_error = exc
+                        if attempt == 0:
+                            self._append_local_log(
+                                "运行报告",
+                                f"Excel物化首次失败，正在重试：{exc}",
+                            )
+                if normalized_report is None:
+                    assert workbook_error is not None
+                    raise workbook_error
+                raw_report["visual_joint_stats"] = normalized_report["joint_stats"]
                 self._rewrite_enriched_run_report(raw_report)
-                report = self._report_for_dialog(raw_report)
+                report = normalized_report
                 self._timed_run_report = report
                 self._append_local_log(
                     "运行报告",
                     f"本次运行{'成功' if raw_report.get('result') == 'success' else '失败'}；"
+                    f"Excel={raw_report.get('excel_path')}；"
                     f"TXT={raw_report.get('summary_text_path')}；"
                     f"JSON={raw_report.get('json_path')}",
                 )
@@ -5180,63 +5262,14 @@ class MainWindow(QMainWindow):
                     stream.write(f"- {key}={value}\n")
 
     def _report_for_dialog(self, raw_report: Mapping[str, Any]) -> dict[str, Any]:
-        report = dict(raw_report)
-        report["started_at"] = report.get("start")
-        report["ended_at"] = report.get("end")
-        for field in ("selected_axes", "hard_fused_axes"):
-            converted_axes: list[tuple[int, int]] = []
-            for axis in report.get(field) or []:
-                match = re.fullmatch(r"L([1-4])J([1-4])", str(axis))
-                if match is not None:
-                    converted_axes.append(
-                        (int(match.group(1)), int(match.group(2)))
-                    )
-            report[field] = converted_axes
-        source_stats = report.get("joint_stats")
-        normalized_stats: list[dict[str, Any]] = []
-        if isinstance(source_stats, Mapping):
-            for axis, raw_stat in sorted(source_stats.items()):
-                if not isinstance(raw_stat, Mapping):
-                    continue
-                match = re.fullmatch(r"L([1-4])J([1-4])", str(axis))
-                if match is None:
-                    continue
-                leg, joint = int(match.group(1)), int(match.group(2))
-                stat = dict(raw_stat)
-                stat.update(
-                    {
-                        "leg": leg,
-                        "joint": joint,
-                        "display_name": axis_display_name(leg, joint),
-                        "samples": stat.get("sample_count"),
-                        "motor_avg_c": stat.get("motor_temperature_average_c"),
-                        "motor_max_c": stat.get("motor_temperature_max_c"),
-                        "driver_avg_c": stat.get("driver_temperature_average_c"),
-                        "driver_max_c": stat.get("driver_temperature_max_c"),
-                        "longest_gap_seconds": stat.get(
-                            "longest_read_interval_seconds"
-                        ),
-                        "stationary": stat.get("long_time_stationary"),
-                        "data_timeout": stat.get("long_time_read_failure"),
-                        "status": stat.get("assessment"),
-                    }
-                )
-                normalized_stats.append(stat)
-        report["joint_stats"] = normalized_stats
-        normalized_events: list[dict[str, Any]] = []
-        for raw_event in report.get("events") or []:
-            if not isinstance(raw_event, Mapping):
-                continue
-            normalized_events.append(
-                {
-                    "at": f"+{float(raw_event.get('elapsed_seconds', 0.0)):.3f}s",
-                    "level": raw_event.get("severity", "info"),
-                    "event": raw_event.get("event_type", "事件"),
-                    "message": raw_event.get("message", ""),
-                }
-            )
-        report["events"] = normalized_events
-        return report
+        return dict(normalize_timed_run_report(raw_report))
+
+    def _show_timed_run_report(self, report: Mapping[str, Any] | None) -> None:
+        if not report:
+            return
+        dialog = OneClickInspectionReportDialog(report, self)
+        dialog.showMaximized()
+        dialog.exec_()
 
     def _restore_services(self) -> None:
         answer = QMessageBox.question(
@@ -5376,7 +5409,7 @@ class MainWindow(QMainWindow):
                     "远端停止状态未确认，请立即现场检查并准备实体急停。",
                 )
                 if report is not None:
-                    TimedRunReportDialog(report, self).exec_()
+                    self._show_timed_run_report(report)
         self._last_robot_connected = connected_now
         # Apply process-boundary events before consuming the newest feedback
         # snapshot.  This prevents restart/countdown samples from being
@@ -5525,7 +5558,7 @@ class MainWindow(QMainWindow):
                 )
             report = self._finish_run_reporting(reason, stop_confirmed=True)
             if report is not None:
-                TimedRunReportDialog(report, self).exec_()
+                self._show_timed_run_report(report)
         self._timed_run_previous_robot_running = running_now
         self._inspection_previous_robot_running = (
             running_now if self._inspection_active else False

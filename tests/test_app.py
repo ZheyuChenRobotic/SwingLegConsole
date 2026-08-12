@@ -41,14 +41,19 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertIn("build_release.ps1", wrapper)
         self.assertIn("check_release_signing.ps1", wrapper)
         self.assertIn("CD1_SwingLegConsole_20260807", build_script)
-        self.assertIn("CD1_SwingLegConsole_20260807_v1.5.1", build_script)
-        self.assertIn('$appVersion = "1.5.1"', build_script)
+        self.assertIn("CD1_SwingLegConsole_20260807_v$AppVersion", build_script)
+        self.assertIn('[ValidateSet("1.6", "2.0", "2.1")]', build_script)
+        self.assertIn('$runtimeHook', build_script)
+        self.assertIn("CD1_BUNDLED_APP_VERSION", build_script)
+        self.assertIn("PublishUnsigned", build_script)
         self.assertIn("--onefile", build_script)
         self.assertIn("--noupx", build_script)
         self.assertIn("--version-file", build_script)
         self.assertIn('"resources") + ";resources"', build_script)
         self.assertIn('"payload") + ";payload"', build_script)
-        self.assertIn('$runtimeDirectory + ";7"', build_script)
+        self.assertIn('$runtimeBinary + ";7"', build_script)
+        self.assertIn('$runtimeIni + ";7"', build_script)
+        self.assertNotIn('$RuntimeDirectory + ";7"', build_script)
         self.assertIn(
             'ecanFile + ";resources"',
             build_script,
@@ -70,18 +75,10 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertIn("Get-AuthenticodeSignature", preflight_script)
         self.assertIn("CD1_SwingLegConsole_20260807_v1.5.1.exe", preflight_script)
 
-        version_resource = (
-            Path(__file__).resolve().parents[1]
-            / "resources"
-            / "windows_version_info.txt"
-        ).read_text(encoding="utf-8")
-        self.assertIn("filevers=(1, 5, 1, 0)", version_resource)
-        self.assertIn("FileVersion', u'1.5.1.0'", version_resource)
-        self.assertIn(
-            "OriginalFilename', u'CD1_SwingLegConsole_20260807_v1.5.1.exe'",
-            version_resource,
-        )
-        self.assertIn("ProductVersion', u'1.5.1'", version_resource)
+        self.assertIn("filevers=($major, $minor, 0, 0)", build_script)
+        self.assertIn("FileVersion', u'$appFileVersion'", build_script)
+        self.assertIn("OriginalFilename', u'$appName.exe'", build_script)
+        self.assertIn("ProductVersion', u'$AppVersion'", build_script)
 
     def test_frozen_app_finds_only_embedded_upload_inputs(self) -> None:
         project_root = Path(__file__).resolve().parents[1]

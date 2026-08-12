@@ -24,6 +24,7 @@ OFFLINE_SMOKE_TEST_FLAG = "--offline-smoke-test"
 ECAN_PACKAGE_NAME = "ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb"
 CD1_DEFAULT_ROBOT_HOST = str(BUILTIN_CD1_CONNECTION_DEFAULTS["identity_host"])
 CD1_DEFAULT_REMOTE_DIR = str(BUILTIN_CD1_CONNECTION_DEFAULTS["remote_dir"])
+BUNDLED_APP_VERSION = os.environ.get("CD1_BUNDLED_APP_VERSION", "development")
 
 
 def find_ecan_package(base_dir: Path) -> Path:
@@ -86,7 +87,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("SwingLegConsoleCD1_Runtime7")
     app.setApplicationDisplayName("CD1关节测试控制台")
-    app.setApplicationVersion("1.5.1-cd1-runtime7")
+    app.setApplicationVersion(f"{BUNDLED_APP_VERSION}-cd1-runtime7")
     app.setOrganizationName("SwingLegRobotTools")
     app.setFont(QFont("Microsoft YaHei UI", 9))
     app.setStyleSheet(APP_STYLE)

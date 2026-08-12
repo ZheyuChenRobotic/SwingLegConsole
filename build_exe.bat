@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-rem CD1 v1.5.1 is released only through this wrapper. Do not restore the old
+rem CD1 v1.6/v2.0/v2.1 is released only through this wrapper. Do not restore the old
 rem bare PyInstaller command or copy an unsigned test EXE to the workspace.
 rem
 rem Why: Windows Smart App Control decides whether a downloaded EXE has a
@@ -22,14 +22,20 @@ rem   set CD1_SIGN_CERT_THUMBPRINT=<certificate thumbprint>
 rem   build_exe.bat
 rem
 rem Local-only package test (never copied over the distributable EXE):
-rem   build_exe.bat unsigned-test
+rem   build_exe.bat unsigned-test [1.6, 2.0 or 2.1] [Runtime7 directory]
 rem Signing environment check (does not build or read private-key material):
 rem   build_exe.bat check-signing
 
 if /i "%~1"=="check-signing" (
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\check_release_signing.ps1"
 ) else if /i "%~1"=="unsigned-test" (
-    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode UnsignedTest
+    if "%~2"=="" (
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode UnsignedTest
+    ) else if "%~3"=="" (
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode UnsignedTest -AppVersion "%~2"
+    ) else (
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode UnsignedTest -AppVersion "%~2" -RuntimeDirectory "%~3" -PublishUnsigned
+    )
 ) else (
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_release.ps1" -Mode Release
 )
