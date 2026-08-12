@@ -42,8 +42,14 @@ class AppEntryPointTests(unittest.TestCase):
         self.assertIn("check_release_signing.ps1", wrapper)
         self.assertIn("CD1_SwingLegConsole_20260807", build_script)
         self.assertIn("CD1_SwingLegConsole_20260807_v$AppVersion", build_script)
-        self.assertIn('[ValidateSet("1.6", "2.0", "2.1", "2.2")]', build_script)
-        self.assertIn('[string]$AppVersion = "2.2"', build_script)
+        self.assertIn('[ValidateSet("1.6", "2.0", "2.1", "2.2", "2.3")]', build_script)
+        self.assertIn('[string]$AppVersion = "2.3"', build_script)
+        self.assertIn(
+            "2B630ACAA26261990BE5FE0E0F9E4D92800A85356392F3F32C0E3630E74D0C21",
+            build_script,
+        )
+        self.assertIn('if ($AppVersion -eq "2.3")', build_script)
+        self.assertIn("Runtime7 hash mismatch", build_script)
         self.assertIn('$runtimeHook', build_script)
         self.assertIn("CD1_BUNDLED_APP_VERSION", build_script)
         self.assertIn("PublishUnsigned", build_script)

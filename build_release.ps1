@@ -7,8 +7,8 @@ param(
 
     [string]$TimestampServer = "http://timestamp.digicert.com",
 
-    [ValidateSet("1.6", "2.0", "2.1", "2.2")]
-    [string]$AppVersion = "2.2",
+    [ValidateSet("1.6", "2.0", "2.1", "2.2", "2.3")]
+    [string]$AppVersion = "2.3",
 
     [string]$RuntimeDirectory = "",
 
@@ -48,7 +48,12 @@ $workspaceRoot = Split-Path -Parent $projectRoot
 $appName = "CD1_SwingLegConsole_20260807_v$AppVersion"
 $appFileVersion = "$AppVersion.0.0"
 if ([string]::IsNullOrWhiteSpace($RuntimeDirectory)) {
-    $RuntimeDirectory = Join-Path $workspaceRoot "7"
+    $RuntimeDirectory = if ($AppVersion -eq "2.3") {
+        Join-Path (Split-Path -Parent $workspaceRoot) "7"
+    }
+    else {
+        Join-Path $workspaceRoot "7"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = $workspaceRoot
@@ -146,6 +151,17 @@ function Invoke-OfflineSmokeTest([string]$Executable) {
 Assert-File $runtimeBinary "embedded Runtime7 binary"
 Assert-File $runtimeIni "embedded Runtime7 INI"
 Assert-File $ecanFile "embedded ECAN package"
+$expectedRuntimeHashes = @{
+    # Desktop\7 build dated 2026-08-11. This Runtime7 keeps ECAN
+    # initialization but removes the vendor 5s..1s pre-motion countdown.
+    "2.3" = "2B630ACAA26261990BE5FE0E0F9E4D92800A85356392F3F32C0E3630E74D0C21"
+}
+if ($expectedRuntimeHashes.ContainsKey($AppVersion)) {
+    $actualRuntimeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeBinary).Hash
+    if ($actualRuntimeHash -ne $expectedRuntimeHashes[$AppVersion]) {
+        throw ("Runtime7 hash mismatch for v{0}. Expected {1}, observed {2}. Use C:\Users\01-05-0322\Desktop\7 and do not substitute the v2.2 countdown build." -f $AppVersion, $expectedRuntimeHashes[$AppVersion], $actualRuntimeHash)
+    }
+}
 $appSource = Get-Content -Raw -LiteralPath (Join-Path $projectRoot "app.py")
 if (-not $appSource.Contains("CD1_BUNDLED_APP_VERSION")) {
     throw "app.py does not consume the build identity runtime hook."
