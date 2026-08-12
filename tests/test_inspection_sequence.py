@@ -214,25 +214,57 @@ class InspectionSequenceTests(unittest.TestCase):
         self.assertEqual(failed[0].phase_index, 2)
         self.assertFalse(failed[0].data["started"])
 
-    def test_remote_early_exit_and_stalled_commands_fail_stage_but_continue(self) -> None:
-        for keyword in ("early_exit", "stalled"):
-            with self.subTest(keyword=keyword):
-                phases = _short(QUICK_CHECK_PHASES[:4])
-                clock = _Clock()
-                runtime = _FakeStageRuntime(clock, **{keyword: 2})
-                supervisor = _supervisor(phases, runtime)
+    def test_remote_early_exit_fails_stage_but_sequence_continues(self) -> None:
+        phases = _short(QUICK_CHECK_PHASES[:4])
+        clock = _Clock()
+        runtime = _FakeStageRuntime(clock, early_exit=2)
+        supervisor = _supervisor(phases, runtime)
 
-                result = supervisor.run()
-                events = supervisor.drain_events()
+        result = supervisor.run()
+        events = supervisor.drain_events()
 
-                self.assertEqual(result.stop_reason, "inspection_complete")
-                self.assertEqual([item[0] for item in runtime.starts], [1, 2, 3, 4])
-                self.assertTrue(
-                    any(
-                        item.kind == "stage_failed" and item.phase_index == 2
-                        for item in events
-                    )
-                )
+        self.assertEqual(result.stop_reason, "inspection_complete")
+        self.assertEqual([item[0] for item in runtime.starts], [1, 2, 3, 4])
+        self.assertTrue(
+            any(
+                item.kind == "stage_failed" and item.phase_index == 2
+                for item in events
+            )
+        )
+
+    def test_delayed_pc_heartbeat_never_stops_live_remote_stage_early(self) -> None:
+        phases = _short(QUICK_CHECK_PHASES[:4])
+        clock = _Clock()
+        runtime = _FakeStageRuntime(clock, stalled=2)
+        supervisor = _supervisor(phases, runtime)
+
+        result = supervisor.run()
+        events = supervisor.drain_events()
+
+        self.assertEqual(result.stop_reason, "inspection_complete")
+        self.assertEqual([item[0] for item in runtime.starts], [1, 2, 3, 4])
+        self.assertEqual(runtime.stops, [1, 2, 3, 4])
+        self.assertGreaterEqual(clock.monotonic(), 0.4)
+        self.assertFalse(
+            any(
+                item.kind == "stage_failed" and item.phase_index == 2
+                for item in events
+            )
+        )
+        warning = next(
+            item
+            for item in events
+            if item.kind == "stage_monitoring_warning" and item.phase_index == 2
+        )
+        self.assertEqual(
+            warning.data["reason"], "command_stream_observation_delayed"
+        )
+        finished = next(
+            item
+            for item in events
+            if item.kind == "stage_finished" and item.phase_index == 2
+        )
+        self.assertTrue(finished.data["command_monitoring_degraded"])
 
     def test_manual_cancel_stops_owned_process_and_never_starts_next(self) -> None:
         phases = _short(QUICK_CHECK_PHASES[:4])
