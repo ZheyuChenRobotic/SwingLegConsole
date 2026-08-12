@@ -281,6 +281,9 @@ class InspectionSequenceSupervisor:
                 )
                 failure_reason = ""
                 failure_message = ""
+                heartbeat_warning_active = False
+                heartbeat_warning_seen = False
+                maximum_heartbeat_age = 0.0
                 while True:
                     elapsed = max(0.0, self._monotonic() - started_at)
                     # Avoid a zero-progress busy loop at the floating-point
@@ -300,14 +303,41 @@ class InspectionSequenceSupervisor:
                         failure_message = "厂家进程在阶段计划时长结束前退出"
                         break
                     heartbeat_age = self._command_heartbeat_age()
-                    if heartbeat_age is None or heartbeat_age > self.heartbeat_timeout_seconds:
-                        failure_reason = "command_stream_stalled"
-                        failure_message = (
-                            "关节指令帧连续性中断"
-                            if heartbeat_age is None
-                            else f"关节指令帧已中断{heartbeat_age:.3f}秒"
+                    if heartbeat_age is not None:
+                        maximum_heartbeat_age = max(
+                            maximum_heartbeat_age, float(heartbeat_age)
                         )
-                        break
+                    heartbeat_delayed = (
+                        heartbeat_age is None
+                        or heartbeat_age > self.heartbeat_timeout_seconds
+                    )
+                    if heartbeat_delayed and not heartbeat_warning_active:
+                        heartbeat_warning_active = True
+                        heartbeat_warning_seen = True
+                        self._emit(
+                            "stage_monitoring_warning",
+                            phase_index=phase.index,
+                            reason="command_stream_observation_delayed",
+                            message=(
+                                "PC/SSH未及时收到关节指令心跳；远端控制进程仍在运行，"
+                                "本阶段按计划继续，不发送Ctrl+C"
+                                if heartbeat_age is None
+                                else
+                                f"PC/SSH关节指令心跳延迟{heartbeat_age:.3f}秒；"
+                                "远端控制进程仍在运行，本阶段按计划继续，不发送Ctrl+C"
+                            ),
+                            heartbeat_age_seconds=heartbeat_age,
+                            heartbeat_timeout_seconds=self.heartbeat_timeout_seconds,
+                        )
+                    elif not heartbeat_delayed and heartbeat_warning_active:
+                        heartbeat_warning_active = False
+                        self._emit(
+                            "stage_monitoring_recovered",
+                            phase_index=phase.index,
+                            reason="command_stream_observation_recovered",
+                            message="PC/SSH关节指令心跳观察已恢复",
+                            heartbeat_age_seconds=heartbeat_age,
+                        )
                     remaining = max(0.0, phase.duration_seconds - elapsed)
                     self._wait(min(self.poll_interval_seconds, remaining))
 
@@ -354,6 +384,9 @@ class InspectionSequenceSupervisor:
                         stop_confirmed=confirmed,
                         stop_detail=detail,
                         stop_latency_seconds=stop_latency,
+                        command_stream_confirmed=not heartbeat_warning_active,
+                        command_monitoring_degraded=heartbeat_warning_seen,
+                        maximum_heartbeat_age_seconds=maximum_heartbeat_age,
                     )
                 if not confirmed:
                     return InspectionSequenceResult(

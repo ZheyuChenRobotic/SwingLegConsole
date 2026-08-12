@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-rem CD1 v1.6/v2.0/v2.1 is released only through this wrapper. Do not restore the old
+rem CD1 v1.6/v2.0/v2.1/v2.2 is released only through this wrapper. Do not restore the old
 rem bare PyInstaller command or copy an unsigned test EXE to the workspace.
 rem
 rem Why: Windows Smart App Control decides whether a downloaded EXE has a
@@ -22,7 +22,7 @@ rem   set CD1_SIGN_CERT_THUMBPRINT=<certificate thumbprint>
 rem   build_exe.bat
 rem
 rem Local-only package test (never copied over the distributable EXE):
-rem   build_exe.bat unsigned-test [1.6, 2.0 or 2.1] [Runtime7 directory]
+rem   build_exe.bat unsigned-test [1.6, 2.0, 2.1 or 2.2] [Runtime7 directory]
 rem Signing environment check (does not build or read private-key material):
 rem   build_exe.bat check-signing
 

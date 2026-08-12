@@ -7,8 +7,8 @@ param(
 
     [string]$TimestampServer = "http://timestamp.digicert.com",
 
-    [ValidateSet("1.6", "2.0", "2.1")]
-    [string]$AppVersion = "1.6",
+    [ValidateSet("1.6", "2.0", "2.1", "2.2")]
+    [string]$AppVersion = "2.2",
 
     [string]$RuntimeDirectory = "",
 

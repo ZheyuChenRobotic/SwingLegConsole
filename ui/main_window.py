@@ -4447,7 +4447,9 @@ class MainWindow(QMainWindow):
                     self._flush_inspection_feedback_slots(ended_ns=event.captured_ns)
                     session.phase_finished(
                         captured_ns=event.captured_ns,
-                        command_stream_confirmed=True,
+                        command_stream_confirmed=bool(
+                            data.get("command_stream_confirmed", True)
+                        ),
                         process_stop_confirmed=bool(data.get("stop_confirmed")),
                         process_stop_detail=str(data.get("stop_detail") or ""),
                     )
@@ -4462,6 +4464,41 @@ class MainWindow(QMainWindow):
                     self._append_motion_file_log(
                         f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
                         f"FINISHED stop={data.get('stop_detail', '')}"
+                    )
+                elif (
+                    event.kind == "stage_monitoring_warning"
+                    and phase_index is not None
+                ):
+                    message = str(
+                        data.get("message")
+                        or "PC/SSH关节指令心跳观察延迟；远端阶段继续运行"
+                    )
+                    session.record_event(
+                        "command_stream_observation_delayed",
+                        severity="warning",
+                        message=f"第{phase_index}项监控告警：{message}",
+                        data=data,
+                        captured_ns=event.captured_ns,
+                    )
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"MONITORING_WARNING {message}"
+                    )
+                elif (
+                    event.kind == "stage_monitoring_recovered"
+                    and phase_index is not None
+                ):
+                    message = str(data.get("message") or "PC/SSH关节指令心跳观察已恢复")
+                    session.record_event(
+                        "command_stream_observation_recovered",
+                        severity="info",
+                        message=f"第{phase_index}项监控恢复：{message}",
+                        data=data,
+                        captured_ns=event.captured_ns,
+                    )
+                    self._append_motion_file_log(
+                        f"[阶段 {phase_index}/{len(self._inspection_phases)}] "
+                        f"MONITORING_RECOVERED {message}"
                     )
                 elif event.kind == "stage_failed" and phase_index is not None:
                     reason = str(data.get("reason") or "stage_failed")
