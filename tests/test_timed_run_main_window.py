@@ -367,11 +367,10 @@ class TimedRunMainWindowTests(unittest.TestCase):
         self.assertIsNotNone(report)
         assert report is not None
         self.assertEqual(report["result"], "success")
-        self.assertEqual(len(report["joint_stats"]), 16)
+        self.assertEqual(len(report["joint_stats"]), 1)
         self.assertEqual(report["joint_stats"][0]["leg"], 1)
         self.assertEqual(report["joint_stats"][0]["joint"], 1)
         self.assertTrue(report["joint_stats"][0]["selected_for_motion"])
-        self.assertFalse(report["joint_stats"][1]["selected_for_motion"])
         summary_path = Path(report["summary_text_path"])
         summary = summary_path.read_text(encoding="utf-8")
         self.assertIn("左前腿 侧摆关节", summary)
@@ -381,13 +380,19 @@ class TimedRunMainWindowTests(unittest.TestCase):
         self.assertTrue(excel_path.is_file())
         with zipfile.ZipFile(excel_path) as archive:
             workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")
-            shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
+            names = set(archive.namelist())
+            workbook_text = "".join(
+                archive.read(name).decode("utf-8")
+                for name in names
+                if name == "xl/sharedStrings.xml"
+                or name.startswith("xl/worksheets/sheet")
+            )
         self.assertEqual(workbook_xml.count("<sheet "), 3)
         self.assertIn("主页面", workbook_xml)
         self.assertNotIn("流程结果", workbook_xml)
         self.assertIn("关节温度", workbook_xml)
         self.assertIn("关节角度", workbook_xml)
-        self.assertNotIn("流程：成功", shared_strings)
+        self.assertNotIn("流程：成功", workbook_text)
         detail = OneClickInspectionReportDialog(report)
         self.assertTrue(detail.isMaximized())
         self.assertEqual(detail.tabs.count(), 3)
@@ -395,7 +400,7 @@ class TimedRunMainWindowTests(unittest.TestCase):
             [detail.tabs.tabText(index) for index in range(detail.tabs.count())],
             ["主页面", "关节温度", "关节角度"],
         )
-        self.assertEqual(detail.joint_table.rowCount(), 16)
+        self.assertEqual(detail.joint_table.rowCount(), 1)
         self.assertEqual(detail.save_excel_button.text(), "Excel另存为…")
         self.assertTrue(detail.save_excel_button.isEnabled())
         self.assertFalse(hasattr(detail, "save_summary_button"))

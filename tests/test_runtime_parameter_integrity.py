@@ -19,7 +19,11 @@ from controller.log_directory import (
     TEMPERATURE_LOG_DIRECTORY_SETTING,
     TEMPERATURE_LOG_SUBDIRECTORY_NAME,
 )
-from controller.robot import RobotConnection
+from controller.robot import (
+    RobotConnection,
+    RuntimeServiceTopology,
+    SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+)
 from controller.runtime_package import (
     PARAMETER_LIMITS,
     REMOTE_RUNTIME_DIR,
@@ -252,6 +256,13 @@ class RuntimeParameterTransportTests(unittest.TestCase):
         robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
         robot._runtime_parameter_defaults = dict(  # type: ignore[attr-defined]
             self.package.parameter_defaults
+        )
+        robot.inspect_runtime_service_topology = Mock(  # type: ignore[method-assign]
+            return_value=RuntimeServiceTopology(
+                mode=SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+                motion_master_load_state="not-found",
+                robot_server_load_state="not-found",
+            )
         )
 
         class ImmediateStartupThread:

@@ -9,7 +9,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from controller.robot import MXX5_DEFAULT_PARAMETERS, RobotConnection, RobotError
+from controller.robot import (
+    MXX5_DEFAULT_PARAMETERS,
+    RobotConnection,
+    RobotError,
+    RuntimeServiceTopology,
+    SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+)
 from controller.runtime_package import (
     REMOTE_RUNTIME_DIR,
     RuntimePackageError,
@@ -334,10 +340,12 @@ class Runtime7Tests(unittest.TestCase):
         self.assertEqual(failure, [])
         self.assertEqual(result, ["VENDOR_CTRL_C_ACKNOWLEDGED"])
 
-    def test_runtime7_start_does_not_block_on_an_untracked_vendor_process(self) -> None:
+    def test_runtime7_start_blocks_untracked_vendor_without_signalling_it(self) -> None:
         source = inspect.getsource(RobotConnection.start_vendor_motion)
         self.assertNotIn("ensure_cd1_runtime_feedback(", source)
-        self.assertIn("直接启动本次Runtime7实例", source)
+        self.assertIn("topology.active_vendor_pids", source)
+        self.assertIn("本程序不会抢占或发送信号", source)
+        self.assertNotIn("pkill -", source)
         compatibility_source = inspect.getsource(
             RobotConnection.ensure_cd1_runtime_feedback
         )
@@ -413,6 +421,13 @@ class Runtime7Tests(unittest.TestCase):
         client.get_transport.return_value = transport
         robot._client = client  # type: ignore[assignment]
         robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+        robot.inspect_runtime_service_topology = Mock(  # type: ignore[method-assign]
+            return_value=RuntimeServiceTopology(
+                mode=SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+                motion_master_load_state="not-found",
+                robot_server_load_state="not-found",
+            )
+        )
 
         class ImmediateSafetyThread:
             def __init__(self, *args: object, **kwargs: object) -> None:
@@ -451,6 +466,13 @@ class Runtime7Tests(unittest.TestCase):
         client.get_transport.return_value = transport
         robot._client = client  # type: ignore[assignment]
         robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+        robot.inspect_runtime_service_topology = Mock(  # type: ignore[method-assign]
+            return_value=RuntimeServiceTopology(
+                mode=SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+                motion_master_load_state="not-found",
+                robot_server_load_state="not-found",
+            )
+        )
 
         class ImmediateStageThread:
             def __init__(self, *args: object, **kwargs: object) -> None:

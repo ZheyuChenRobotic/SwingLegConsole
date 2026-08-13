@@ -33,10 +33,10 @@ STATIONARY_RANGE_DEG = 0.1
 LONG_READ_FAILURE_NS = 30 * NANOSECONDS_PER_SECOND
 ZERO_TEMPERATURE_FAILURE_NS = 30 * NANOSECONDS_PER_SECOND
 # Completeness is a PC-side usable-feedback ratio, not a CAN packet-loss rate.
-# Exactly 80% is normal; exactly 70% is a warning and only values below 70%
-# fail on completeness alone.  Longest read interval remains report-only and
-# never changes the joint assessment.
-MINIMUM_COMPLETENESS = 0.70
+# Completeness is assessed with inclusive warning boundaries:
+#   >80% normal, 20%-80% warning, <20% failure.
+# Longest read interval remains report-only and never changes the assessment.
+MINIMUM_COMPLETENESS = 0.20
 NORMAL_COMPLETENESS = 0.80
 
 TIMED_SUCCESS_STOP_REASONS = frozenset(
@@ -655,10 +655,15 @@ class TimedRunStabilitySession:
         )
         longest_seconds = accumulator.longest_interval_ns / NANOSECONDS_PER_SECOND
         reasons: list[str] = []
-        if accumulator.sample_count == 0:
-            reasons.append("从未获得完整数据")
+        completeness_warning = False
         if completeness < MINIMUM_COMPLETENESS:
-            reasons.append(f"记录完整率低于70%（{completeness:.2%}）")
+            reasons.append(
+                "从未获得完整数据"
+                if accumulator.sample_count == 0
+                else f"记录完整率低于20%（{completeness:.2%}）"
+            )
+        elif completeness <= NORMAL_COMPLETENESS:
+            completeness_warning = True
         if accumulator.stationary:
             reasons.append("存在60秒角度范围低于0.1度的长时间不动")
         if accumulator.long_read_failure:
@@ -669,10 +674,11 @@ class TimedRunStabilitySession:
             reasons.append("驱动器温度连续30秒为0°C")
         if reasons:
             assessment = "failed"
-        elif completeness >= NORMAL_COMPLETENESS:
-            assessment = "normal"
-        else:
+        elif completeness_warning:
             assessment = "warning"
+            reasons.append(f"记录完整率为20%～80%，预警（{completeness:.2%}）")
+        else:
+            assessment = "normal"
         return {
             "selected_for_motion": axis in self.effective_selected_axes,
             "sample_count": accumulator.sample_count,
@@ -739,6 +745,8 @@ class TimedRunStabilitySession:
 
         for axis in ALL_AXES:
             stats = joint_stats[axis]
+            if stats["assessment"] != "failed":
+                continue
             for reason in stats["reasons"]:
                 reasons.append(f"{axis}：{reason}")
         return list(dict.fromkeys(reasons))
@@ -871,10 +879,13 @@ class TimedRunStabilitySession:
             completeness = _finite_number(raw_stats.get("completeness"))
             if sample_count == 0:
                 findings.append(f"{axis_name}：未获得任何完整温度/角度数据。")
-            if completeness is not None and completeness < MINIMUM_COMPLETENESS:
+            if completeness is not None and 0.0 < completeness < MINIMUM_COMPLETENESS:
                 findings.append(
-                    f"{axis_name}完整率低：完整率 {completeness:.2%}，"
-                    f"低于 {MINIMUM_COMPLETENESS:.0%} 失败阈值。"
+                    f"{axis_name}记录完整率低于20%：{completeness:.2%}，判定失败。"
+                )
+            elif completeness is not None and MINIMUM_COMPLETENESS <= completeness <= NORMAL_COMPLETENESS:
+                findings.append(
+                    f"{axis_name}记录完整率为20%～80%：{completeness:.2%}，预警。"
                 )
             if bool(raw_stats.get("long_time_stationary")):
                 angle_range = _finite_number(raw_stats.get("angle_range_deg"))

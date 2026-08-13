@@ -32,7 +32,7 @@ NANOSECONDS_PER_SECOND = 1_000_000_000
 QUICK_CHECK_TOTAL_SECONDS = 300
 QUICK_CHECK_ANGLE_MINIMUM_DEG = 1.0
 QUICK_CHECK_NORMAL_COMPLETENESS = 0.80
-QUICK_CHECK_WARNING_COMPLETENESS = 0.70
+QUICK_CHECK_WARNING_COMPLETENESS = 0.20
 ZERO_TEMPERATURE_FAILURE_NS = 30 * NANOSECONDS_PER_SECOND
 NORMAL_COMPLETION_REASONS = frozenset(
     {"quick_check_complete", "inspection_complete", "completed"}
@@ -301,10 +301,10 @@ class _PhaseAxisAccumulator:
         status = STATUS_SUCCESS
         if completeness < QUICK_CHECK_WARNING_COMPLETENESS:
             status = STATUS_FAILURE
-            reasons.append(f"完整率 {completeness:.2%} 低于70%")
-        elif completeness < QUICK_CHECK_NORMAL_COMPLETENESS:
+            reasons.append(f"记录完整率低于20%（{completeness:.2%}）")
+        elif completeness <= QUICK_CHECK_NORMAL_COMPLETENESS:
             status = STATUS_WARNING
-            reasons.append(f"完整率 {completeness:.2%} 处于70%～80%预警区间")
+            reasons.append(f"记录完整率为20%～80%，预警（{completeness:.2%}）")
         if angle_range is None:
             status = STATUS_FAILURE
             reasons.append("没有可用角度数据")
@@ -875,13 +875,13 @@ class OneClickInspectionSession:
             for item in phase_items:
                 completeness = _finite(item.get("completeness")) or 0.0
                 if completeness < QUICK_CHECK_WARNING_COMPLETENESS:
-                    message = f"完整率 {completeness:.2%} 低于70%"
+                    message = f"记录完整率低于20%（{completeness:.2%}）"
                     temperature_statuses.append(STATUS_FAILURE)
                     angle_statuses.append(STATUS_FAILURE)
                     temperature_reasons.append(message)
                     angle_reasons.append(message)
-                elif completeness < QUICK_CHECK_NORMAL_COMPLETENESS:
-                    message = f"完整率 {completeness:.2%} 处于70%～80%预警区间"
+                elif completeness <= QUICK_CHECK_NORMAL_COMPLETENESS:
+                    message = f"记录完整率为20%～80%，预警（{completeness:.2%}）"
                     temperature_statuses.append(STATUS_WARNING)
                     angle_statuses.append(STATUS_WARNING)
                     temperature_reasons.append(message)

@@ -189,26 +189,27 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertTrue(self.window._test_environment_acknowledged())
         self.assertFalse(self.window.test_environment_ack_button.isHidden())
 
-    def test_fixture_selection_alone_never_counts_as_acknowledgement(self) -> None:
+    def test_fixture_selection_alone_does_not_reintroduce_the_removed_v22_gate(self) -> None:
         self.window._reset_test_environment_acknowledgement("test")
         fixture_index = self.window.test_environment_combo.findData(
             "body_joint_fixture"
         )
         self.window.test_environment_combo.setCurrentIndex(fixture_index)
         self.assertFalse(self.window._test_environment_acknowledged())
-        self.assertIn(
-            "fixture requirements have not been acknowledged",
-            self.window._motion_block_reason(),
-        )
+        # CD1 v2.2 deliberately removed fixture acknowledgement from the
+        # Runtime7 software motion gate. Keep the visible acknowledgement
+        # state for the operator, but do not silently restore the old blocker.
+        self.assertEqual(self.window._motion_block_reason(), "")
 
-    def test_fixture_mode_must_match_the_selected_joint_family(self) -> None:
+    def test_fixture_mode_does_not_reintroduce_the_removed_v22_gate(self) -> None:
+        self.window.leg_buttons[0].click()
+        self.window.joint_buttons[0].click()
+        self.app.processEvents()
         wheel_fixture = self.window.test_environment_combo.findData(
             "wheel_fixture"
         )
         self.window.test_environment_combo.setCurrentIndex(wheel_fixture)
-        self.assertIn(
-            "cannot include J1/J2/J3", self.window._motion_block_reason()
-        )
+        self.assertEqual(self.window._motion_block_reason(), "")
         self.window.joint_buttons[3].click()
         self.window.joint_buttons[0].click()
         self.app.processEvents()
@@ -225,7 +226,7 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(
             self.window.test_environment_combo.currentData(), "unconfirmed"
         )
-        self.assertIn("unconfirmed", self.window._motion_block_reason())
+        self.assertEqual(self.window._motion_block_reason(), "")
 
     def test_hard_fuse_defaults_to_all_sixteen_available_and_is_not_saved(self) -> None:
         self.assertEqual(self.window._hard_fused_joints, set())
@@ -294,10 +295,12 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertIn("右前腿 膝关节", self.window.motion_summary.text())
 
     def test_fixture_acknowledgement_is_scoped_to_the_exact_axis_selection(self) -> None:
-        self.assertEqual(
-            self.window.test_environment_combo.currentData(),
-            "full_clearance_fixture",
-        )
+        # Runtime7 intentionally starts from the all-off INI state. Explicitly
+        # select and acknowledge leg 1 before proving that adding leg 2
+        # invalidates that exact-axis physical acknowledgement.
+        self.window.leg_buttons[0].click()
+        self.app.processEvents()
+        self._acknowledge_fixture("full_clearance_fixture")
 
         self.window.leg_buttons[1].click()
         self.app.processEvents()
@@ -306,7 +309,7 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertEqual(
             self.window.test_environment_combo.currentData(), "unconfirmed"
         )
-        self.assertIn("unconfirmed", self.window._motion_block_reason())
+        self.assertEqual(self.window._motion_block_reason(), "")
 
     def test_close_is_blocked_while_a_background_task_can_touch_the_window(self) -> None:
         event = Mock()
@@ -865,6 +868,11 @@ class MotionSelectionUiTests(unittest.TestCase):
         )
         self.window.compatibility_profile = self.window.robot._compatibility_profile
         self.window.deployed = True
+        # v2.2 starts with every source-INI switch off. Select J1 explicitly
+        # before toggling to J4; otherwise this test accidentally asks the
+        # modal fixture validator to approve a mixed J1+J4 plan.
+        self.window.leg_buttons[0].setChecked(True)
+        self.window.joint_buttons[0].setChecked(True)
         self.window.joint_buttons[3].click()
         self.window.joint_buttons[0].click()
         self._acknowledge_fixture("wheel_fixture")

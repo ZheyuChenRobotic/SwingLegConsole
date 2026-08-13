@@ -132,6 +132,29 @@ def load_inspection_series(path: str | Path) -> InspectionSeries:
     )
 
 
+def _filter_series_for_report(
+    series: InspectionSeries,
+    report: Mapping[str, Any],
+) -> InspectionSeries:
+    """Keep trend lines aligned with the operator-facing joint rows."""
+
+    visible = {
+        (int(row.get("leg", 0) or 0), int(row.get("joint", 0) or 0))
+        for row in report.get("joint_stats") or []
+        if isinstance(row, Mapping)
+    }
+    if not visible:
+        return series
+    return InspectionSeries(
+        points={
+            key: points
+            for key, points in series.points.items()
+            if (key[0], key[1]) in visible
+        },
+        malformed_rows=series.malformed_rows,
+    )
+
+
 class InspectionTrendWidget(QWidget):
     def __init__(
         self,
@@ -222,15 +245,19 @@ class InspectionTrendWidget(QWidget):
                 previous = current
 
         painter.setFont(QFont(painter.font().family(), 9))
-        legend_y = self.height() - 46
-        for index in range(16):
-            leg, joint = divmod(index, 4)
-            x = 22 + (index % 8) * max(110, (self.width() - 44) // 8)
-            y = legend_y + (index // 8) * 21
-            painter.setPen(QPen(QColor(AXIS_COLORS[index]), 3))
+        visible_axes = sorted(
+            {(key[0], key[1]) for key, points in selected.items() if points}
+        )
+        columns = min(8, max(1, len(visible_axes)))
+        legend_y = self.height() - (46 if len(visible_axes) > columns else 25)
+        for position, (leg, joint) in enumerate(visible_axes):
+            color_index = (leg - 1) * 4 + joint - 1
+            x = 22 + (position % columns) * max(110, (self.width() - 44) // columns)
+            y = legend_y + (position // columns) * 21
+            painter.setPen(QPen(QColor(AXIS_COLORS[color_index]), 3))
             painter.drawLine(x, y + 7, x + 16, y + 7)
             painter.setPen(QColor("#C8D5E8"))
-            painter.drawText(x + 21, y, 92, 17, Qt.AlignLeft | Qt.AlignVCenter, compact_axis_display_name(leg + 1, joint + 1))
+            painter.drawText(x + 21, y, 92, 17, Qt.AlignLeft | Qt.AlignVCenter, compact_axis_display_name(leg, joint))
         painter.setPen(QColor("#D7E4F7"))
         unit = "角度(°)" if self.mode == "angle" else "温度(°C)：实线电机 / 虚线驱动器"
         painter.drawText(QRectF(plot.left(), 8, plot.width(), 24), Qt.AlignCenter, unit)
@@ -288,7 +315,13 @@ class OneClickInspectionReportDialog(QDialog):
         super().__init__(parent)
         self.report = dict(report or {})
         self.show_stage_results = bool(self.report.get("show_stage_results", True))
-        self.setWindowTitle(f"{self.report.get('test_name') or '一键检测'}报告 - CD1关节测试控制台")
+        device_model = str(self.report.get("device_model") or "CD1").strip().upper()
+        if device_model not in {"CD1", "M20S"}:
+            device_model = "CD1"
+        self.setWindowTitle(
+            f"{self.report.get('test_name') or '一键检测'}报告 - "
+            f"{device_model}关节测试控制台"
+        )
         self.resize(1240, 820)
         self.setMinimumSize(900, 600)
         # The status tables and trend chart need the available screen area.
@@ -530,7 +563,10 @@ class OneClickInspectionReportDialog(QDialog):
         error = ""
         if source_path:
             try:
-                series = load_inspection_series(source_path)
+                series = _filter_series_for_report(
+                    load_inspection_series(source_path),
+                    self.report,
+                )
             except (OSError, ValueError) as exc:
                 error = f"曲线日志无法读取：{exc}"
         else:

@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 from PyQt5.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -31,6 +32,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QTabWidget,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
@@ -66,9 +68,15 @@ from controller.robot import (
     MXX5_DEFAULT_PARAMETERS,
     RobotConnection,
     RobotError,
+    RuntimeServiceTopology,
+    SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+    SERVICE_TOPOLOGY_STANDARD,
 )
 from controller.runtime_package import (
+    DEVICE_MODEL_CD1,
+    DEVICE_MODEL_M20S,
     FALLBACK_PARAMETERS,
+    M20S_PARAMETER_DEFAULTS,
     PARAMETER_LIMITS,
     REMOTE_RUNTIME_DIR,
     RuntimePackage,
@@ -88,6 +96,7 @@ from controller.joint_feedback import (
     JointFeedbackStreamClient,
     JointSessionTracker,
     TrackedJointFeedbackSnapshot,
+    parse_temperature_tap_line,
 )
 from controller.joint_display_names import (
     axis_display_name,
@@ -173,6 +182,12 @@ def _ecan_sync_summary(result: dict[str, str]) -> str:
 M20S_VENDOR_DEFAULT_KP = 80.0
 M20S_VENDOR_DEFAULT_KD = 4.0
 M20S_VENDOR_DEFAULT_DURATION_SECONDS = 180.0
+DEVICE_MODELS = (DEVICE_MODEL_CD1, DEVICE_MODEL_M20S)
+
+# Field notes from the independently verified /home/user/mxx/5 package.
+# Both models use the same 16-switch protocol; these are M20S tuning defaults,
+# kept separate from the current CD1/7 INI and never silently copied between
+# profiles.
 
 _LIMIT_CONTACT_RE = re.compile(
     r"^LIMIT_CONTACT leg=(\d+) joint=(\d+) hit=(\d+)(?:\s|$)"
@@ -228,7 +243,7 @@ class Worker(QRunnable):
 
 
 class TemperatureMonitorWorker:
-    """Run telemetry in Python and let the GUI timer drain a bounded queue.
+    """Run telemetry in Python and let the GUI timer drain a lossless queue.
 
     Avoiding Qt cross-thread signals is intentional: the field computer's
     Python 3.13 + legacy PyQt5 5.15.2 combination can terminate inside
@@ -238,7 +253,9 @@ class TemperatureMonitorWorker:
 
     def __init__(self, client: JointFeedbackStreamClient):
         self.client = client
-        self._events: deque[tuple[str, object]] = deque(maxlen=128)
+        # The GUI normally drains this every 200 ms. Never overwrite a formal
+        # temperature/angle sample merely because the UI was temporarily busy.
+        self._events: deque[tuple[str, object]] = deque()
         self._event_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run,
@@ -589,9 +606,20 @@ class MotionParameterDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.package_defaults = dict(package_defaults or MXX5_DEFAULT_PARAMETERS)
-        self.setWindowTitle("CD1 /home/user/7 独立关节运行参数")
+        self.profile_defaults = {
+            DEVICE_MODEL_CD1: dict(self.package_defaults),
+            DEVICE_MODEL_M20S: dict(M20S_PARAMETER_DEFAULTS),
+        }
+        self._profile_widgets: dict[str, dict[str, QDoubleSpinBox]] = {}
+        self.setWindowTitle("CD1 / M20S 独立关节运行参数")
         self.setModal(True)
         self.setMinimumWidth(760)
+        available_screen = QApplication.primaryScreen()
+        if available_screen is not None:
+            self.setMaximumHeight(
+                max(560, available_screen.availableGeometry().height() - 36)
+            )
+        self.resize(780, 720)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
@@ -601,8 +629,8 @@ class MotionParameterDialog(QDialog):
         title.setObjectName("SectionTitle")
         layout.addWidget(title)
         hint = QLabel(
-            "这些值默认读取电脑 CD1/7/swing_leg_run.ini。"
-            "每类关节参数在四条腿之间共享，每次运行只修改临时副本。"
+            "CD1与M20S使用独立参数档案；每类关节参数在四条腿之间共享。"
+            "当前标签决定下一次连接和运行的设备模式，每次运行只修改临时副本。"
         )
         hint.setProperty("muted", True)
         hint.setWordWrap(True)
@@ -620,80 +648,30 @@ class MotionParameterDialog(QDialog):
         # Legacy presets belong to the old controller route and are retained
         # only for settings compatibility; they are not shown for mxx/5.
 
-        # New mxx/5 package: one Kp/Kd pair per joint type, shared by all legs.
-        self.kp_hipx_spin = self._spin(self.package_defaults["kp_hipx"], 1.0, 1, 0.0, 2000.0)
-        self.kd_hipx_spin = self._spin(self.package_defaults["kd_hipx"], 1.0, 1, 0.0, 500.0)
-        self.kp_hipy_spin = self._spin(self.package_defaults["kp_hipy"], 1.0, 1, 0.0, 2000.0)
-        self.kd_hipy_spin = self._spin(self.package_defaults["kd_hipy"], 1.0, 1, 0.0, 500.0)
-        self.kp_knee_spin = self._spin(self.package_defaults["kp_knee"], 1.0, 1, 0.0, 2000.0)
-        self.kd_knee_spin = self._spin(self.package_defaults["kd_knee"], 1.0, 1, 0.0, 500.0)
-        self.kp_foot_spin = self._spin(self.package_defaults["kp_foot"], 1.0, 1, 0.0, 2000.0)
-        self.kd_foot_spin = self._spin(self.package_defaults["kd_foot"], 1.0, 1, 0.0, 500.0)
-        # Compatibility fallbacks remain in the generated INI but are not a
-        # second set of operator controls.
-        self.kp_spin = self._spin(self.package_defaults["kp"], 1.0, 1, 0.0, 2000.0)
-        self.kd_spin = self._spin(self.package_defaults["kd"], 1.0, 1, 0.0, 500.0)
-        self.kp1_spin = self._spin(self.package_defaults["kp1"], 1.0, 1, 0.0, 30.0)
-        self.kd1_spin = self._spin(self.package_defaults["kd1"], 0.1, 1, 0.0, 3.0)
-        self.freq_spin = self._spin(self.package_defaults["swing_frequency"], 0.01, 2, 0.01, 5.0)
-
-        layout.addWidget(QLabel("新版独立关节参数（同类关节在四条腿之间共享）"))
-        vendor_grid = QGridLayout()
-        vendor_grid.setHorizontalSpacing(12)
-        vendor_grid.setVerticalSpacing(8)
-        vendor_fields = (
-            ("侧摆关节 Kp", self.kp_hipx_spin, 0, 0),
-            ("侧摆关节 Kd", self.kd_hipx_spin, 0, 1),
-            ("髋关节 Kp", self.kp_hipy_spin, 1, 0),
-            ("髋关节 Kd", self.kd_hipy_spin, 1, 1),
-            ("膝关节 Kp", self.kp_knee_spin, 2, 0),
-            ("膝关节 Kd", self.kd_knee_spin, 2, 1),
-            ("轮关节 Kp", self.kp_foot_spin, 3, 0),
-            ("轮关节 Kd", self.kd_foot_spin, 3, 1),
-            ("摆动频率（Hz）", self.freq_spin, 0, 2),
+        self.model_tabs = QTabWidget()
+        self.model_tabs.setObjectName("DeviceModelTabs")
+        self.model_tabs.setStyleSheet(
+            "QTabWidget#DeviceModelTabs::pane {"
+            " border: 1px solid #2A3D59; background: #101827; }"
+            "QTabWidget#DeviceModelTabs QTabBar::tab {"
+            " color: #CAD8EA; background: #17263B;"
+            " border: 1px solid #2A3D59; border-bottom: none;"
+            " padding: 8px 16px; }"
+            "QTabWidget#DeviceModelTabs QTabBar::tab:selected {"
+            " color: #FFFFFF; background: #24517D; font-weight: 700; }"
+            "QTabWidget#DeviceModelTabs QWidget#DeviceModelPage {"
+            " background: #101827; color: #DCE7F7; }"
         )
-        for label_text, widget, row, column in vendor_fields:
-            field = QVBoxLayout()
-            field.setSpacing(4)
-            field.addWidget(QLabel(label_text))
-            field.addWidget(widget)
-            vendor_grid.addLayout(field, row, column)
-        layout.addLayout(vendor_grid)
-
-        layout.addWidget(QLabel("摆动轨迹（弧度）：范围 = offset ± amplitude"))
-        trajectory_grid = QGridLayout()
-        trajectory_grid.setHorizontalSpacing(12)
-        trajectory_grid.setVerticalSpacing(8)
-        trajectory_defaults = tuple(
-            (
-                index,
-                name,
-                self.package_defaults[f"amplitude{index}"],
-                self.package_defaults[f"offset{index}"],
-                self.package_defaults[f"phase{index}"],
+        for model in DEVICE_MODELS:
+            self.model_tabs.addTab(
+                self._build_model_parameter_page(
+                    model, self.profile_defaults[model]
+                ),
+                f"{model}模式",
             )
-            for index, name in enumerate(("HipX", "HipY", "Knee", "Foot"))
-        )
-        for row, name, amplitude, offset, phase in trajectory_defaults:
-            amplitude_spin = self._spin(amplitude, 0.01, 3, 0.0, 6.3)
-            offset_spin = self._spin(offset, 0.01, 3, -12.6, 12.6)
-            phase_spin = self._spin(phase, 0.01, 3, -12.6, 12.6)
-            setattr(self, f"amplitude{row}_spin", amplitude_spin)
-            setattr(self, f"offset{row}_spin", offset_spin)
-            setattr(self, f"phase{row}_spin", phase_spin)
-            for column, (label_text, widget) in enumerate(
-                (
-                    (f"{joint_display_name(row + 1)}幅值", amplitude_spin),
-                    (f"{joint_display_name(row + 1)}中心", offset_spin),
-                    (f"{joint_display_name(row + 1)}相位", phase_spin),
-                )
-            ):
-                field = QVBoxLayout()
-                field.setSpacing(4)
-                field.addWidget(QLabel(label_text))
-                field.addWidget(widget)
-                trajectory_grid.addLayout(field, row, column)
-        layout.addLayout(trajectory_grid)
+        self.model_tabs.currentChanged.connect(self._model_tab_changed)
+        layout.addWidget(self.model_tabs)
+        self._model_tab_changed(0)
 
         legacy_safety_label = QLabel("旧路线保护参数（新版 mxx/5 运行不下发）")
         legacy_safety_label.setVisible(False)
@@ -768,7 +746,7 @@ class MotionParameterDialog(QDialog):
         layout.addWidget(self.safety_notice)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        reset_button = buttons.addButton("恢复7包默认值", QDialogButtonBox.ResetRole)
+        reset_button = buttons.addButton("恢复当前模式默认值", QDialogButtonBox.ResetRole)
         reset_button.clicked.connect(self._restore_package_defaults)
         buttons.button(QDialogButtonBox.Save).setText("保存参数")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -776,9 +754,159 @@ class MotionParameterDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def _build_model_parameter_page(
+        self, model: str, defaults: Mapping[str, float]
+    ) -> QWidget:
+        page = QWidget()
+        page.setObjectName("DeviceModelPage")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(12, 12, 12, 12)
+        page_layout.setSpacing(10)
+        description = QLabel(
+            f"{model} 独立参数；切换标签不会复制另一型号的值。"
+        )
+        description.setProperty("muted", True)
+        page_layout.addWidget(description)
+
+        widgets: dict[str, QDoubleSpinBox] = {}
+        # Compatibility keys are still written to the same temporary INI and
+        # therefore belong to the selected model even though they are hidden.
+        for name, maximum in (
+            ("kp", 2000.0), ("kd", 500.0),
+            ("kp1", 2000.0), ("kd1", 500.0),
+        ):
+            widgets[name] = self._spin(
+                defaults[name], 1.0, 1, 0.0, maximum
+            )
+        for name, maximum in (
+            ("kp_hipx", 2000.0), ("kd_hipx", 500.0),
+            ("kp_hipy", 2000.0), ("kd_hipy", 500.0),
+            ("kp_knee", 2000.0), ("kd_knee", 500.0),
+            ("kp_foot", 2000.0), ("kd_foot", 500.0),
+        ):
+            widgets[name] = self._spin(defaults[name], 1.0, 1, 0.0, maximum)
+        widgets["swing_frequency"] = self._spin(
+            defaults["swing_frequency"], 0.01, 2, 0.01, 5.0
+        )
+        vendor_grid = QGridLayout()
+        vendor_grid.setHorizontalSpacing(12)
+        vendor_grid.setVerticalSpacing(8)
+        vendor_fields = (
+            ("侧摆关节 Kp", "kp_hipx", 0, 0),
+            ("侧摆关节 Kd", "kd_hipx", 0, 1),
+            ("摆动频率（Hz）", "swing_frequency", 0, 2),
+            ("髋关节 Kp", "kp_hipy", 1, 0),
+            ("髋关节 Kd", "kd_hipy", 1, 1),
+            ("膝关节 Kp", "kp_knee", 2, 0),
+            ("膝关节 Kd", "kd_knee", 2, 1),
+            ("轮关节 Kp", "kp_foot", 3, 0),
+            ("轮关节 Kd", "kd_foot", 3, 1),
+        )
+        for label_text, name, row, column in vendor_fields:
+            field = QVBoxLayout()
+            field.setSpacing(4)
+            field.addWidget(QLabel(label_text))
+            field.addWidget(widgets[name])
+            vendor_grid.addLayout(field, row, column)
+        page_layout.addLayout(vendor_grid)
+
+        page_layout.addWidget(QLabel("摆动轨迹（弧度）：范围 = 中心 ± 幅值"))
+        trajectory_grid = QGridLayout()
+        trajectory_grid.setHorizontalSpacing(12)
+        trajectory_grid.setVerticalSpacing(8)
+        for row in range(4):
+            for prefix, minimum, maximum in (
+                ("amplitude", 0.0, 6.3),
+                ("offset", -12.6, 12.6),
+                ("phase", -12.6, 12.6),
+            ):
+                name = f"{prefix}{row}"
+                widgets[name] = self._spin(
+                    defaults[name], 0.01, 3, minimum, maximum
+                )
+            labels = (
+                (f"{joint_display_name(row + 1)}幅值", f"amplitude{row}"),
+                (f"{joint_display_name(row + 1)}中心", f"offset{row}"),
+                (f"{joint_display_name(row + 1)}相位", f"phase{row}"),
+            )
+            for column, (label_text, name) in enumerate(labels):
+                field = QVBoxLayout()
+                field.setSpacing(4)
+                field.addWidget(QLabel(label_text))
+                field.addWidget(widgets[name])
+                trajectory_grid.addLayout(field, row, column)
+        page_layout.addLayout(trajectory_grid)
+        self._profile_widgets[model] = widgets
+        return page
+
+    def _model_tab_changed(self, index: int) -> None:
+        model = DEVICE_MODELS[max(0, min(index, len(DEVICE_MODELS) - 1))]
+        widgets = self._profile_widgets[model]
+        for name in ("kp", "kd", "kp1", "kd1"):
+            setattr(self, f"{name}_spin", widgets[name])
+        for name in (
+            "kp_hipx", "kd_hipx", "kp_hipy", "kd_hipy",
+            "kp_knee", "kd_knee", "kp_foot", "kd_foot",
+        ):
+            setattr(self, f"{name}_spin", widgets[name])
+        self.freq_spin = widgets["swing_frequency"]
+        for index_value in range(4):
+            for prefix in ("amplitude", "offset", "phase"):
+                name = f"{prefix}{index_value}"
+                setattr(self, f"{name}_spin", widgets[name])
+
+    @property
+    def current_model(self) -> str:
+        return DEVICE_MODELS[self.model_tabs.currentIndex()]
+
+    def set_current_model(self, model: str) -> None:
+        normalized = str(model).strip().upper()
+        if normalized not in DEVICE_MODELS:
+            normalized = DEVICE_MODEL_CD1
+        self.model_tabs.setCurrentIndex(DEVICE_MODELS.index(normalized))
+
+    def set_model_switch_enabled(self, enabled: bool) -> None:
+        # The parameter dialog itself is unavailable while a test is running,
+        # so disabling its model tabs again from connection/busy state only
+        # creates a dead UI (most visibly after connecting to Runtime7).
+        # Keep CD1/M20S selection interactive whenever the dialog is open.
+        self.model_tabs.tabBar().setEnabled(True)
+
+    def runtime_values_for_model(self, model: str) -> dict[str, float]:
+        if model not in DEVICE_MODELS:
+            raise ValueError(f"不支持的设备模式：{model}")
+        return {
+            name: widget.value()
+            for name, widget in self._profile_widgets[model].items()
+        }
+
+    def restore_model(self, model: str, values: Mapping[str, Any]) -> None:
+        if model not in DEVICE_MODELS:
+            raise ValueError(f"不支持的设备模式：{model}")
+        for name, widget in self._profile_widgets[model].items():
+            if name in values:
+                widget.setValue(float(values[name]))
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "current_model": self.current_model,
+            "profiles": {
+                model: self.runtime_values_for_model(model)
+                for model in DEVICE_MODELS
+            },
+            "common": self.values(),
+        }
+
+    def restore_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        profiles = dict(snapshot.get("profiles") or {})
+        for model in DEVICE_MODELS:
+            self.restore_model(model, dict(profiles.get(model) or {}))
+        self.set_current_model(str(snapshot.get("current_model") or DEVICE_MODEL_CD1))
+        self.restore(dict(snapshot.get("common") or self.values()))
+
     def _restore_package_defaults(self) -> None:
         values = self.values()
-        values.update(self.package_defaults)
+        values.update(self.profile_defaults[self.current_model])
         self.restore(values)
 
     def _apply_selected_preset(self) -> None:
@@ -804,6 +932,7 @@ class MotionParameterDialog(QDialog):
 
     def values(self) -> dict[str, Any]:
         result = {
+            "device_model": self.current_model,
             "kp_hipx": self.kp_hipx_spin.value(),
             "kd_hipx": self.kd_hipx_spin.value(),
             "kp_hipy": self.kp_hipy_spin.value(),
@@ -860,6 +989,8 @@ class MotionParameterDialog(QDialog):
         super().accept()
 
     def restore(self, values: dict[str, Any]) -> None:
+        if "device_model" in values:
+            self.set_current_model(str(values["device_model"]))
         for name in (
             "kp_hipx", "kd_hipx", "kp_hipy", "kd_hipy",
             "kp_knee", "kd_knee", "kp_foot", "kd_foot",
@@ -999,6 +1130,7 @@ class MainWindow(QMainWindow):
         self.data_dir = data_dir
         self.application_directory = Path(application_directory or data_dir)
         self._motion_log_path: Path | None = None
+        self._motion_log_lock = threading.RLock()
         stored_temperature_log_dir = self.settings.value(
             TEMPERATURE_LOG_DIRECTORY_SETTING,
             "",
@@ -1141,6 +1273,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("CD1 Runtime7 · 关节测试控制台")
         self.setMinimumSize(1200, 760)
         self.resize(1440, 900)
+        # Build the single parameter editor before the connection card. Its
+        # entry button now lives in that card, while the motion card only
+        # consumes the same widgets/values.
+        self.parameter_dialog = MotionParameterDialog(
+            self, package_defaults=self.runtime_defaults
+        )
+        self.run_count_spin = self.parameter_dialog.cycle_count_spin
+        self.wheel_speed_control_spin = self.parameter_dialog.wheel_speed_spin
+        self.parameter_button = QPushButton("参数设置…")
+        self.parameter_button.setMinimumHeight(38)
+        self.parameter_button.setToolTip(
+            "选择CD1或M20S模式，并设置四类关节Kp/Kd、频率、幅值、中心和相位"
+        )
+        self.parameter_button.clicked.connect(self._open_motion_parameters)
         self._build_ui()
         self._load_settings()
         self._load_connection_defaults(connection_settings_path)
@@ -1170,9 +1316,9 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("CD1 关节测试工具")
-        title.setObjectName("Title")
-        title_box.addWidget(title)
+        self.title_label = QLabel("CD1 关节测试工具")
+        self.title_label.setObjectName("Title")
+        title_box.addWidget(self.title_label)
         self.payload_label = QLabel("Runtime7 · 正在校验电脑CD1\\7")
         self.payload_label.setObjectName("Subtitle")
         title_box.addWidget(self.payload_label)
@@ -1331,6 +1477,9 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.remote_dir_edit)
 
+        layout.addWidget(self._field_label("设备模式与运动参数"))
+        layout.addWidget(self.parameter_button)
+
         buttons = QHBoxLayout()
         self.connect_button = QPushButton("连接设备")
         self.connect_button.setProperty("role", "primary")
@@ -1450,21 +1599,6 @@ class MainWindow(QMainWindow):
         # Keep the narrow main card focused on selection and fixture state.
         # Every editable motion/fatigue value lives in one modal dialog so the
         # page cannot collapse into wrapped labels and duplicated controls.
-        self.parameter_dialog = MotionParameterDialog(
-            self, package_defaults=self.runtime_defaults
-        )
-        # Compatibility aliases for the controller/tests; these widgets have
-        # a single visual home inside the parameter dialog.
-        self.run_count_spin = self.parameter_dialog.cycle_count_spin
-        self.wheel_speed_control_spin = self.parameter_dialog.wheel_speed_spin
-        self.parameter_button = QPushButton("参数设置…")
-        self.parameter_button.setMinimumHeight(38)
-        self.parameter_button.setToolTip(
-            "设置 HipX/HipY/Knee/Foot 四类 Kp/Kd、频率、幅值、中心和相位"
-        )
-        self.parameter_button.clicked.connect(self._open_motion_parameters)
-        layout.addWidget(self.parameter_button)
-
         for button in self.joint_buttons + self.leg_buttons:
             button.toggled.connect(self._motion_selection_changed)
         self._apply_motion_selection_rules()
@@ -1605,13 +1739,14 @@ class MainWindow(QMainWindow):
         self._refresh_motion_summary()
 
     def _open_motion_parameters(self) -> None:
-        before = self.parameter_dialog.values()
+        before = self.parameter_dialog.snapshot()
         if self.parameter_dialog.exec_() == QDialog.Accepted:
             self._save_settings()
+            self._apply_device_model_ui()
             self._refresh_motion_summary()
             self._update_controls()
         else:
-            self.parameter_dialog.restore(before)
+            self.parameter_dialog.restore_snapshot(before)
 
     def _test_environment_changed(self, _index: int) -> None:
         # Merely choosing an item is not physical acknowledgement.  The
@@ -2164,6 +2299,12 @@ class MainWindow(QMainWindow):
         self._timed_run_last_feedback_identity = None
         self._timed_run_metadata = {
             "robot_host": self.robot.host_label or self.host_edit.text().strip(),
+            "device_model": self.parameter_dialog.current_model,
+            "runtime_service_topology": (
+                self.robot.runtime_service_topology.as_dict()
+                if self.robot.runtime_service_topology is not None
+                else {}
+            ),
             "selected_legs": sorted({leg for leg, _joint in selected_axes}),
             "selected_joints": sorted({joint for _leg, joint in selected_axes}),
             "parameters": dict(parameters),
@@ -2930,12 +3071,16 @@ class MainWindow(QMainWindow):
         stop_reason: str,
         *,
         stop_confirmed: bool,
+        stop_confirmed_ns: int | None = None,
     ) -> dict[str, Any] | None:
         self.countdown_display_timer.stop()
         session = self._inspection_session
         if session is None:
             return None
         ended_ns = time.monotonic_ns()
+        process_confirmed_ns = (
+            ended_ns if stop_confirmed_ns is None else int(stop_confirmed_ns)
+        )
         dedicated_log = self._inspection_temperature_log
         temperature_path = dedicated_log.path if dedicated_log is not None else None
         if dedicated_log is not None:
@@ -2964,7 +3109,7 @@ class MainWindow(QMainWindow):
                     data={
                         "ctrl_c_to_process_response_seconds": max(
                             0.0,
-                            (ended_ns - self._inspection_stop_requested_ns)
+                            (process_confirmed_ns - self._inspection_stop_requested_ns)
                             / 1_000_000_000.0,
                         )
                     },
@@ -3554,8 +3699,8 @@ class MainWindow(QMainWindow):
                 value = float(default)
             return max(minimum, min(maximum, value))
 
-        defaults = self.parameter_dialog.values()
-        for name in (
+        parameter_names = (
+            "kp", "kd", "kp1", "kd1",
             "kp_hipx", "kd_hipx", "kp_hipy", "kd_hipy",
             "kp_knee", "kd_knee", "kp_foot", "kd_foot",
             "swing_frequency",
@@ -3563,20 +3708,29 @@ class MainWindow(QMainWindow):
             "amplitude1", "offset1", "phase1",
             "amplitude2", "offset2", "phase2",
             "amplitude3", "offset3", "phase3",
-        ):
-            minimum, maximum = PARAMETER_LIMITS[name]
-            defaults[name] = safe_number(
-                f"runtime7/{name}",
-                self.runtime_defaults[name],
-                minimum,
-                maximum,
-            )
-        defaults["kp"] = safe_number(
-            "runtime7/kp", self.runtime_defaults["kp"], 0.0, 800.0
         )
-        defaults["kd"] = safe_number(
-            "runtime7/kd", self.runtime_defaults["kd"], 0.0, 40.0
+        for model in DEVICE_MODELS:
+            model_defaults = self.parameter_dialog.profile_defaults[model]
+            loaded: dict[str, float] = {}
+            for name in parameter_names:
+                minimum, maximum = PARAMETER_LIMITS[name]
+                scoped_key = f"runtime7/{model.lower()}/{name}"
+                # Upgrade old, unscoped settings as CD1 only. M20S must not
+                # inherit tuned CD1 values merely because the app was updated.
+                key = (
+                    scoped_key
+                    if self.settings.contains(scoped_key)
+                    or model == DEVICE_MODEL_M20S
+                    else f"runtime7/{name}"
+                )
+                loaded[name] = safe_number(
+                    key, model_defaults[name], minimum, maximum
+                )
+            self.parameter_dialog.restore_model(model, loaded)
+        self.parameter_dialog.set_current_model(
+            str(self.settings.value("runtime7/device_model", DEVICE_MODEL_CD1))
         )
+        defaults = self.parameter_dialog.values()
         saved_count = safe_number(
             "motion/factory_cycle_count", 1.0, 1.0, 200_000.0
         )
@@ -3585,6 +3739,7 @@ class MainWindow(QMainWindow):
             "motion/wheel_speed", 0.05, 0.01, 0.25
         )
         self.parameter_dialog.restore(defaults)
+        self._apply_device_model_ui()
         # A physical fixture acknowledgement is scoped to the current app
         # session and connected robot.  Never restore it from a previous run.
         self.settings.remove("motion/test_environment")
@@ -3607,11 +3762,22 @@ class MainWindow(QMainWindow):
             self._current_motion_selection_signature()
         )
 
+    def _apply_device_model_ui(self) -> None:
+        model = self.parameter_dialog.current_model
+        self.setWindowTitle(f"{model} Runtime7 · 关节测试控制台")
+        self.title_label.setText(f"{model} 关节测试工具")
+        self.parameter_button.setText("参数设置…")
+        self.parameter_button.setToolTip(
+            f"当前为{model}模式；断开连接后可在参数窗口切换CD1/M20S"
+        )
+        if hasattr(self, "payload_label"):
+            self.payload_label.setText(
+                f"Runtime7 · {model}模式 · 本地运行包固定为 CD1\\7"
+            )
+
     def _save_settings(self) -> None:
-        self.settings.setValue("runtime7/kp", self.parameter_dialog.kp_spin.value())
-        self.settings.setValue("runtime7/kd", self.parameter_dialog.kd_spin.value())
-        mxx5_values = self.parameter_dialog.values()
-        for name in (
+        parameter_names = (
+            "kp", "kd", "kp1", "kd1",
             "kp_hipx", "kd_hipx", "kp_hipy", "kd_hipy",
             "kp_knee", "kd_knee", "kp_foot", "kd_foot",
             "swing_frequency",
@@ -3619,8 +3785,21 @@ class MainWindow(QMainWindow):
             "amplitude1", "offset1", "phase1",
             "amplitude2", "offset2", "phase2",
             "amplitude3", "offset3", "phase3",
-        ):
-            self.settings.setValue(f"runtime7/{name}", mxx5_values[name])
+        )
+        for model in DEVICE_MODELS:
+            model_values = self.parameter_dialog.runtime_values_for_model(model)
+            for name in parameter_names:
+                self.settings.setValue(
+                    f"runtime7/{model.lower()}/{name}", model_values[name]
+                )
+        cd1_values = self.parameter_dialog.runtime_values_for_model(
+            DEVICE_MODEL_CD1
+        )
+        for name in parameter_names:
+            self.settings.setValue(f"runtime7/{name}", cd1_values[name])
+        self.settings.setValue(
+            "runtime7/device_model", self.parameter_dialog.current_model
+        )
         self.settings.setValue(
             "motion/factory_cycle_count", self.parameter_dialog.cycle_count_spin.value()
         )
@@ -3759,6 +3938,7 @@ class MainWindow(QMainWindow):
         self._reset_joint_hard_fuses("new_connection_attempt")
         self._reset_test_environment_acknowledgement("new_connection_attempt")
         attempted_profile = self._current_connection_profile()
+        attempted_device_model = self.parameter_dialog.current_model
         sudo_password = self.sudo_edit.text()
         attempted_profile["sudo_password"] = sudo_password
         args = {
@@ -3798,9 +3978,19 @@ class MainWindow(QMainWindow):
             result["upload_results"].update(
                 self.robot.ensure_temperature_feedback_tap(REMOTE_RUNTIME_DIR)
             )
+            # Service topology is a connection/runtime compatibility concern.
+            # Keep the existing temperature-feedback function unchanged: call
+            # it only on images that actually provide both legacy services.
+            topology = self.robot.inspect_runtime_service_topology()
             result["temperature_feedback_source"] = (
-                self.robot.ensure_temperature_feedback_services(sudo_password)
+                self._prepare_feedback_for_service_topology(
+                    topology, sudo_password
+                )
             )
+            result["runtime_service_topology"] = (
+                topology.as_dict() if topology is not None else {}
+            )
+            result["device_model"] = attempted_device_model
             result["fast_upload_only"] = True
             result["runtime_dir"] = REMOTE_RUNTIME_DIR
             result["identity_host"] = str(args["host"]).strip()
@@ -3825,6 +4015,13 @@ class MainWindow(QMainWindow):
                         str(result.get("temperature_feedback_source", "")).split()
                     ),
                 )
+                topology_data = dict(result.get("runtime_service_topology") or {})
+                topology_mode = str(topology_data.get("mode") or "unknown")
+                self._append_local_log(
+                    "模式",
+                    f"设备={result.get('device_model', DEVICE_MODEL_CD1)}；"
+                    f"服务拓扑={topology_mode}",
+                )
                 uploaded = result.get("upload_results", {})
                 self._append_local_log(
                     "上传",
@@ -3837,7 +4034,8 @@ class MainWindow(QMainWindow):
                     "连接", f"已确认主机密钥 {result['fingerprint']}；已跳过 103/106 兼容性扫描"
                 )
                 self.compatibility_label.setText(
-                    "运行包：/home/user/7 已逐文件校验；参数只写/tmp临时副本"
+                    f"{result.get('device_model', DEVICE_MODEL_CD1)}模式 · "
+                    f"服务拓扑 {topology_mode} · /home/user/7 已校验"
                 )
                 self._update_controls()
                 if not self._begin_temperature_session_log(
@@ -3962,6 +4160,19 @@ class MainWindow(QMainWindow):
             failed,
         )
 
+    def _prepare_feedback_for_service_topology(
+        self,
+        topology: RuntimeServiceTopology,
+        sudo_password: str,
+    ) -> str:
+        """Route connection preparation without changing feedback internals."""
+
+        if topology.mode == SERVICE_TOPOLOGY_STANDARD:
+            return self.robot.ensure_temperature_feedback_services(sudo_password)
+        if topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "Runtime7直连：旧反馈服务不存在，连接兼容已跳过服务启动"
+        return topology.operator_summary()
+
     def _disconnect_robot(self) -> None:
         if self.robot.running:
             QMessageBox.warning(self, "无法断开", "测试仍在运行，请先停止测试进程。")
@@ -4016,6 +4227,7 @@ class MainWindow(QMainWindow):
 
     def _parameters(self) -> dict[str, Any]:
         values = self.parameter_dialog.values()
+        values["device_model"] = self.parameter_dialog.current_model
         values["mxx5_runtime_dir"] = REMOTE_RUNTIME_DIR
         values["test_environment_mode"] = self.test_environment_combo.currentData()
         values["test_environment_acknowledged"] = (
@@ -4042,6 +4254,31 @@ class MainWindow(QMainWindow):
         requested = self._requested_joint_axes()
         if requested and not self._effective_joint_axes():
             return "当前请求的关节全部处于硬熔断状态，没有可运行关节"
+        topology = self.robot.runtime_service_topology
+        if (
+            self.robot.connected
+            and topology is not None
+            and not topology.motion_allowed
+        ):
+            return topology.operator_summary()
+        return ""
+
+    def _automatic_inspection_block_reason(self) -> str:
+        """Only gates automatic inspection on machine/runtime conditions.
+
+        Quick/complete inspection intentionally owns all 16 axis selections
+        and must remain one-click. The manually selected fixture contract is
+        therefore enforced only by the manual Start button, never inserted as
+        an extra acknowledgement into the automatic 21/7-stage flows.
+        """
+
+        topology = self.robot.runtime_service_topology
+        if (
+            self.robot.connected
+            and topology is not None
+            and not topology.motion_allowed
+        ):
+            return topology.operator_summary()
         return ""
 
     def _has_unsupported_joint_selection(self) -> bool:
@@ -4153,6 +4390,12 @@ class MainWindow(QMainWindow):
                 test_name=display_name,
                 metadata={
                     "robot_host": self.host_edit.text().strip(),
+                    "device_model": self.parameter_dialog.current_model,
+                    "runtime_service_topology": (
+                        self.robot.runtime_service_topology.as_dict()
+                        if self.robot.runtime_service_topology is not None
+                        else {}
+                    ),
                     "temperature_warning_celsius": self.temperature_warning_celsius,
                     "parameters": self._parameters(),
                     "feedback_interval_seconds": 1.0,
@@ -5027,15 +5270,18 @@ class MainWindow(QMainWindow):
             # worker.  Return it to the standard feedback source immediately;
             # do not wait behind report materialisation or a modal dialog.
             self._maintain_temperature_feedback_source("rtps")
+            process_exit_ns = self.robot.vendor_process_exit_monotonic_ns
             if inspection_stop:
                 report = self._finish_inspection_reporting(
                     self._timed_run_stop_reason or normalized_reason,
                     stop_confirmed=True,
+                    stop_confirmed_ns=process_exit_ns,
                 )
             else:
                 report = self._finish_run_reporting(
                     self._timed_run_stop_reason or normalized_reason,
                     stop_confirmed=True,
+                    stop_confirmed_ns=process_exit_ns,
                 )
             if self._timed_run_disconnect_after_stop and self.robot.connected:
                 self._disconnect_robot()
@@ -5132,6 +5378,7 @@ class MainWindow(QMainWindow):
         stop_reason: str,
         *,
         stop_confirmed: bool,
+        stop_confirmed_ns: int | None = None,
     ) -> dict[str, Any] | None:
         """Converge all endings onto one idempotent local report finalizer."""
         if self._deadline_timer.snapshot().running:
@@ -5205,9 +5452,14 @@ class MainWindow(QMainWindow):
                         0.0,
                         (stop_requested_ns - session.start_ns) / 1_000_000_000.0,
                     )
+                    confirmed_ns = (
+                        time.monotonic_ns()
+                        if stop_confirmed_ns is None
+                        else int(stop_confirmed_ns)
+                    )
                     raw_report["stop_confirmation_latency_seconds"] = max(
                         0.0,
-                        (time.monotonic_ns() - stop_requested_ns)
+                        (confirmed_ns - stop_requested_ns)
                         / 1_000_000_000.0,
                     )
                 workbook_error: Exception | None = None
@@ -5342,11 +5594,18 @@ class MainWindow(QMainWindow):
         """Open one PC-local UTF-8 log; nothing is persisted on the robot."""
         log_dir = self.data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self._motion_log_path = log_dir / f"cd1-runtime7-{stamp}.log"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        model_slug = self.parameter_dialog.current_model.lower()
+        path = log_dir / f"{model_slug}-runtime7-{stamp}.log"
         header = {
             "started_local": datetime.now().isoformat(timespec="seconds"),
             "robot": self.robot.host_label,
+            "device_model": self.parameter_dialog.current_model,
+            "runtime_service_topology": (
+                self.robot.runtime_service_topology.as_dict()
+                if self.robot.runtime_service_topology is not None
+                else {}
+            ),
             "runtime": REMOTE_RUNTIME_DIR,
             "legs": legs,
             "joints": joints,
@@ -5369,27 +5628,41 @@ class MainWindow(QMainWindow):
                 )
             },
         }
-        self._motion_log_path.write_text(
-            json.dumps(header, ensure_ascii=False, indent=2) + "\n--- runtime output ---\n",
-            encoding="utf-8",
-        )
+        with self._motion_log_lock:
+            path.write_text(
+                json.dumps(header, ensure_ascii=False, indent=2)
+                + "\n--- runtime output ---\n",
+                encoding="utf-8",
+            )
+            self._motion_log_path = path
+        # Persist each SSH line in the reader thread. The 4000-line QTextEdit
+        # queue remains a preview only and can no longer truncate this file.
+        self.robot.set_log_sink(self._append_motion_file_log)
         self.log_view.append(
             html.escape(f"[本地日志] {self._motion_log_path}")
         )
 
     def _append_motion_file_log(self, line: str) -> None:
-        if self._motion_log_path is None:
-            return
+        error: OSError | None = None
+        failed_path: Path | None = None
         try:
-            with self._motion_log_path.open("a", encoding="utf-8", newline="\n") as stream:
-                stream.write(line.rstrip("\r\n") + "\n")
+            with self._motion_log_lock:
+                path = self._motion_log_path
+                if path is None:
+                    return
+                with path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(line.rstrip("\r\n") + "\n")
         except OSError as exc:
+            error = exc
+            with self._motion_log_lock:
+                failed_path = self._motion_log_path
+                self._motion_log_path = None
+        if error is not None:
             log_runtime_event(
                 "cd1.runtime7.local_log_write_failed",
-                exception_type=exc.__class__.__name__,
-                path=str(self._motion_log_path),
+                exception_type=error.__class__.__name__,
+                path=str(failed_path or ""),
             )
-            self._motion_log_path = None
 
     def _poll_state(self) -> None:
         connected_now = self.robot.connected
@@ -5454,18 +5727,41 @@ class MainWindow(QMainWindow):
         # sample after CD1_STAGE_FRAME belongs to the new phase.
         self._drain_inspection_sequence_events()
         self._drain_temperature_worker()
-        telemetry_sequence, _telemetry_lines = self.robot.telemetry_after(
+        telemetry_sequence, telemetry_lines = self.robot.telemetry_after(
             self._temperature_telemetry_sequence
         )
         self._temperature_telemetry_sequence = telemetry_sequence
-        # The preload queue is drained only to keep its bounded sequence
-        # current. Collector B is the sole source allowed to update the UI,
-        # history, stability accounting, and final report.
+        self.robot.discard_telemetry_through(telemetry_sequence)
+        # Runtime7 direct has no standard DDS services. While its vendor process
+        # is running, the preload already mirrors the exact checksum-valid ECAN
+        # frame returned to swing_leg_run. Consume that lossless local queue
+        # directly instead of relying only on the /proc/<pid>/mem compatibility
+        # scanner, whose cached address can become stale during a long run.
+        topology = self.robot.runtime_service_topology
+        if (
+            self._temperature_monitor_enabled
+            and topology is not None
+            and topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT
+        ):
+            for offset, line in enumerate(telemetry_lines, start=1):
+                try:
+                    raw_snapshot = parse_temperature_tap_line(
+                        line,
+                        self.robot.host_label or self.host_edit.text().strip(),
+                        max(1, telemetry_sequence - len(telemetry_lines) + offset),
+                    )
+                    self._apply_temperature_snapshot(
+                        self._temperature_tracker.update(raw_snapshot)
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    self._append_local_log(
+                        "反馈",
+                        f"Runtime7进程内只读反馈解析失败：{exc}",
+                    )
         sequence, lines = self.robot.logs_after(self.log_sequence)
         self.log_sequence = sequence
         for line in lines:
             self.log_view.append(html.escape(humanize_runtime_text(line)))
-            self._append_motion_file_log(line)
             self._update_limit_status_from_log(line)
             inspection_phase = INSPECTION_PHASE_LOG_RE.search(line)
             if (
@@ -5824,11 +6120,13 @@ class MainWindow(QMainWindow):
             and not busy
             and not self._inspection_active
         )
+        inspection_supported = not self._automatic_inspection_block_reason()
         inspection_entry_enabled = (
             not running
             and not busy
             and not self._inspection_active
             and not self._timed_run_active
+            and (not connected or inspection_supported)
         )
         self.quick_inspection_button.setEnabled(inspection_entry_enabled)
         self.complete_inspection_button.setEnabled(inspection_entry_enabled)
@@ -5871,6 +6169,7 @@ class MainWindow(QMainWindow):
             and self.test_environment_combo.currentData() != "unconfirmed"
         )
         self.parameter_button.setEnabled(selectors_enabled)
+        self.parameter_dialog.set_model_switch_enabled(True)
         self.hard_fuse_button.setEnabled(
             connected and not running and not busy
         )
@@ -5937,5 +6236,6 @@ class MainWindow(QMainWindow):
         except TimedRunPowerError:
             pass
         self._save_settings()
+        self.robot.set_log_sink(None)
         self.robot.disconnect()
         event.accept()

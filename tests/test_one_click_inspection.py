@@ -18,7 +18,14 @@ from controller.quick_check import (
     build_quick_check_phases,
     encode_runtime_schedule,
 )
-from controller.robot import REMOTE_RUNTIME_DIR, RobotConnection, RobotError, normalise_inspection_schedule
+from controller.robot import (
+    REMOTE_RUNTIME_DIR,
+    SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+    RobotConnection,
+    RobotError,
+    RuntimeServiceTopology,
+    normalise_inspection_schedule,
+)
 
 
 SECOND = 1_000_000_000
@@ -87,6 +94,15 @@ class InspectionPlanTests(unittest.TestCase):
         client.get_transport.return_value = transport
         robot._client = client  # type: ignore[assignment]
         robot._deployed_dir = REMOTE_RUNTIME_DIR  # type: ignore[attr-defined]
+        robot.inspect_runtime_service_topology = Mock(  # type: ignore[method-assign]
+            return_value=RuntimeServiceTopology(
+                mode=SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+                motion_master_load_state="not-found",
+                motion_master_active_state="inactive",
+                robot_server_load_state="not-found",
+                robot_server_active_state="inactive",
+            )
+        )
 
         class ImmediateInspectionThread:
             def __init__(self, *args: object, **kwargs: object) -> None:
@@ -217,11 +233,16 @@ class InspectionSessionTests(unittest.TestCase):
         with zipfile.ZipFile(str(report["excel_path"])) as archive:
             names = set(archive.namelist())
             workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")
-            shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
             main_xml = archive.read("xl/worksheets/sheet1.xml").decode("utf-8")
             stage_xml = archive.read("xl/worksheets/sheet2.xml").decode("utf-8")
             temperature_xml = archive.read("xl/worksheets/sheet3.xml").decode("utf-8")
             angle_xml = archive.read("xl/worksheets/sheet4.xml").decode("utf-8")
+            workbook_text = "".join(
+                archive.read(name).decode("utf-8")
+                for name in names
+                if name == "xl/sharedStrings.xml"
+                or name.startswith("xl/worksheets/sheet")
+            )
             temperature_drawing = archive.read("xl/drawings/drawing1.xml").decode("utf-8")
             angle_drawing = archive.read("xl/drawings/drawing2.xml").decode("utf-8")
         self.assertIn("主页面", workbook_xml)
@@ -230,10 +251,10 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertIn("关节角度", workbook_xml)
         self.assertNotIn("16关节汇总", workbook_xml)
         self.assertEqual(workbook_xml.count("<sheet "), 4)
-        self.assertIn("总结果：成功", shared_strings)
-        self.assertIn("流程：成功 21", shared_strings)
-        self.assertIn("关节温度：成功 16", shared_strings)
-        self.assertIn("关节角度：成功 16", shared_strings)
+        self.assertIn("总结果：成功", workbook_text)
+        self.assertIn("流程：成功 21", workbook_text)
+        self.assertIn("关节温度：成功 16", workbook_text)
+        self.assertIn("关节角度：成功 16", workbook_text)
         self.assertTrue(any(name.startswith("xl/charts/chart") for name in names))
         self.assertIn("<pane", main_xml)
         self.assertNotIn("<pane", stage_xml)
@@ -286,8 +307,14 @@ class InspectionSessionTests(unittest.TestCase):
         )
         self.assertTrue(Path(str(report["excel_path"])).is_file())
 
-    def test_exactly_70_percent_is_warning_and_below_70_is_failure(self) -> None:
-        for valid_samples, expected in ((7, "warning"), (6, "failure")):
+    def test_completeness_threshold_boundaries(self) -> None:
+        for valid_samples, expected in (
+            (81, "success"),
+            (80, "warning"),
+            (20, "warning"),
+            (19, "failure"),
+            (0, "failure"),
+        ):
             with self.subTest(valid_samples=valid_samples):
                 session = OneClickInspectionSession(
                     self.output / str(valid_samples),
@@ -296,22 +323,22 @@ class InspectionSessionTests(unittest.TestCase):
                     phases=QUICK_CHECK_PHASES,
                 )
                 session.phase_started(1, captured_ns=0)
-                for index in range(10):
+                for index in range(100):
                     if index < valid_samples:
                         session.record_feedback(feedback(float(index)), captured_ns=index * SECOND)
                     else:
                         session.record_feedback_missing(captured_ns=index * SECOND)
-                session.phase_started(2, captured_ns=10 * SECOND)
+                session.phase_started(2, captured_ns=100 * SECOND)
                 first = session._phase_reports[0]  # focused accounting assertion
                 self.assertEqual(first["status"], expected)
-                self.assertAlmostEqual(first["joint_results"][0]["completeness"], valid_samples / 10)
+                self.assertAlmostEqual(first["joint_results"][0]["completeness"], valid_samples / 100)
                 session.finalize(
                     stop_reason="manual_stop",
                     stop_confirmed=True,
-                    ended_ns=10 * SECOND,
+                    ended_ns=100 * SECOND,
                 )
 
-    def test_exactly_80_percent_and_one_degree_are_success_despite_long_gap(self) -> None:
+    def test_partial_completeness_is_warning_despite_sufficient_angle(self) -> None:
         session = OneClickInspectionSession(
             self.output,
             start_ns=0,
@@ -337,8 +364,8 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertAlmostEqual(joint["completeness"], 0.80)
         self.assertAlmostEqual(joint["angle_range_deg"], 1.0)
         self.assertGreater(joint["longest_gap_seconds"], 2.0)
-        self.assertEqual(joint["status"], "success")
-        self.assertEqual(report["stages"][0]["status"], "success")
+        self.assertEqual(joint["status"], "warning")
+        self.assertEqual(report["stages"][0]["status"], "warning")
 
     def test_stationary_failure_does_not_end_session_or_skip_next_stage(self) -> None:
         session = OneClickInspectionSession(
@@ -450,10 +477,16 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertEqual(Path(str(report["summary_text_path"])), session.summary_text_path)
         self.assertTrue(session.summary_text_path.is_file())
         with zipfile.ZipFile(str(report["excel_path"])) as archive:
-            shared_strings = archive.read("xl/sharedStrings.xml").decode("utf-8")
-        self.assertIn("异常与预警前置说明", shared_strings)
-        self.assertIn("流程：成功 0　预警 6　失败 1", shared_strings)
-        self.assertIn("四腿侧摆关节联动", shared_strings)
+            names = set(archive.namelist())
+            workbook_text = "".join(
+                archive.read(name).decode("utf-8")
+                for name in names
+                if name == "xl/sharedStrings.xml"
+                or name.startswith("xl/worksheets/sheet")
+            )
+        self.assertIn("异常与预警前置说明", workbook_text)
+        self.assertIn("流程：成功 0　预警 6　失败 1", workbook_text)
+        self.assertIn("四腿侧摆关节联动", workbook_text)
 
     def test_hard_fused_active_axis_is_warning_not_false_stationary_failure(self) -> None:
         session = OneClickInspectionSession(

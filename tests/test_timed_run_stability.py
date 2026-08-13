@@ -457,12 +457,13 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
         self.assertEqual(stats["reasons"], [])
         self.assertEqual(report["result"], "success")
 
-    def test_completeness_thresholds_are_80_normal_and_70_warning(self) -> None:
+    def test_completeness_threshold_boundaries(self) -> None:
         cases = (
-            (80, "normal", "success"),
-            (79, "warning", "success"),
-            (70, "warning", "success"),
-            (69, "failed", "failure"),
+            (81, "normal", "success"),
+            (80, "warning", "success"),
+            (20, "warning", "success"),
+            (19, "failed", "failure"),
+            (0, "failed", "failure"),
         )
         for valid_count, expected_assessment, expected_result in cases:
             with self.subTest(valid_count=valid_count):
@@ -471,10 +472,11 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
                     run_id=f"completeness-{valid_count}",
                 )
                 missing_count = 100 - valid_count
-                missing_positions = {
-                    (index * 100) // missing_count
-                    for index in range(missing_count)
-                }
+                missing_positions = (
+                    {(index * 100) // missing_count for index in range(missing_count)}
+                    if missing_count
+                    else set()
+                )
                 for elapsed in range(100):
                     if elapsed in missing_positions:
                         session.record_feedback_missing(
@@ -500,14 +502,13 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
                 self.assertEqual(stats["sample_count"], valid_count)
                 self.assertEqual(stats["expected_records"], 100)
                 self.assertAlmostEqual(stats["completeness"], valid_count / 100)
-                self.assertLessEqual(stats["longest_read_interval_seconds"], 2.0)
                 self.assertEqual(stats["assessment"], expected_assessment)
                 self.assertEqual(report["result"], expected_result)
                 has_low_completeness_reason = any(
-                    "记录完整率低于70%" in reason
+                    "完整数据" in reason or "低于20%" in reason
                     for reason in report["reasons"]
                 )
-                self.assertEqual(has_low_completeness_reason, valid_count < 70)
+                self.assertEqual(has_low_completeness_reason, valid_count < 20)
 
     def test_error_event_fails_only_at_finalize(self) -> None:
         session = self.make_session(run_id="event-error")
@@ -567,7 +568,7 @@ class TimedRunStabilitySessionTests(unittest.TestCase):
             conclusion,
         )
         self.assertIn(
-            "左前腿 髋关节完整率低：完整率 33.33%，低于 70% 失败阈值",
+            "左前腿 髋关节记录完整率为20%～80%：33.33%，预警",
             conclusion,
         )
         self.assertIn("右前腿", summary)

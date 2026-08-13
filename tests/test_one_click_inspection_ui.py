@@ -269,6 +269,69 @@ class OneClickInspectionUiTests(unittest.TestCase):
         self.assertEqual(self.window._inspection_temperature_log.log_interval_seconds, 2.0)
         self.assertTrue(self.window._inspection_temperature_log.path.is_file())
 
+    def test_m20s_quick_and_complete_stages_use_the_m20s_profile(self) -> None:
+        self.window.parameter_dialog.set_current_model("M20S")
+        m20s_values = self.window.parameter_dialog.runtime_values_for_model(
+            "M20S"
+        )
+        m20s_values["kp_foot"] = 27.0
+        self.window.parameter_dialog.restore_model("M20S", m20s_values)
+
+        for generation, mode, phases in (
+            (31, "quick", QUICK_CHECK_PHASES),
+            (32, "complete", COMPLETE_CHECK_PHASES),
+        ):
+            with self.subTest(mode=mode):
+                self.window._inspection_active = True
+                self.window._inspection_mode = mode
+                self.window._inspection_generation = generation
+                self.window._inspection_phases = phases
+                self.window._inspection_session = OneClickInspectionSession(
+                    Path(self.temporary.name) / f"m20s-{mode}",
+                    run_id=f"m20s-{mode}",
+                    phases=phases,
+                )
+                captured: dict[str, object] = {}
+
+                def capture_task(
+                    _label: str, fn: object, success: object, failed: object
+                ) -> None:
+                    captured.update(fn=fn, success=success, failed=failed)
+
+                with (
+                    patch.object(
+                        type(self.window.robot),
+                        "connected",
+                        new_callable=PropertyMock,
+                        return_value=True,
+                    ),
+                    patch.object(self.window, "_begin_local_motion_log"),
+                    patch.object(self.window._timed_run_awake_guard, "acquire"),
+                    patch.object(self.window.robot, "start_vendor_motion") as start,
+                    patch.object(self.window, "_run_task", side_effect=capture_task),
+                ):
+                    self.window._launch_one_click_inspection(generation)
+                    supervisor = self.window._inspection_sequence
+                    assert supervisor is not None
+                    phase = phases[0]
+                    supervisor._start_stage(
+                        phase, phase.axes, phase.axis_mask, supervisor.cancel_event
+                    )
+
+                parameters = start.call_args.kwargs["vendor_parameters"]
+                self.assertEqual(parameters["device_model"], "M20S")
+                self.assertEqual(parameters["kp_foot"], 27.0)
+                self.window._inspection_temperature_log.close("test_cleanup")
+                self.window._inspection_session.finalize(
+                    stop_reason="manual_stop",
+                    stop_confirmed=True,
+                    temperature_log_path=(
+                        self.window._inspection_temperature_log.path
+                    ),
+                )
+                self.window._inspection_active = False
+                self.window._inspection_session = None
+
     def test_inspection_high_temperature_stops_even_when_general_auto_stop_is_off(self) -> None:
         self.window._inspection_active = True
         self.window._inspection_mode = "quick"

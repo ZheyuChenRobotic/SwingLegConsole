@@ -51,12 +51,15 @@ from .reference_runtime import (
 )
 from .power_guard import PcAwakeGuard
 from .runtime_package import (
+    DEVICE_MODEL_CD1,
     FALLBACK_PARAMETERS,
     JOINT_KEYS,
+    M20S_PARAMETER_DEFAULTS,
     REMOTE_RUNTIME_DIR,
     RUNTIME_BINARY_NAME,
     RUNTIME_INI_NAME,
     RuntimePackageError,
+    SUPPORTED_DEVICE_MODELS,
     inspect_runtime_package,
 )
 
@@ -64,6 +67,10 @@ from .runtime_package import (
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
 CD1_STOP_SERVICES = ("motion_master.service",)
 CD1_RESTORE_SERVICES = ("motion_master.service", "robot_server.service")
+SERVICE_TOPOLOGY_STANDARD = "standard_services"
+SERVICE_TOPOLOGY_RUNTIME7_DIRECT = "runtime7_direct"
+SERVICE_TOPOLOGY_MIXED = "mixed_services"
+SERVICE_TOPOLOGY_UNKNOWN = "unknown"
 # This project now treats the robot image as read-only.  Legacy staging helpers
 # remain present only so historic investigations stay reviewable, but every
 # public write path is hard-disabled on the PC before it opens SFTP or executes
@@ -965,6 +972,64 @@ class FactoryRunResult:
     sniffer_duplicate_slot_count: int = 0
 
 
+@dataclass(frozen=True)
+class RuntimeServiceTopology:
+    """Read-only description of the two robot service units and vendor owner.
+
+    Runtime7 images encountered in the field legitimately omit both legacy
+    units.  That is a supported direct-launch topology, not an installation
+    failure.  A one-unit-only image is different: ownership is ambiguous, so
+    motion must remain locked until the image is repaired or identified.
+    """
+
+    mode: str
+    motion_master_load_state: str = "unknown"
+    robot_server_load_state: str = "unknown"
+    motion_master_active_state: str = "unknown"
+    robot_server_active_state: str = "unknown"
+    active_vendor_pids: tuple[int, ...] = ()
+    probe_detail: str = ""
+
+    @property
+    def motion_allowed(self) -> bool:
+        return self.mode in {
+            SERVICE_TOPOLOGY_STANDARD,
+            SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+        }
+
+    @property
+    def feedback_mode(self) -> str:
+        if self.active_vendor_pids:
+            return "vendor_process"
+        if self.mode == SERVICE_TOPOLOGY_STANDARD:
+            return "standard_services"
+        if self.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "runtime7_process_only"
+        return "unavailable"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "motion_master_load_state": self.motion_master_load_state,
+            "robot_server_load_state": self.robot_server_load_state,
+            "motion_master_active_state": self.motion_master_active_state,
+            "robot_server_active_state": self.robot_server_active_state,
+            "active_vendor_pids": list(self.active_vendor_pids),
+            "feedback_mode": self.feedback_mode,
+            "motion_allowed": self.motion_allowed,
+            "probe_detail": self.probe_detail,
+        }
+
+    def operator_summary(self) -> str:
+        if self.mode == SERVICE_TOPOLOGY_STANDARD:
+            return "标准服务模式（motion_master/robot_server 均存在）"
+        if self.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "Runtime7直连模式（两个旧服务均不存在，运动进程自行提供反馈）"
+        if self.mode == SERVICE_TOPOLOGY_MIXED:
+            return "服务混合异常（两个旧服务仅存在一个，运动已安全闭锁）"
+        return "服务拓扑无法确认（运动已安全闭锁）"
+
+
 def _remote_dir(value: str) -> str:
     value = value.strip()
     if not re.fullmatch(r"/[A-Za-z0-9._/-]+", value):
@@ -1009,6 +1074,11 @@ class RobotConnection:
         self._vendor_startup_event = threading.Event()
         self._vendor_reader_done = threading.Event()
         self._vendor_reader_done.set()
+        # Process exit and standard-service recovery are separate milestones.
+        # Reports use the former; the next stage waits for the latter. Runtime7
+        # direct images never enter the service-recovery path.
+        self._vendor_process_exit_monotonic_ns: int | None = None
+        self._vendor_service_restore_error = ""
         self._vendor_hard_fuse_expected_mask = 0
         self._vendor_hard_fuse_frame_seen = False
         self._vendor_hard_fuse_event = threading.Event()
@@ -1022,12 +1092,16 @@ class RobotConnection:
         self._stage_last_heartbeat_monotonic: float | None = None
         self._stage_heartbeat_frames = 0
         self._stage_violation = ""
+        # Only the GUI preview is bounded. Formal runtime logs are written
+        # through ``_log_sink`` before an item can leave this display buffer.
         self._logs: deque[tuple[int, str]] = deque(maxlen=4000)
         self._log_sequence = 0
-        self._telemetry: deque[tuple[int, str]] = deque(maxlen=64)
+        self._log_sink: Callable[[str], None] | None = None
+        self._telemetry: deque[tuple[int, str]] = deque()
         self._telemetry_sequence = 0
         self._deployed_dir = ""
         self._runtime_parameter_defaults = dict(MXX5_DEFAULT_PARAMETERS)
+        self._runtime_service_topology: RuntimeServiceTopology | None = None
         self._connected_host = ""
         self._connection_options: dict[str, Any] = {}
         self._compatibility_profile: CompatibilityProfile | None = None
@@ -1097,13 +1171,34 @@ class RobotConnection:
     @property
     def running(self) -> bool:
         with self._lock:
-            return self._running or self._reference_runtime_running
+            return bool(
+                self._running
+                or self._reference_runtime_running
+                or not self._vendor_reader_done.is_set()
+            )
 
     @property
     def factory_segment_active(self) -> bool:
         """True only while this connection still owns a live factory channel."""
         with self._lock:
             return bool(self._running and self._run_channel is not None)
+
+    @property
+    def runtime_service_topology(self) -> RuntimeServiceTopology | None:
+        with self._lock:
+            return self._runtime_service_topology
+
+    @property
+    def vendor_process_exit_monotonic_ns(self) -> int | None:
+        """PC timestamp at owned vendor-process exit, before service recovery."""
+
+        with self._lock:
+            return self._vendor_process_exit_monotonic_ns
+
+    @property
+    def vendor_service_restore_error(self) -> str:
+        with self._lock:
+            return self._vendor_service_restore_error
 
     @property
     def inspection_phase_index(self) -> int:
@@ -1487,6 +1582,17 @@ class RobotConnection:
         with self._lock:
             self._log_sequence += 1
             self._logs.append((self._log_sequence, line))
+            sink = self._log_sink
+        if sink is not None:
+            sink(line)
+
+    def set_log_sink(self, sink: Callable[[str], None] | None) -> None:
+        """Install the durable PC-local sink for every complete SSH line."""
+
+        if sink is not None and not callable(sink):
+            raise TypeError("log sink must be callable or None")
+        with self._lock:
+            self._log_sink = sink
 
     def logs_after(self, sequence: int) -> tuple[int, list[str]]:
         with self._lock:
@@ -1505,6 +1611,13 @@ class RobotConnection:
         with self._lock:
             rows = [line for seq, line in self._telemetry if seq > sequence]
             return self._telemetry_sequence, rows
+
+    def discard_telemetry_through(self, sequence: int) -> None:
+        """Release telemetry already consumed by the sole preload observer."""
+
+        with self._lock:
+            while self._telemetry and self._telemetry[0][0] <= sequence:
+                self._telemetry.popleft()
 
     @staticmethod
     def _reject_remote_persistent_write(operation: str) -> None:
@@ -1772,6 +1885,9 @@ class RobotConnection:
             "key_path": key_path,
         }
         self._compatibility_profile = None
+        self._runtime_service_topology = None
+        self._vendor_process_exit_monotonic_ns = None
+        self._vendor_service_restore_error = ""
         self._host_label = f"{username}@{host}:{int(port)}"
         self._append_log(f"[连接] 已连接 {self._host_label}")
         transport = client.get_transport()
@@ -1795,6 +1911,7 @@ class RobotConnection:
             runtime_owned = bool(
                 self._running
                 or self._reference_runtime_running
+                or not self._vendor_reader_done.is_set()
                 or self._run_channel is not None
                 or self._factory_reference_cancel_path
                 or self._factory_motion_lock_acquired.is_set()
@@ -1827,6 +1944,9 @@ class RobotConnection:
         self._connected_host = ""
         self._connection_options = {}
         self._compatibility_profile = None
+        self._runtime_service_topology = None
+        self._vendor_process_exit_monotonic_ns = None
+        self._vendor_service_restore_error = ""
         self._sdk_daemon_dir = ""
         self._sdk_daemon_ready.clear()
         self._exclusive_control = False
@@ -2347,6 +2467,9 @@ class RobotConnection:
         factory_config_path: Path | None = None,
     ) -> dict[str, str]:
         """Deploy the vendor binary plus the tested joint-selection filter."""
+        self._reject_remote_persistent_write(
+            "prepare_factory_isolator_controller"
+        )
         if self.running:
             raise RobotError("测试运行中，不能覆盖控制程序")
         sources = [archive_path, isolator_source, sniffer_source]
@@ -2871,11 +2994,14 @@ class RobotConnection:
         remote_binary = f"{remote_dir}/swing_leg_run"
         remote_isolator = f"{remote_dir}/libcd1_factory_joint_isolator.so"
         remote_sniffer = f"{remote_dir}/cd1_feedback_sniffer"
-        artifact_guard = (
-            f"test -x {shlex.quote(remote_binary)} && "
-            f"test -r {shlex.quote(remote_isolator)} && "
-            f"test -x {shlex.quote(remote_sniffer)}"
-        )
+        artifact_checks = []
+        for name, digest in CD1_EXISTING_FACTORY_HASHES.items():
+            target = f"{remote_dir}/{name}"
+            artifact_checks.append(
+                f"test \"$(sha256sum {shlex.quote(target)} 2>/dev/null "
+                f"| awk '{{print $1}}')\" = {shlex.quote(digest)}"
+            )
+        artifact_guard = " && ".join(artifact_checks)
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         runtime_lock = "/run/lock/cd1-motion.lock"
         runtime_feedback = "/dev/shm/cd1_joint_feedback_v1"
@@ -4904,17 +5030,55 @@ class RobotConnection:
             )
         if self.running:
             raise RobotError("测试已经在运行")
-        previous_reader_deadline = time.monotonic() + 5.0
+        # A standard-service image may still be restoring feedback services
+        # after the owned vendor process has exited. Never probe/start the next
+        # stage against that transient topology.
+        previous_reader_deadline = time.monotonic() + 55.0
         while not self._vendor_reader_done.wait(0.05):
             if cancel_event is not None and cancel_event.is_set():
                 raise RobotError("检测已取消；未启动下一阶段控制进程")
             if time.monotonic() >= previous_reader_deadline:
-                raise RobotError("上一阶段日志线程5秒内未完全收尾，拒绝启动新控制进程")
+                raise RobotError(
+                    "上一阶段控制进程已结束，但日志/标准服务在55秒内未完全收尾，"
+                    "拒绝启动新控制进程"
+                )
+        with self._lock:
+            previous_restore_error = self._vendor_service_restore_error
+        if previous_restore_error:
+            raise RobotError(
+                "上一轮控制进程已退出，但标准服务自动恢复失败："
+                + previous_restore_error
+                + "。请先恢复服务或重新连接，再启动下一阶段。"
+            )
+        topology = self.inspect_runtime_service_topology()
+        if not topology.motion_allowed:
+            raise RobotError(
+                topology.operator_summary()
+                + "；motion_master.service="
+                + topology.motion_master_load_state
+                + "，robot_server.service="
+                + topology.robot_server_load_state
+            )
+        if topology.active_vendor_pids:
+            raise RobotError(
+                "检测到不属于本连接的 swing_leg_run 正在运行（PID "
+                + ",".join(map(str, topology.active_vendor_pids))
+                + "）；本程序不会抢占或发送信号，请先在原终端正常停止"
+            )
         # Deliberately unused: the vendor process must not stop merely because
         # a PC-side timer elapsed.
         _ = motion_seconds
         parameters = vendor_parameters or {}
-        runtime_defaults = self._runtime_parameter_defaults
+        device_model = str(
+            parameters.get("device_model", DEVICE_MODEL_CD1)
+        ).strip().upper()
+        if device_model not in SUPPORTED_DEVICE_MODELS:
+            raise RobotError(f"不支持的设备模式：{device_model}")
+        runtime_defaults = (
+            self._runtime_parameter_defaults
+            if device_model == DEVICE_MODEL_CD1
+            else M20S_PARAMETER_DEFAULTS
+        )
 
         def ini_number(name: str, default: float, minimum: float, maximum: float) -> float:
             try:
@@ -4987,12 +5151,9 @@ class RobotConnection:
         )
         if self._deployed_dir != runtime_source_dir:
             raise RobotError("请先完成本次连接的 /home/user/7 运行包同步")
-        # Runtime7 is an operator-requested direct launch path.  Do not block
-        # it merely because another SSH session left a stopped or untracked
-        # swing_leg_run entry in /proc.  We neither reclaim nor signal that
-        # process here; the new vendor instance is allowed to report the real
-        # ECAN result itself.
-        self._append_log("[启动] 直接启动本次Runtime7实例。")
+        self._append_log(
+            "[启动] " + topology.operator_summary() + "；启动本次Runtime7实例。"
+        )
         source_binary = f"{runtime_source_dir}/swing_leg_run"
         source_ini = f"{runtime_source_dir}/swing_leg_run.ini"
         source_temperature_tap = (
@@ -5092,6 +5253,15 @@ class RobotConnection:
             remote_root_shell = "sh"
         root_script = (
             "set -eu; "
+            # Close the small probe-to-launch race without killing or
+            # reclaiming anything. Zombies do not own ECAN and are ignored.
+            "active_vendor=0; "
+            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+            "state=$(ps -o stat= -p \"$pid\" 2>/dev/null | awk '{print $1}'); "
+            "case \"$state\" in ''|Z*) continue;; *) active_vendor=1; "
+            "printf 'CD1_ACTIVE_VENDOR pid=%s state=%s\\n' \"$pid\" \"$state\";; esac; "
+            "done; "
+            "test \"$active_vendor\" = 0 || exit 45; "
             f"src_dir={shlex.quote(runtime_source_dir)}; "
             f"test -x {shlex.quote(source_binary)} || "
             "{ echo 'MXX5_BINARY_MISSING'; exit 42; }; "
@@ -5165,9 +5335,12 @@ class RobotConnection:
             self._exclusive_control = False
             self._vendor_startup_event.clear()
             self._vendor_reader_done.clear()
+            self._vendor_process_exit_monotonic_ns = None
+            self._vendor_service_restore_error = ""
         self._stop_requested.clear()
         self._append_log(
-            f"[运行] MXX5独立关节程序：腿 {','.join(map(str, selected_legs)) or '无'}；"
+            f"[运行] {device_model}模式 MXX5独立关节程序：腿 "
+            f"{','.join(map(str, selected_legs)) or '无'}；"
             f"掩码=0x{legs_mask:X}；关节={selected_joint_names}；"
             f"启用开关数={enabled_count}；频率={ini_values['swing_frequency']:g}Hz；"
             f"硬熔断=0x{hard_fuse_mask:04X}({fused_joint_names})；"
@@ -5186,7 +5359,7 @@ class RobotConnection:
         )
         reader = threading.Thread(
             target=self._read_vendor_output,
-            args=(channel,),
+            args=(channel, topology.mode, sudo_password),
             daemon=True,
         )
         reader.start()
@@ -5393,7 +5566,12 @@ class RobotConnection:
             "[启动] 单实例检查通过；未改动服务和网卡，按厂家原始方式直接运行。"
         )
 
-    def _read_vendor_output(self, channel: paramiko.Channel) -> None:
+    def _read_vendor_output(
+        self,
+        channel: paramiko.Channel,
+        service_topology_mode: str | None = None,
+        sudo_password: str = "",
+    ) -> None:
         stdout_pending = b""
         stderr_pending = b""
 
@@ -5606,15 +5784,39 @@ class RobotConnection:
             code = -1
             self._append_log(f"[运行] CD1 厂家程序 20260804 日志通道中断: {exc}")
         finally:
-            channel.close()
+            try:
+                channel.close()
+            except Exception as exc:
+                self._append_log(f"[运行] 厂家PTY本地关闭异常，继续执行服务收尾: {exc}")
             with self._lock:
                 if self._run_channel is channel:
                     self._run_channel = None
                 self._run_exit_code = code
                 self._running = False
+                self._vendor_process_exit_monotonic_ns = time.monotonic_ns()
             self._vendor_startup_event.set()
             self._stop_requested.set()
-            self._vendor_reader_done.set()
+            try:
+                if service_topology_mode == SERVICE_TOPOLOGY_STANDARD:
+                    self._append_log(
+                        "[恢复] 标准服务镜像的控制进程已退出；"
+                        "正在自动恢复motion_master/robot_server"
+                    )
+                    self.restore_services(sudo_password)
+                    self._append_log(
+                        "[恢复] 标准服务镜像已恢复；可安全进入下一阶段"
+                    )
+                elif service_topology_mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+                    self._append_log(
+                        "[恢复] Runtime7直连镜像不存在旧服务；"
+                        "已按兼容路径跳过恢复"
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self._vendor_service_restore_error = str(exc)
+                self._append_log(f"[恢复] 标准服务自动恢复失败: {exc}")
+            finally:
+                self._vendor_reader_done.set()
 
     def stop_vendor_motion(self, remote_dir: str, sudo_password: str) -> str:
         with self._vendor_stop_lock:
@@ -5638,16 +5840,29 @@ class RobotConnection:
                     "运行终端已断开，无法发送真实Ctrl+C；请立即使用实体急停"
                 ) from exc
             self._append_log("[停止] 已向本次厂家PTY发送真实Ctrl+C（0x03）")
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
+            process_deadline = time.monotonic() + 5.0
+            while time.monotonic() < process_deadline:
                 with self._lock:
-                    if not self._running and self._vendor_reader_done.is_set():
-                        return "VENDOR_CTRL_C_ACKNOWLEDGED"
+                    process_exited = not self._running
+                if process_exited:
+                    break
                 time.sleep(0.05)
-            raise RobotError(
-                "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
-                "请立即使用实体急停"
-            )
+            else:
+                raise RobotError(
+                    "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
+                    "请立即使用实体急停"
+                )
+            # Process stop is confirmed. On standard images also wait for the
+            # bounded service recovery before allowing a new stage/disconnect.
+            cleanup_deadline = time.monotonic() + 50.0
+            while not self._vendor_reader_done.wait(0.05):
+                if time.monotonic() >= cleanup_deadline:
+                    self._append_log(
+                        "[恢复] 控制进程停止已确认，但标准服务恢复收尾50秒内未完成；"
+                        "不影响Ctrl+C确认，但禁止立即开始下一阶段"
+                    )
+                    break
+            return "VENDOR_CTRL_C_ACKNOWLEDGED"
 
     def start(
         self,
@@ -5879,8 +6094,22 @@ class RobotConnection:
         )
 
     def restore_services(self, sudo_password: str) -> str:
-        if self.running and not self._stop_requested.is_set():
+        # The vendor reader deliberately stays busy while it performs its own
+        # standard-service recovery. Only a still-running motion process is a
+        # reason to reject the restore operation.
+        with self._lock:
+            motion_process_running = self._running
+        if motion_process_running and not self._stop_requested.is_set():
             raise RobotError("测试仍在运行，不能手动恢复控制服务")
+        topology = self.inspect_runtime_service_topology()
+        if topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            message = "RUNTIME7_DIRECT_NO_SERVICES_TO_RESTORE"
+            with self._lock:
+                self._vendor_service_restore_error = ""
+            self._append_log("[恢复] Runtime7直连镜像没有旧控制服务，无需恢复")
+            return message
+        if topology.mode != SERVICE_TOPOLOGY_STANDARD:
+            raise RobotError(topology.operator_summary())
         sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
         start_services = " ".join(
             f"sudo -n systemctl start {service};" for service in CD1_RESTORE_SERVICES
@@ -5897,8 +6126,83 @@ class RobotConnection:
         code, output = self._run(script, timeout=35, stdin_text=(sudo_password + "\n") if sudo_password else "")
         if code != 0:
             raise RobotError(output or "恢复机器人服务失败")
+        with self._lock:
+            self._vendor_service_restore_error = ""
         self._append_log(f"[恢复] {output}")
         return output
+
+    def inspect_runtime_service_topology(self) -> RuntimeServiceTopology:
+        """Inspect unit existence and active vendor owners without mutation."""
+
+        unit_names = " ".join(CD1_REQUIRED_SERVICES)
+        script = (
+            "set +e; "
+            "if ! command -v systemctl >/dev/null 2>&1; then "
+            "echo 'CD1_SERVICE_PROBE_ERROR reason=systemctl_missing'; "
+            "else "
+            f"for unit in {unit_names}; do "
+            "load=$(systemctl show \"$unit\" -p LoadState --value 2>/dev/null); "
+            "active=$(systemctl show \"$unit\" -p ActiveState --value 2>/dev/null); "
+            "test -n \"$load\" || load=unknown; "
+            "test -n \"$active\" || active=unknown; "
+            "printf 'CD1_SERVICE_UNIT unit=%s load=%s active=%s\\n' "
+            "\"$unit\" \"$load\" \"$active\"; done; fi; "
+            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+            "state=$(ps -o stat= -p \"$pid\" 2>/dev/null | awk '{print $1}'); "
+            "case \"$state\" in ''|Z*) continue;; *) "
+            "printf 'CD1_VENDOR_PROCESS pid=%s state=%s\\n' \"$pid\" \"$state\";; esac; "
+            "done; exit 0"
+        )
+        code, output = self._run(script, timeout=10)
+        states: dict[str, tuple[str, str]] = {}
+        vendor_pids: list[int] = []
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            unit_match = re.fullmatch(
+                r"CD1_SERVICE_UNIT unit=(\S+) load=(\S+) active=(\S+)",
+                line,
+            )
+            if unit_match:
+                states[unit_match.group(1)] = (
+                    unit_match.group(2).lower(),
+                    unit_match.group(3).lower(),
+                )
+                continue
+            process_match = re.fullmatch(
+                r"CD1_VENDOR_PROCESS pid=(\d+) state=(\S+)", line
+            )
+            if process_match:
+                vendor_pids.append(int(process_match.group(1)))
+
+        motion_load, motion_active = states.get(
+            "motion_master.service", ("unknown", "unknown")
+        )
+        robot_load, robot_active = states.get(
+            "robot_server.service", ("unknown", "unknown")
+        )
+        motion_exists = motion_load not in {"not-found", "unknown", ""}
+        robot_exists = robot_load not in {"not-found", "unknown", ""}
+        if motion_exists and robot_exists:
+            mode = SERVICE_TOPOLOGY_STANDARD
+        elif motion_load == "not-found" and robot_load == "not-found":
+            mode = SERVICE_TOPOLOGY_RUNTIME7_DIRECT
+        elif "unknown" in {motion_load, robot_load} or code != 0:
+            mode = SERVICE_TOPOLOGY_UNKNOWN
+        else:
+            mode = SERVICE_TOPOLOGY_MIXED
+        topology = RuntimeServiceTopology(
+            mode=mode,
+            motion_master_load_state=motion_load,
+            robot_server_load_state=robot_load,
+            motion_master_active_state=motion_active,
+            robot_server_active_state=robot_active,
+            active_vendor_pids=tuple(sorted(set(vendor_pids))),
+            probe_detail=" ".join(output.split())[:2000],
+        )
+        with self._lock:
+            self._runtime_service_topology = topology
+        self._append_log("[服务拓扑] " + topology.operator_summary())
+        return topology
 
     def ensure_temperature_feedback_services(self, sudo_password: str) -> str:
         """Keep one real feedback producer available without issuing motion.
@@ -5910,6 +6214,18 @@ class RobotConnection:
         """
         if self.running:
             return "VENDOR_FEEDBACK_ACTIVE owned_by_this_connection=1"
+        topology = self.inspect_runtime_service_topology()
+        if topology.active_vendor_pids:
+            # An external process already owns the only ECAN feedback source.
+            # Observe it without starting services, signalling, or reclaiming.
+            return (
+                "VENDOR_FEEDBACK_ACTIVE external_pids="
+                + ",".join(map(str, topology.active_vendor_pids))
+            )
+        if topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "RUNTIME7_DIRECT_NO_LEGACY_FEEDBACK_SERVICES"
+        if topology.mode != SERVICE_TOPOLOGY_STANDARD:
+            raise RobotError(topology.operator_summary())
         sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
         script = (
             f"set -e; {sudo_validate}; "

@@ -73,6 +73,39 @@ FALLBACK_PARAMETERS: dict[str, float] = {
     "phase3": 0.0,
 }
 
+DEVICE_MODEL_CD1 = "CD1"
+DEVICE_MODEL_M20S = "M20S"
+SUPPORTED_DEVICE_MODELS = (DEVICE_MODEL_CD1, DEVICE_MODEL_M20S)
+
+# Verified M20S values for the same newer 16-switch Runtime7 protocol. The
+# binary/INI files still come from the application's single CD1/7 resource
+# folder; only the per-run temporary INI values differ by operator-selected
+# model.
+M20S_PARAMETER_DEFAULTS: dict[str, float] = {
+    **FALLBACK_PARAMETERS,
+    "kp_hipx": 200.0,
+    "kd_hipx": 40.0,
+    "kp_hipy": 400.0,
+    "kd_hipy": 60.0,
+    "kp_knee": 600.0,
+    "kd_knee": 60.0,
+    "kp_foot": 40.0,
+    "kd_foot": 5.0,
+    "swing_frequency": 0.2,
+    "amplitude0": 0.7,
+    "offset0": 1.69,
+    "phase0": 0.0,
+    "amplitude1": 1.7,
+    "offset1": 1.8,
+    "phase1": -1.5,
+    "amplitude2": 1.7,
+    "offset2": 1.8,
+    "phase2": -1.5,
+    "amplitude3": 1.39,
+    "offset3": 0.0,
+    "phase3": 0.0,
+}
+
 _KEY_VALUE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^#;]*?)\s*$")
 
 
