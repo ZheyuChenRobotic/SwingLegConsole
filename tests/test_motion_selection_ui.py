@@ -279,6 +279,18 @@ class MotionSelectionUiTests(unittest.TestCase):
         self.assertFalse(self.window._temperature_monitor_restart_pending)
         self.window._temperature_worker = None
 
+    def test_malformed_temperature_worker_batch_cannot_escape_qt_poll(self) -> None:
+        worker = Mock()
+        self.window._temperature_worker = worker
+
+        # An unconfigured Mock mirrors a stale/replaced auxiliary worker whose
+        # queued timer callback arrives during UI teardown.  It must be treated
+        # as an empty batch rather than raising through Qt's event loop.
+        self.window._drain_temperature_worker()
+
+        worker.drain.assert_called_once_with()
+        self.window._temperature_worker = None
+
     def test_all_requested_axes_hard_fused_blocks_start(self) -> None:
         self.window.leg_buttons[0].setChecked(True)
         self.window.joint_buttons[0].setChecked(True)

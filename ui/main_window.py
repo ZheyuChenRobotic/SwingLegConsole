@@ -5963,7 +5963,17 @@ class MainWindow(QMainWindow):
         worker = self._temperature_worker
         if worker is None:
             return
-        for kind, value in worker.drain():
+        # A worker can be replaced/stopped while a queued GUI timer callback is
+        # still pending.  Treat a malformed drain result as an empty batch so
+        # an auxiliary telemetry object (or a test double during teardown)
+        # cannot raise through Qt's event loop and terminate the application.
+        events = worker.drain()
+        if not isinstance(events, (list, tuple)):
+            return
+        for event in events:
+            if not isinstance(event, tuple) or len(event) != 2:
+                continue
+            kind, value = event
             if kind == "snapshot":
                 if not self._temperature_monitor_enabled:
                     continue
