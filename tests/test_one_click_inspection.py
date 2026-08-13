@@ -366,6 +366,7 @@ class InspectionSessionTests(unittest.TestCase):
         self.assertGreater(joint["longest_gap_seconds"], 2.0)
         self.assertEqual(joint["status"], "warning")
         self.assertEqual(report["stages"][0]["status"], "warning")
+        self.assertEqual(report["result"], "success")
 
     def test_stationary_failure_does_not_end_session_or_skip_next_stage(self) -> None:
         session = OneClickInspectionSession(

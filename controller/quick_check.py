@@ -111,6 +111,16 @@ def _worst_status(statuses: Iterable[str]) -> str:
     return max(statuses, key=lambda status: _STATUS_RANK.get(status, 2), default=STATUS_SUCCESS)
 
 
+def _overall_result(statuses: Iterable[str]) -> str:
+    """Warnings stay visible but do not turn a completed run into failure."""
+
+    return (
+        STATUS_FAILURE
+        if any(status == STATUS_FAILURE for status in statuses)
+        else STATUS_SUCCESS
+    )
+
+
 @dataclass(frozen=True)
 class QuickCheckPhase:
     index: int
@@ -750,7 +760,10 @@ class OneClickInspectionSession:
                 abnormal_stop = stop_reason not in NORMAL_COMPLETION_REASONS
                 if abnormal_stop:
                     statuses.append(STATUS_FAILURE)
-                result = _worst_status(statuses)
+                # Stage/joint warnings remain yellow in the tables and retain
+                # their reasons, but only a real failure (including an
+                # abnormal stop) makes the overall inspection result fail.
+                result = _overall_result(statuses)
                 report: dict[str, object] = {
                     "format": "CD1_ONE_CLICK_INSPECTION_REPORT_V1",
                     "run_id": self.run_id,
