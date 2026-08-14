@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from controller.connection_defaults import (
+    BUILTIN_CD1_CONNECTION_DEFAULTS,
     ConnectionDefaultsError,
     derive_cd1_aos_control_host,
     load_cd1_connection_defaults,
@@ -19,6 +20,24 @@ class ConnectionDefaultsTests(unittest.TestCase):
         path = Path(temp_dir.name) / "runtime_settings.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
         return temp_dir, path
+
+    def test_bundled_cd1_defaults_are_complete_for_a_fresh_exe(self) -> None:
+        self.assertEqual(
+            BUILTIN_CD1_CONNECTION_DEFAULTS,
+            {
+                "host": "10.21.33.103",
+                "identity_host": "10.21.33.103",
+                "port": 22,
+                "username": "user",
+                "auth_mode": "password",
+                "ssh_password": "'",
+                "sudo_password": "'",
+                "key_path": "",
+                "remote_dir": "/home/user",
+                "source": "bundled",
+                "profile": "CD1",
+            },
+        )
 
     def test_always_selects_m20_profile(self) -> None:
         temp_dir, path = self._settings_file(

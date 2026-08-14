@@ -15,6 +15,24 @@ DEFAULT_CONNECTION_SETTINGS_PATH = Path(
 )
 DEFAULT_M20_SETTINGS_PATH = DEFAULT_CONNECTION_SETTINGS_PATH
 
+# These values are deliberately bundled with the application so a newly
+# exported one-file EXE can connect without depending on a developer-machine
+# settings file.  A successfully used operator profile is persisted by the UI
+# and always takes precedence over these first-run defaults.
+BUILTIN_CD1_CONNECTION_DEFAULTS: dict[str, Any] = {
+    "host": "10.21.33.103",
+    "identity_host": "10.21.33.103",
+    "port": 22,
+    "username": "user",
+    "auth_mode": "password",
+    "ssh_password": "'",
+    "sudo_password": "'",
+    "key_path": "",
+    "remote_dir": "/home/user",
+    "source": "bundled",
+    "profile": "CD1",
+}
+
 
 class ConnectionDefaultsError(ValueError):
     pass

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from controller.robot import build_mxx5_joint_switches
+from controller.robot import (
+    RobotError,
+    build_hard_fuse_mask,
+    build_mxx5_joint_switches,
+)
 
 
 class Mxx5JointSelectionTests(unittest.TestCase):
@@ -77,6 +81,37 @@ class Mxx5JointSelectionTests(unittest.TestCase):
                 "enable_leg4_hipy",
             },
         )
+
+    def test_one_hard_fuse_vetoes_one_axis_from_an_all_joint_request(self) -> None:
+        mask, switches = build_mxx5_joint_switches(
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            [(2, 3)],
+        )
+        self.assertEqual(mask, 0xF)
+        self.assertEqual(sum(switches.values()), 15)
+        self.assertEqual(switches["enable_leg2_knee"], 0)
+        self.assertTrue(
+            all(
+                value == 1
+                for name, value in switches.items()
+                if name != "enable_leg2_knee"
+            )
+        )
+        self.assertEqual(build_hard_fuse_mask([(2, 3)]), 0x0040)
+
+    def test_hard_fuse_applies_even_when_that_axis_was_explicitly_selected(self) -> None:
+        _mask, switches = build_mxx5_joint_switches(
+            [2],
+            [3],
+            [(2, 3)],
+        )
+        self.assertEqual(sum(switches.values()), 0)
+        self.assertEqual(switches["enable_leg2_knee"], 0)
+
+    def test_invalid_hard_fuse_axis_is_rejected(self) -> None:
+        with self.assertRaises(RobotError):
+            build_mxx5_joint_switches([1], [1], [(5, 1)])
 
 
 if __name__ == "__main__":

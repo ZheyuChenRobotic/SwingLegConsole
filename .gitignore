@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 
@@ -11,12 +12,21 @@ build/
 dist/
 dist_*/
 *.spec
+release/
+tmp/
+*.exe
+*.pfx
+*.p12
+*.key
+.env
+.env.*
 
 # Local device/runtime state
 .runtime*/
 run_logs/
 logs/
 test-data/
+CD1_SwingLegConsole_*_log/
 known_hosts
 *.log
 *.pid

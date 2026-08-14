@@ -1,0 +1,118 @@
+CD1独立EXE内嵌资源与日志目录修正验收说明
+日期：2026-08-07
+交付程序：CD1_SwingLegConsole_20260807.exe
+
+一、本次修改范围
+
+本次只修改用户确认的两项内容：
+1. 规范温度和角度日志目录，禁止会话TXT直接散落在桌面或EXE旁。
+2. 确认并加固单文件EXE内嵌ECAN安装包和Runtime7两个运行文件。
+
+没有修改关节参数、关节选择、启动流程、运行逻辑或Ctrl+C停止方式。
+
+二、日志目录规则
+
+固定外层文件夹名称：
+CD1_SwingLegConsole_20260807_log
+
+温度和角度会话日志最终目录：
+1. D盘可写：
+   D:\CD1_SwingLegConsole_20260807_log\temperature_angle\
+2. D盘不可写：
+   <EXE所在目录>\CD1_SwingLegConsole_20260807_log\temperature_angle\
+3. 用户手动选择目录：
+   <用户选择目录>\CD1_SwingLegConsole_20260807_log\temperature_angle\
+
+历史记录迁移规则：
+- 更换目录时先复制到临时目标、校验SHA256、原子落盘，最后才删除源文件。
+- 同名文件不覆盖，自动增加-migrated-N后缀。
+- 旧版本散落在EXE目录、旧D盘目录或旧AppData目录中的temperature-angle-*.txt会自动迁移。
+- 迁移失败不会影响新日志写入，也不会删除未迁移成功的源文件。
+
+实物验证：
+- D盘不可用时，隔离EXE目录成功创建CD1_SwingLegConsole_20260807_log\temperature_angle。
+- 隔离目录根部散落会话TXT数量：0。
+- 嵌套目录内会话TXT数量：1。
+
+三、单文件EXE内嵌资源
+
+PyInstaller单文件包内已确认存在：
+- 7\swing_leg_run，149816字节
+- 7\swing_leg_run.ini，3381字节
+- resources\ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb，1118528字节
+
+打包前会强制检查上述三个源文件；任一缺失时立即终止构建，避免生成不完整EXE。
+冻结运行时优先使用EXE内部释放的7目录，正常使用不依赖EXE旁边的外部7文件夹或DEB。
+
+四、机器人端上传位置
+
+上传位置保持与原设计完全一致：
+- ECAN DEB：
+  /home/user/ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb
+- Runtime7程序：
+  /home/user/7/swing_leg_run
+- Runtime7配置：
+  /home/user/7/swing_leg_run.ini
+
+同步流程：
+- 先计算本地嵌入文件SHA256。
+- 机器人端文件一致时复用；不一致或缺失时使用临时文件上传。
+- 临时文件校验成功后再原子替换正式文件。
+- ECAN及libecanmaster.so已安装且正常时不重复执行dpkg。
+- ECAN缺失或损坏时才安装内嵌DEB。
+
+五、实机非运动验收
+
+目标设备：10.21.33.103:22
+验收资源：由隔离目录中单独EXE实际释放的内部文件
+验收操作：只连接、同步文件并读取远端SHA256
+运动操作：未调用
+关节启动：未调用
+参数修改：未执行
+
+结果：
+- SSH连接成功。
+- ECAN状态检查成功。
+- Runtime7同步结果包含2个文件。
+- /home/user下ECAN DEB远端SHA256与EXE内部文件一致。
+- /home/user/7/swing_leg_run远端SHA256与EXE内部文件一致。
+- /home/user/7/swing_leg_run.ini远端SHA256与EXE内部文件一致。
+
+六、独立运行验收
+
+把EXE复制到只包含该EXE的临时目录，附近没有7文件夹和ECAN DEB。
+使用--offline-smoke-test启动，退出码为0。
+程序实际释放出全部三个上传资源，并创建正确的嵌套日志目录。
+
+结论：
+CD1_SwingLegConsole_20260807.exe可以作为单文件独立运行；正常连接时可使用内部资源同步机器狗，不要求用户在EXE附近附带7文件夹或ECAN安装包。
+
+七、自动测试
+
+执行范围：
+- 应用入口与打包资源
+- 温度采集
+- 日志路径及迁移
+- 16关节界面布局
+- 历史日志与32条温度曲线
+- 5Hz采集/每5秒日志
+- 关节角度反馈解析
+- Runtime7及ECAN同步
+
+结果：68项测试全部通过。
+Python compileall检查通过。
+
+八、交付文件校验
+
+CD1_SwingLegConsole_20260807.exe
+大小：46942547字节
+SHA256：BC23722F666E3FA633406CC87EB45CF39D7E0EA264B65827DCE540265066AD9A
+
+ecan-master.v2.3.7+4d8e15.arm64.2607241515.deb
+SHA256：498FD964614C3C9E5EF667FB061ECC796279D89A72213A0234352D2C2049A2FB
+
+swing_leg_run
+SHA256：AF7BD7312569F21A8A06B4201945B94D3EE25819C9D629782CC9085246D3E613
+
+swing_leg_run.ini
+SHA256：B88AA4F071343F7F9EE076ACCE9F484A9ECD8AE9A725B98188D0644D26C0B73A

@@ -51,12 +51,15 @@ from .reference_runtime import (
 )
 from .power_guard import PcAwakeGuard
 from .runtime_package import (
+    DEVICE_MODEL_CD1,
     FALLBACK_PARAMETERS,
     JOINT_KEYS,
+    M20S_PARAMETER_DEFAULTS,
     REMOTE_RUNTIME_DIR,
     RUNTIME_BINARY_NAME,
     RUNTIME_INI_NAME,
     RuntimePackageError,
+    SUPPORTED_DEVICE_MODELS,
     inspect_runtime_package,
 )
 
@@ -64,6 +67,10 @@ from .runtime_package import (
 CD1_REQUIRED_SERVICES = ("motion_master.service", "robot_server.service")
 CD1_STOP_SERVICES = ("motion_master.service",)
 CD1_RESTORE_SERVICES = ("motion_master.service", "robot_server.service")
+SERVICE_TOPOLOGY_STANDARD = "standard_services"
+SERVICE_TOPOLOGY_RUNTIME7_DIRECT = "runtime7_direct"
+SERVICE_TOPOLOGY_MIXED = "mixed_services"
+SERVICE_TOPOLOGY_UNKNOWN = "unknown"
 # This project now treats the robot image as read-only.  Legacy staging helpers
 # remain present only so historic investigations stay reviewable, but every
 # public write path is hard-disabled on the PC before it opens SFTP or executes
@@ -76,6 +83,8 @@ COMMAND_SNAPSHOT_SOURCE_SHA256 = (
 COMMAND_SNAPSHOT_HEREDOC = "CD1_COMMAND_SNAPSHOT_PY_9B2D71"
 FACTORY_OUTPUT_MAX_LINE_BYTES = 64 * 1024
 SHARED_FEEDBACK_FRAME_BYTES = 2072
+TEMPERATURE_TAP_LIBRARY_NAME = "libcd1_temperature_tap.so"
+TEMPERATURE_TAP_STAMP_NAME = ".cd1_temperature_tap.source.sha256"
 
 # Field-verified independent-joint runtime.  Deployment of the legacy vendor
 # archive remains unchanged; motion runs from this already-provisioned pair of
@@ -85,6 +94,54 @@ MXX5_JOINT_KEYS = JOINT_KEYS
 MXX5_DEFAULT_PARAMETERS: dict[str, float] = dict(FALLBACK_PARAMETERS)
 
 _COUNTDOWN_START_LINE = re.compile(r"^\s*\d+\s*s\s*后测试开始", re.IGNORECASE)
+_HARD_FUSE_FRAME_LINE = re.compile(
+    r"^CD1_HARD_FUSE_FRAME mask=0x([0-9A-Fa-f]{4}) verified=1$"
+)
+_INSPECTION_PHASE_LINE = re.compile(
+    r"^CD1_INSPECTION_PHASE index=(\d+) count=(\d+) "
+    r"mask=0x([0-9A-Fa-f]{4}) elapsed_ns=(\d+)$"
+)
+_INSPECTION_COMPLETE_LINE = re.compile(
+    r"^CD1_INSPECTION_COMPLETE count=(\d+) elapsed_ns=(\d+)$"
+)
+_INSPECTION_FRAME_LINE = "CD1_INSPECTION_FRAME verified=1 inactive_passive=1"
+_STAGE_FRAME_LINE = re.compile(
+    r"^CD1_STAGE_FRAME mask=0x([0-9A-Fa-f]{4}) verified=1$"
+)
+_STAGE_HEARTBEAT_LINE = re.compile(
+    r"^CD1_STAGE_HEARTBEAT mask=0x([0-9A-Fa-f]{4}) "
+    r"frames=(\d+) monotonic_ns=(\d+)$"
+)
+
+
+def normalise_inspection_schedule(
+    value: str | None,
+) -> tuple[str, tuple[int, ...], int]:
+    """Validate a preload schedule without opening a transport."""
+
+    raw = str(value or "").strip()
+    if not raw:
+        return "", (), 0
+    parts = raw.split(",")
+    if len(parts) > 64:
+        raise RobotError("一键检测阶段数不能超过64")
+    masks: list[int] = []
+    total_seconds = 0
+    normalized: list[str] = []
+    for index, item in enumerate(parts, start=1):
+        match = re.fullmatch(r"([0-9A-Fa-f]{1,4}):(\d{1,5})", item.strip())
+        if match is None:
+            raise RobotError(f"一键检测第{index}阶段格式无效")
+        mask = int(match.group(1), 16)
+        seconds = int(match.group(2))
+        if not 1 <= mask <= 0xFFFF:
+            raise RobotError(f"一键检测第{index}阶段关节掩码无效")
+        if not 1 <= seconds <= 21600:
+            raise RobotError(f"一键检测第{index}阶段时长必须为1～21600秒")
+        masks.append(mask)
+        total_seconds += seconds
+        normalized.append(f"{mask:04X}:{seconds}")
+    return ",".join(normalized), tuple(masks), total_seconds
 
 
 def _finite_between(name: str, value: Any, minimum: float, maximum: float) -> float:
@@ -100,25 +157,59 @@ def _finite_between(name: str, value: Any, minimum: float, maximum: float) -> fl
 def build_mxx5_joint_switches(
     legs: list[int] | tuple[int, ...],
     joints: list[int] | tuple[int, ...],
+    hard_fused_joints: (
+        list[tuple[int, int]] | tuple[tuple[int, int], ...]
+    ) = (),
 ) -> tuple[int, dict[str, int]]:
-    """Map the GUI selection to the new package's mask and 16 joint keys."""
+    """Map GUI selection to 16 keys, with hard fuses as the final veto."""
     selected_legs = tuple(sorted(set(int(value) for value in legs)))
     selected_joints = tuple(sorted(set(int(value) for value in joints)))
     if any(value < 1 or value > 4 for value in selected_legs):
         raise RobotError("腿编号只能是 1～4")
     if any(value < 1 or value > 4 for value in selected_joints):
         raise RobotError("关节编号只能是 1～4")
+    fused = normalise_hard_fused_joints(hard_fused_joints)
     # Legs and joints are independently optional.  With no selected leg the
     # mask is always 0x0; with no selected joint every switch remains zero.
     mask = sum(1 << (leg - 1) for leg in selected_legs) if selected_legs else 0
     switches = {
         f"enable_leg{leg}_{joint_name}": int(
-            leg in selected_legs and joint_index in selected_joints
+            leg in selected_legs
+            and joint_index in selected_joints
+            and (leg, joint_index) not in fused
         )
         for leg in range(1, 5)
         for joint_index, joint_name in enumerate(MXX5_JOINT_KEYS, 1)
     }
     return mask, switches
+
+
+def normalise_hard_fused_joints(
+    hard_fused_joints: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    """Validate and freeze a session-only set of physical joint axes."""
+    result: set[tuple[int, int]] = set()
+    for axis in hard_fused_joints:
+        try:
+            leg, joint = axis
+            leg = int(leg)
+            joint = int(joint)
+        except (TypeError, ValueError) as exc:
+            raise RobotError("硬熔断关节必须使用(腿,关节)编号") from exc
+        if not 1 <= leg <= 4 or not 1 <= joint <= 4:
+            raise RobotError("硬熔断腿和关节编号只能是1～4")
+        result.add((leg, joint))
+    return tuple(sorted(result))
+
+
+def build_hard_fuse_mask(
+    hard_fused_joints: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+) -> int:
+    """Return the command-frame bit mask (L1J1 bit 0 through L4J4 bit 15)."""
+    return sum(
+        1 << ((leg - 1) * 4 + joint - 1)
+        for leg, joint in normalise_hard_fused_joints(hard_fused_joints)
+    )
 
 
 def build_sdk_motion_args(
@@ -881,6 +972,64 @@ class FactoryRunResult:
     sniffer_duplicate_slot_count: int = 0
 
 
+@dataclass(frozen=True)
+class RuntimeServiceTopology:
+    """Read-only description of the two robot service units and vendor owner.
+
+    Runtime7 images encountered in the field legitimately omit both legacy
+    units.  That is a supported direct-launch topology, not an installation
+    failure.  A one-unit-only image is different: ownership is ambiguous, so
+    motion must remain locked until the image is repaired or identified.
+    """
+
+    mode: str
+    motion_master_load_state: str = "unknown"
+    robot_server_load_state: str = "unknown"
+    motion_master_active_state: str = "unknown"
+    robot_server_active_state: str = "unknown"
+    active_vendor_pids: tuple[int, ...] = ()
+    probe_detail: str = ""
+
+    @property
+    def motion_allowed(self) -> bool:
+        return self.mode in {
+            SERVICE_TOPOLOGY_STANDARD,
+            SERVICE_TOPOLOGY_RUNTIME7_DIRECT,
+        }
+
+    @property
+    def feedback_mode(self) -> str:
+        if self.active_vendor_pids:
+            return "vendor_process"
+        if self.mode == SERVICE_TOPOLOGY_STANDARD:
+            return "standard_services"
+        if self.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "runtime7_process_only"
+        return "unavailable"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "motion_master_load_state": self.motion_master_load_state,
+            "robot_server_load_state": self.robot_server_load_state,
+            "motion_master_active_state": self.motion_master_active_state,
+            "robot_server_active_state": self.robot_server_active_state,
+            "active_vendor_pids": list(self.active_vendor_pids),
+            "feedback_mode": self.feedback_mode,
+            "motion_allowed": self.motion_allowed,
+            "probe_detail": self.probe_detail,
+        }
+
+    def operator_summary(self) -> str:
+        if self.mode == SERVICE_TOPOLOGY_STANDARD:
+            return "标准服务模式（motion_master/robot_server 均存在）"
+        if self.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "Runtime7直连模式（两个旧服务均不存在，运动进程自行提供反馈）"
+        if self.mode == SERVICE_TOPOLOGY_MIXED:
+            return "服务混合异常（两个旧服务仅存在一个，运动已安全闭锁）"
+        return "服务拓扑无法确认（运动已安全闭锁）"
+
+
 def _remote_dir(value: str) -> str:
     value = value.strip()
     if not re.fullmatch(r"/[A-Za-z0-9._/-]+", value):
@@ -902,11 +1051,13 @@ class RobotConnection:
         self,
         known_hosts_path: Path,
         command_snapshot_source_path: Path | None = None,
+        temperature_tap_source_path: Path | None = None,
     ):
         self.known_hosts_path = known_hosts_path
         self._client: paramiko.SSHClient | None = None
         self._host_label = ""
         self._lock = threading.RLock()
+        self._vendor_stop_lock = threading.Lock()
         self._run_channel: paramiko.Channel | None = None
         self._sdk_daemon_channel: paramiko.Channel | None = None
         self._sdk_daemon_ready = threading.Event()
@@ -921,10 +1072,36 @@ class RobotConnection:
         self._vendor_test_started_seen = False
         self._vendor_countdown_seen = False
         self._vendor_startup_event = threading.Event()
+        self._vendor_reader_done = threading.Event()
+        self._vendor_reader_done.set()
+        # Process exit and standard-service recovery are separate milestones.
+        # Reports use the former; the next stage waits for the latter. Runtime7
+        # direct images never enter the service-recovery path.
+        self._vendor_process_exit_monotonic_ns: int | None = None
+        self._vendor_service_restore_error = ""
+        self._vendor_hard_fuse_expected_mask = 0
+        self._vendor_hard_fuse_frame_seen = False
+        self._vendor_hard_fuse_event = threading.Event()
+        self._inspection_expected_masks: tuple[int, ...] = ()
+        self._inspection_phase_index = 0
+        self._inspection_complete_seen = False
+        self._inspection_violation = ""
+        self._inspection_frame_event = threading.Event()
+        self._stage_expected_mask = 0
+        self._stage_frame_event = threading.Event()
+        self._stage_last_heartbeat_monotonic: float | None = None
+        self._stage_heartbeat_frames = 0
+        self._stage_violation = ""
+        # Only the GUI preview is bounded. Formal runtime logs are written
+        # through ``_log_sink`` before an item can leave this display buffer.
         self._logs: deque[tuple[int, str]] = deque(maxlen=4000)
         self._log_sequence = 0
+        self._log_sink: Callable[[str], None] | None = None
+        self._telemetry: deque[tuple[int, str]] = deque()
+        self._telemetry_sequence = 0
         self._deployed_dir = ""
         self._runtime_parameter_defaults = dict(MXX5_DEFAULT_PARAMETERS)
+        self._runtime_service_topology: RuntimeServiceTopology | None = None
         self._connected_host = ""
         self._connection_options: dict[str, Any] = {}
         self._compatibility_profile: CompatibilityProfile | None = None
@@ -955,6 +1132,13 @@ class RobotConnection:
             else Path(__file__).resolve().parents[1]
             / "payload"
             / "cd1_raw_command_snapshot.py"
+        )
+        self._temperature_tap_source_path = (
+            Path(temperature_tap_source_path)
+            if temperature_tap_source_path is not None
+            else Path(__file__).resolve().parents[1]
+            / "payload"
+            / "cd1_temperature_tap.cpp"
         )
 
     def _reference_command_snapshot_source(self) -> tuple[str, str]:
@@ -987,13 +1171,69 @@ class RobotConnection:
     @property
     def running(self) -> bool:
         with self._lock:
-            return self._running or self._reference_runtime_running
+            return bool(
+                self._running
+                or self._reference_runtime_running
+                or not self._vendor_reader_done.is_set()
+            )
 
     @property
     def factory_segment_active(self) -> bool:
         """True only while this connection still owns a live factory channel."""
         with self._lock:
             return bool(self._running and self._run_channel is not None)
+
+    @property
+    def runtime_service_topology(self) -> RuntimeServiceTopology | None:
+        with self._lock:
+            return self._runtime_service_topology
+
+    @property
+    def vendor_process_exit_monotonic_ns(self) -> int | None:
+        """PC timestamp at owned vendor-process exit, before service recovery."""
+
+        with self._lock:
+            return self._vendor_process_exit_monotonic_ns
+
+    @property
+    def vendor_service_restore_error(self) -> str:
+        with self._lock:
+            return self._vendor_service_restore_error
+
+    @property
+    def inspection_phase_index(self) -> int:
+        with self._lock:
+            return self._inspection_phase_index
+
+    @property
+    def inspection_complete_seen(self) -> bool:
+        with self._lock:
+            return self._inspection_complete_seen
+
+    @property
+    def inspection_violation(self) -> str:
+        with self._lock:
+            return self._inspection_violation
+
+    @property
+    def stage_command_frame_seen(self) -> bool:
+        with self._lock:
+            return self._stage_frame_event.is_set() and not self._stage_violation
+
+    @property
+    def stage_command_heartbeat_age(self) -> float | None:
+        """Age of the latest verified per-stage command frame heartbeat."""
+        with self._lock:
+            observed = self._stage_last_heartbeat_monotonic
+            violation = self._stage_violation
+        if observed is None or violation:
+            return None
+        return max(0.0, time.monotonic() - observed)
+
+    @property
+    def stage_violation(self) -> str:
+        with self._lock:
+            return self._stage_violation
 
     @property
     def host_label(self) -> str:
@@ -1342,11 +1582,42 @@ class RobotConnection:
         with self._lock:
             self._log_sequence += 1
             self._logs.append((self._log_sequence, line))
+            sink = self._log_sink
+        if sink is not None:
+            sink(line)
+
+    def set_log_sink(self, sink: Callable[[str], None] | None) -> None:
+        """Install the durable PC-local sink for every complete SSH line."""
+
+        if sink is not None and not callable(sink):
+            raise TypeError("log sink must be callable or None")
+        with self._lock:
+            self._log_sink = sink
 
     def logs_after(self, sequence: int) -> tuple[int, list[str]]:
         with self._lock:
             rows = [line for seq, line in self._logs if seq > sequence]
             return self._log_sequence, rows
+
+    def _append_telemetry(self, line: str) -> None:
+        line = line.rstrip("\r\n")
+        if not line.startswith("CD1_TEMPERATURE_V1 "):
+            return
+        with self._lock:
+            self._telemetry_sequence += 1
+            self._telemetry.append((self._telemetry_sequence, line))
+
+    def telemetry_after(self, sequence: int) -> tuple[int, list[str]]:
+        with self._lock:
+            rows = [line for seq, line in self._telemetry if seq > sequence]
+            return self._telemetry_sequence, rows
+
+    def discard_telemetry_through(self, sequence: int) -> None:
+        """Release telemetry already consumed by the sole preload observer."""
+
+        with self._lock:
+            while self._telemetry and self._telemetry[0][0] <= sequence:
+                self._telemetry.popleft()
 
     @staticmethod
     def _reject_remote_persistent_write(operation: str) -> None:
@@ -1614,10 +1885,17 @@ class RobotConnection:
             "key_path": key_path,
         }
         self._compatibility_profile = None
+        self._runtime_service_topology = None
+        self._vendor_process_exit_monotonic_ns = None
+        self._vendor_service_restore_error = ""
         self._host_label = f"{username}@{host}:{int(port)}"
         self._append_log(f"[连接] 已连接 {self._host_label}")
         transport = client.get_transport()
         assert transport is not None
+        # A Runtime7 motion may intentionally remain active for hours.  Keep
+        # the controlling SSH transport alive across otherwise quiet network
+        # intervals so an idle NAT/switch entry cannot look like a user stop.
+        transport.set_keepalive(15)
         return {
             "host": self._host_label,
             "fingerprint": _sha256_fingerprint(transport.get_remote_server_key()),
@@ -1633,6 +1911,7 @@ class RobotConnection:
             runtime_owned = bool(
                 self._running
                 or self._reference_runtime_running
+                or not self._vendor_reader_done.is_set()
                 or self._run_channel is not None
                 or self._factory_reference_cancel_path
                 or self._factory_motion_lock_acquired.is_set()
@@ -1665,6 +1944,9 @@ class RobotConnection:
         self._connected_host = ""
         self._connection_options = {}
         self._compatibility_profile = None
+        self._runtime_service_topology = None
+        self._vendor_process_exit_monotonic_ns = None
+        self._vendor_service_restore_error = ""
         self._sdk_daemon_dir = ""
         self._sdk_daemon_ready.clear()
         self._exclusive_control = False
@@ -2185,6 +2467,9 @@ class RobotConnection:
         factory_config_path: Path | None = None,
     ) -> dict[str, str]:
         """Deploy the vendor binary plus the tested joint-selection filter."""
+        self._reject_remote_persistent_write(
+            "prepare_factory_isolator_controller"
+        )
         if self.running:
             raise RobotError("测试运行中，不能覆盖控制程序")
         sources = [archive_path, isolator_source, sniffer_source]
@@ -2709,11 +2994,14 @@ class RobotConnection:
         remote_binary = f"{remote_dir}/swing_leg_run"
         remote_isolator = f"{remote_dir}/libcd1_factory_joint_isolator.so"
         remote_sniffer = f"{remote_dir}/cd1_feedback_sniffer"
-        artifact_guard = (
-            f"test -x {shlex.quote(remote_binary)} && "
-            f"test -r {shlex.quote(remote_isolator)} && "
-            f"test -x {shlex.quote(remote_sniffer)}"
-        )
+        artifact_checks = []
+        for name, digest in CD1_EXISTING_FACTORY_HASHES.items():
+            target = f"{remote_dir}/{name}"
+            artifact_checks.append(
+                f"test \"$(sha256sum {shlex.quote(target)} 2>/dev/null "
+                f"| awk '{{print $1}}')\" = {shlex.quote(digest)}"
+            )
+        artifact_guard = " && ".join(artifact_checks)
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         runtime_lock = "/run/lock/cd1-motion.lock"
         runtime_feedback = "/dev/shm/cd1_joint_feedback_v1"
@@ -4356,17 +4644,97 @@ class RobotConnection:
         self._runtime_parameter_defaults = dict(package.parameter_defaults)
         return results
 
+    def ensure_temperature_feedback_tap(
+        self,
+        remote_directory: str = REMOTE_RUNTIME_DIR,
+    ) -> dict[str, str]:
+        """Build/reuse the Runtime7 telemetry and hard-fuse preload library."""
+        if self.running:
+            raise RobotError("测试运行中，不能更新温度反馈旁路")
+        remote_directory = _remote_dir(remote_directory)
+        try:
+            source = self._temperature_tap_source_path.read_bytes()
+        except OSError as exc:
+            raise RobotError("电脑端温度反馈旁路源码不可用") from exc
+        if not source or len(source) > 128 * 1024 or b"\x00" in source:
+            raise RobotError("电脑端温度反馈旁路源码格式无效")
+        source_digest = hashlib.sha256(source).hexdigest()
+        remote_library = f"{remote_directory}/{TEMPERATURE_TAP_LIBRARY_NAME}"
+        remote_stamp = f"{remote_directory}/{TEMPERATURE_TAP_STAMP_NAME}"
+        check = (
+            f"test -s {shlex.quote(remote_library)} && "
+            f"test \"$(cat {shlex.quote(remote_stamp)} 2>/dev/null)\" = "
+            f"{shlex.quote(source_digest)} && "
+            f"file {shlex.quote(remote_library)} | grep -Eq "
+            f"{shlex.quote('ELF 64-bit LSB shared object, ARM aarch64')}"
+        )
+        code, _output = self._run(check, timeout=10)
+        if code == 0:
+            return {TEMPERATURE_TAP_LIBRARY_NAME: "reused"}
+
+        token = secrets.token_hex(8)
+        remote_source = (
+            f"{remote_directory}/.cd1_temperature_tap.{token}.cpp"
+        )
+        remote_temporary = f"{remote_library}.upload.{token}"
+        assert self._client is not None
+        sftp = self._client.open_sftp()
+        try:
+            sftp.put(str(self._temperature_tap_source_path), remote_source)
+            sftp.chmod(remote_source, 0o600)
+        finally:
+            sftp.close()
+        build = (
+            "set -eu; command -v g++ >/dev/null 2>&1 || "
+            "{ echo TEMPERATURE_TAP_COMPILER_MISSING; exit 41; }; "
+            "g++ -std=c++17 -O2 -fPIC -shared "
+            "-Wl,-z,relro,-z,now -Wall -Wextra -Werror "
+            f"{shlex.quote(remote_source)} -o {shlex.quote(remote_temporary)} "
+            "-ldl; "
+            f"test -s {shlex.quote(remote_temporary)}; "
+            f"chmod 0755 {shlex.quote(remote_temporary)}; "
+            f"mv -f -- {shlex.quote(remote_temporary)} "
+            f"{shlex.quote(remote_library)}; "
+            f"printf '%s' {shlex.quote(source_digest)} > "
+            f"{shlex.quote(remote_stamp)}; "
+            f"rm -f -- {shlex.quote(remote_source)}; "
+            f"file {shlex.quote(remote_library)}; "
+            f"sha256sum {shlex.quote(remote_library)}"
+        )
+        code, output = self._run(build, timeout=40)
+        if code != 0:
+            sftp = self._client.open_sftp()
+            try:
+                for path in (remote_source, remote_temporary):
+                    try:
+                        sftp.remove(path)
+                    except OSError:
+                        pass
+            finally:
+                sftp.close()
+            raise RobotError("温度反馈旁路编译失败：" + output)
+        verify_code, verify_output = self._run(check, timeout=10)
+        if verify_code != 0:
+            raise RobotError("温度反馈旁路编译完成但最终校验失败：" + verify_output)
+        self._append_log(
+            "[安全] 已建立Runtime7反馈/硬熔断旁路；反馈保持只读，"
+            "仅按本次会话掩码将指定命令槽改写为control=1零增益零力矩。"
+        )
+        return {TEMPERATURE_TAP_LIBRARY_NAME: "built"}
+
     def ensure_ecan_runtime(
         self,
         package_path: Path,
         remote_dir: str,
         sudo_password: str,
     ) -> dict[str, str]:
-        """Install the supplied ECAN runtime only when it is absent.
+        """Hash-sync the supplied DEB, then install it only when required.
 
-        The vendor package is uploaded through the already authenticated SFTP
-        channel.  A matching remote package is reused; a different package is
-        never overwritten automatically.
+        The installer itself is always kept in ``/home/user`` (or the explicit
+        validated upload directory) so reconnecting can prove exactly which
+        package is available on the robot.  Uploads use a verified temporary
+        file and atomic rename.  ``dpkg`` is skipped when both the package state
+        and ``libecanmaster.so`` are already healthy.
         """
         if not package_path.is_file():
             raise RobotError(f"找不到 ECAN 安装包: {package_path}")
@@ -4374,6 +4742,68 @@ class RobotConnection:
         package_digest = hashlib.sha256(package_path.read_bytes()).hexdigest()
         remote_package = f"{remote_dir}/{package_path.name}"
         library_path = "/opt/robot/lib/libecanmaster.so"
+        code, output = self._run(f"mkdir -p -- {shlex.quote(remote_dir)}", timeout=15)
+        if code != 0:
+            raise RobotError(f"无法创建 ECAN 上传目录: {output}")
+        code, output = self._run(
+            f"test -r {shlex.quote(remote_package)} && sha256sum {shlex.quote(remote_package)}",
+            timeout=15,
+        )
+        remote_digest = output.split()[0].lower() if code == 0 and output.split() else ""
+        if remote_digest == package_digest:
+            package_state = "reused"
+            self._append_log("[ECAN] 复用/home/user下哈希一致的安装包。")
+        else:
+            assert self._client is not None
+            temporary = remote_package + f".upload.{secrets.token_hex(8)}"
+            sftp = self._client.open_sftp()
+            try:
+                sftp.put(str(package_path), temporary)
+                sftp.chmod(temporary, 0o600)
+                staged_code, staged_output = self._run(
+                    f"sha256sum -- {shlex.quote(temporary)}",
+                    timeout=15,
+                )
+                staged_digest = (
+                    staged_output.split()[0].lower()
+                    if staged_code == 0 and staged_output.split()
+                    else ""
+                )
+                if staged_digest != package_digest:
+                    raise RobotError("ECAN安装包远端临时文件SHA256校验失败")
+                try:
+                    sftp.posix_rename(temporary, remote_package)
+                except OSError:
+                    move_code, move_output = self._run(
+                        f"mv -f -- {shlex.quote(temporary)} {shlex.quote(remote_package)}"
+                    )
+                    if move_code != 0:
+                        raise RobotError(f"ECAN 安装包上传失败: {move_output}")
+                sftp.chmod(remote_package, 0o600)
+            except Exception:
+                try:
+                    sftp.remove(temporary)
+                except OSError:
+                    pass
+                raise
+            finally:
+                sftp.close()
+            verify_code, verify_output = self._run(
+                f"sha256sum -- {shlex.quote(remote_package)}",
+                timeout=15,
+            )
+            verified_digest = (
+                verify_output.split()[0].lower()
+                if verify_code == 0 and verify_output.split()
+                else ""
+            )
+            if verified_digest != package_digest:
+                raise RobotError("ECAN安装包远端最终SHA256校验失败")
+            package_state = "updated" if remote_digest else "uploaded"
+            self._append_log(
+                "[ECAN] 已原子同步并校验安装包：" + remote_package
+            )
+
         status_command = "dpkg-query -W -f='${db:Status-Status}' ecan-master 2>/dev/null || true"
         code, status = self._run(status_command, timeout=15)
         library_check = f"test -r {shlex.quote(library_path)}"
@@ -4388,44 +4818,14 @@ class RobotConnection:
                 timeout=15,
             )
             if code != 0:
-                raise RobotError(
-                    "ecan-master 显示已安装，但缺少 libecanmaster.so；为避免覆盖现有运行时，未自动重装。"
-                )
-            self._append_log("[ECAN] 运行时已安装，跳过上传和安装。\n" + output)
-            return {"status": "installed", "library": library_path}
-
-        code, output = self._run(f"mkdir -p -- {shlex.quote(remote_dir)}", timeout=15)
-        if code != 0:
-            raise RobotError(f"无法创建 ECAN 上传目录: {output}")
-        code, output = self._run(
-            f"test -r {shlex.quote(remote_package)} && sha256sum {shlex.quote(remote_package)}",
-            timeout=15,
-        )
-        remote_digest = output.split()[0].lower() if code == 0 and output.split() else ""
-        if remote_digest == package_digest:
-            self._append_log("[ECAN] 复用已上传且校验一致的安装包。")
-        elif remote_digest:
-            raise RobotError(
-                "远程同名 ECAN 安装包校验不一致；为避免覆盖，请先人工确认后删除或更名。"
-            )
-        else:
-            assert self._client is not None
-            temporary = remote_package + ".upload"
-            sftp = self._client.open_sftp()
-            try:
-                sftp.put(str(package_path), temporary)
-                sftp.chmod(temporary, 0o600)
-                try:
-                    sftp.posix_rename(temporary, remote_package)
-                except OSError:
-                    move_code, move_output = self._run(
-                        f"mv -f -- {shlex.quote(temporary)} {shlex.quote(remote_package)}"
-                    )
-                    if move_code != 0:
-                        raise RobotError(f"ECAN 安装包上传失败: {move_output}")
-            finally:
-                sftp.close()
-            self._append_log("[ECAN] 已自动上传缺失的 ECAN 安装包。")
+                raise RobotError("ecan-master显示已安装，但libecanmaster.so不可读。")
+            self._append_log("[ECAN] 运行时已安装，仅校验/同步DEB，不重复安装。\n" + output)
+            return {
+                "status": "installed",
+                "library": library_path,
+                "package": package_state,
+                "remote_package": remote_package,
+            }
 
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         install_command = "sh -lc " + shlex.quote(
@@ -4445,7 +4845,12 @@ class RobotConnection:
         )
         if code != 0:
             raise RobotError("ECAN 安装完成但未找到 libecanmaster.so。")
-        return {"status": "installed_now", "library": library_path}
+        return {
+            "status": "installed_now",
+            "library": library_path,
+            "package": package_state,
+            "remote_package": remote_package,
+        }
 
     def deploy(
         self,
@@ -4568,21 +4973,112 @@ class RobotConnection:
         motion_seconds: float = 40.0,
         vendor_parameters: dict[str, Any] | None = None,
         joints: list[int] | tuple[int, ...] | None = None,
+        hard_fused_joints: (
+            list[tuple[int, int]] | tuple[tuple[int, int], ...]
+        ) = (),
+        inspection_schedule: str | None = None,
+        stage_expected_mask: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Run the field-verified independent-joint package from a temp copy."""
         remote_dir = _remote_dir(remote_dir)
         selected_legs = tuple(sorted(set(int(leg) for leg in legs)))
         selected_joints = tuple(sorted(set(int(joint) for joint in (joints or ()))))
-        legs_mask, joint_switches = build_mxx5_joint_switches(
-            selected_legs, selected_joints
+        fused_joints = normalise_hard_fused_joints(hard_fused_joints)
+        hard_fuse_mask = build_hard_fuse_mask(fused_joints)
+        normalized_inspection_schedule, inspection_masks, inspection_seconds = (
+            normalise_inspection_schedule(inspection_schedule)
         )
+        if stage_expected_mask is None:
+            normalized_stage_mask = 0
+        else:
+            if isinstance(stage_expected_mask, bool):
+                raise RobotError("阶段关节掩码必须是1～0xFFFF的整数")
+            try:
+                normalized_stage_mask = int(stage_expected_mask)
+            except (TypeError, ValueError) as exc:
+                raise RobotError("阶段关节掩码必须是1～0xFFFF的整数") from exc
+            if not 1 <= normalized_stage_mask <= 0xFFFF:
+                raise RobotError("阶段关节掩码必须在1～0xFFFF之间")
+        if normalized_inspection_schedule and normalized_stage_mask:
+            raise RobotError("单进程动态计划与逐阶段独立进程模式不能同时启用")
+        if normalized_inspection_schedule and (
+            selected_legs != (1, 2, 3, 4)
+            or selected_joints != (1, 2, 3, 4)
+        ):
+            raise RobotError("一键检测必须由程序自动启用四腿16关节，禁止使用局部选择")
+        legs_mask, joint_switches = build_mxx5_joint_switches(
+            selected_legs,
+            selected_joints,
+            fused_joints,
+        )
+        enabled_count = sum(joint_switches.values())
+        enabled_axis_mask = 0
+        for leg in range(1, 5):
+            for joint, joint_name in enumerate(MXX5_JOINT_KEYS, start=1):
+                if joint_switches[f"enable_leg{leg}_{joint_name}"]:
+                    enabled_axis_mask |= 1 << ((leg - 1) * 4 + joint - 1)
+        if normalized_stage_mask and normalized_stage_mask != enabled_axis_mask:
+            raise RobotError(
+                "阶段关节掩码与本次临时INI启用项不一致："
+                f"expected=0x{normalized_stage_mask:04X} "
+                f"ini=0x{enabled_axis_mask:04X}"
+            )
+        if selected_legs and selected_joints and enabled_count == 0:
+            raise RobotError(
+                "当前请求的关节全部处于硬熔断状态，没有可运行关节"
+            )
         if self.running:
             raise RobotError("测试已经在运行")
+        # A standard-service image may still be restoring feedback services
+        # after the owned vendor process has exited. Never probe/start the next
+        # stage against that transient topology.
+        previous_reader_deadline = time.monotonic() + 55.0
+        while not self._vendor_reader_done.wait(0.05):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RobotError("检测已取消；未启动下一阶段控制进程")
+            if time.monotonic() >= previous_reader_deadline:
+                raise RobotError(
+                    "上一阶段控制进程已结束，但日志/标准服务在55秒内未完全收尾，"
+                    "拒绝启动新控制进程"
+                )
+        with self._lock:
+            previous_restore_error = self._vendor_service_restore_error
+        if previous_restore_error:
+            raise RobotError(
+                "上一轮控制进程已退出，但标准服务自动恢复失败："
+                + previous_restore_error
+                + "。请先恢复服务或重新连接，再启动下一阶段。"
+            )
+        topology = self.inspect_runtime_service_topology()
+        if not topology.motion_allowed:
+            raise RobotError(
+                topology.operator_summary()
+                + "；motion_master.service="
+                + topology.motion_master_load_state
+                + "，robot_server.service="
+                + topology.robot_server_load_state
+            )
+        if topology.active_vendor_pids:
+            raise RobotError(
+                "检测到不属于本连接的 swing_leg_run 正在运行（PID "
+                + ",".join(map(str, topology.active_vendor_pids))
+                + "）；本程序不会抢占或发送信号，请先在原终端正常停止"
+            )
         # Deliberately unused: the vendor process must not stop merely because
         # a PC-side timer elapsed.
         _ = motion_seconds
         parameters = vendor_parameters or {}
-        runtime_defaults = self._runtime_parameter_defaults
+        device_model = str(
+            parameters.get("device_model", DEVICE_MODEL_CD1)
+        ).strip().upper()
+        if device_model not in SUPPORTED_DEVICE_MODELS:
+            raise RobotError(f"不支持的设备模式：{device_model}")
+        runtime_defaults = (
+            self._runtime_parameter_defaults
+            if device_model == DEVICE_MODEL_CD1
+            else M20S_PARAMETER_DEFAULTS
+        )
 
         def ini_number(name: str, default: float, minimum: float, maximum: float) -> float:
             try:
@@ -4655,14 +5151,14 @@ class RobotConnection:
         )
         if self._deployed_dir != runtime_source_dir:
             raise RobotError("请先完成本次连接的 /home/user/7 运行包同步")
-        # Runtime7 is an operator-requested direct launch path.  Do not block
-        # it merely because another SSH session left a stopped or untracked
-        # swing_leg_run entry in /proc.  We neither reclaim nor signal that
-        # process here; the new vendor instance is allowed to report the real
-        # ECAN result itself.
-        self._append_log("[启动] 直接启动本次Runtime7实例。")
+        self._append_log(
+            "[启动] " + topology.operator_summary() + "；启动本次Runtime7实例。"
+        )
         source_binary = f"{runtime_source_dir}/swing_leg_run"
         source_ini = f"{runtime_source_dir}/swing_leg_run.ini"
+        source_temperature_tap = (
+            f"{runtime_source_dir}/{TEMPERATURE_TAP_LIBRARY_NAME}"
+        )
         sudo_runner = "sudo -S -p ''" if sudo_password else "sudo -n"
         set_commands = [
             f"set_key {shlex.quote(name)} {shlex.quote(f'{value:.6g}')}"
@@ -4673,21 +5169,115 @@ class RobotConnection:
             f"set_key {shlex.quote(name)} {value}"
             for name, value in joint_switches.items()
         )
-        enabled_count = sum(joint_switches.values())
+        exact_switch_checks = "; ".join(
+            f"grep -qx {shlex.quote(f'{name}={value}')} \"$config\""
+            for name, value in joint_switches.items()
+        )
         selected_joint_names = ",".join(
             MXX5_JOINT_KEYS[joint - 1] for joint in selected_joints
         )
+        fused_joint_names = ",".join(
+            f"L{leg}J{joint}" for leg, joint in fused_joints
+        ) or "none"
+        fuse_ready_marker = (
+            f"CD1_HARD_FUSE_READY mask=0x{hard_fuse_mask:04X} "
+            "mode=passive_zero_gain_control1"
+        )
+        inspection_ready_marker = (
+            f"CD1_INSPECTION_READY count={len(inspection_masks)} "
+            f"total_seconds={inspection_seconds} mode=frame_mask"
+        )
+        stage_ready_marker = (
+            f"CD1_STAGE_READY mask=0x{normalized_stage_mask:04X} "
+            "mode=process_per_stage"
+        )
+        inspection_probe_environment = (
+            "CD1_INSPECTION_SCHEDULE="
+            + shlex.quote(normalized_inspection_schedule)
+            + " "
+            if normalized_inspection_schedule
+            else ""
+        )
+        inspection_probe_check = (
+            f"printf '%s\\n' \"$fuse_probe\" | grep -qx "
+            f"{shlex.quote(inspection_ready_marker)}; "
+            if normalized_inspection_schedule
+            else ""
+        )
+        stage_probe_environment = (
+            f"CD1_STAGE_EXPECTED_MASK=0x{normalized_stage_mask:04X} "
+            if normalized_stage_mask
+            else ""
+        )
+        stage_probe_check = (
+            f"printf '%s\\n' \"$fuse_probe\" | grep -qx "
+            f"{shlex.quote(stage_ready_marker)}; "
+            if normalized_stage_mask
+            else ""
+        )
+        if normalized_stage_mask:
+            vendor_launch = (
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                f"CD1_STAGE_EXPECTED_MASK=0x{normalized_stage_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
+            )
+            remote_root_shell = "sh"
+        elif normalized_inspection_schedule:
+            vendor_launch = (
+                "set -o pipefail; "
+                "inspection_gate=\"$run_tmp_dir/inspection.started\"; "
+                "rm -f -- \"$inspection_gate\"; "
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"CD1_INSPECTION_SCHEDULE={shlex.quote(normalized_inspection_schedule)} "
+                "CD1_INSPECTION_GATE_FILE=\"$inspection_gate\" "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run 2>&1 | "
+                "while IFS= read -r line; do "
+                "printf '%s\\n' \"$line\"; "
+                "case \"$line\" in "
+                "*'后测试开始'*) ;; "
+                "*'测试开始'*) : >\"$inspection_gate\" ;; "
+                "esac; done"
+            )
+            remote_root_shell = "bash"
+        else:
+            vendor_launch = (
+                "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib "
+                f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+                "CD1_FEEDBACK_BROKER_PRIMARY=1 "
+                f"LD_PRELOAD=./{TEMPERATURE_TAP_LIBRARY_NAME} ./swing_leg_run"
+            )
+            remote_root_shell = "sh"
         root_script = (
             "set -eu; "
+            # Close the small probe-to-launch race without killing or
+            # reclaiming anything. Zombies do not own ECAN and are ignored.
+            "active_vendor=0; "
+            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+            "state=$(ps -o stat= -p \"$pid\" 2>/dev/null | awk '{print $1}'); "
+            "case \"$state\" in ''|Z*) continue;; *) active_vendor=1; "
+            "printf 'CD1_ACTIVE_VENDOR pid=%s state=%s\\n' \"$pid\" \"$state\";; esac; "
+            "done; "
+            "test \"$active_vendor\" = 0 || exit 45; "
             f"src_dir={shlex.quote(runtime_source_dir)}; "
             f"test -x {shlex.quote(source_binary)} || "
             "{ echo 'MXX5_BINARY_MISSING'; exit 42; }; "
             f"test -r {shlex.quote(source_ini)} || "
             "{ echo 'MXX5_INI_MISSING'; exit 43; }; "
+            f"test -r {shlex.quote(source_temperature_tap)} || "
+            "{ echo 'CD1_TEMPERATURE_TAP_MISSING'; exit 44; }; "
             "run_tmp_dir=$(mktemp -d /tmp/cd1-runtime7.XXXXXX); "
             "cleanup() { rm -rf -- \"$run_tmp_dir\"; }; "
-            "trap cleanup EXIT HUP TERM; "
-            "cp -a -- \"$src_dir/swing_leg_run\" \"$src_dir/swing_leg_run.ini\" \"$run_tmp_dir/\"; "
+            # Ctrl+C is delivered to the whole PTY foreground process group,
+            # including this wrapper shell.  Handle INT explicitly so its
+            # per-run /tmp copy is removed even when the vendor program is
+            # stopped through the GUI's literal Ctrl+C.
+            "trap cleanup EXIT HUP INT TERM; "
+            "cp -a -- \"$src_dir/swing_leg_run\" \"$src_dir/swing_leg_run.ini\" "
+            f"\"$src_dir/{TEMPERATURE_TAP_LIBRARY_NAME}\" \"$run_tmp_dir/\"; "
             "chmod 0755 \"$run_tmp_dir/swing_leg_run\"; "
             "config=\"$run_tmp_dir/swing_leg_run.ini\"; "
             "set_key() { key=$1; value=$2; if grep -Eq \"^[[:space:]]*${key}[[:space:]]*=\" \"$config\"; then sed -i -E \"s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${value}|\" \"$config\"; else printf '%s=%s\\n' \"$key\" \"$value\" >>\"$config\"; fi; }; "
@@ -4696,14 +5286,23 @@ class RobotConnection:
             + "; "
             "test \"$(grep -Ec '^enable_leg[1-4]_(hipx|hipy|knee|foot)=[01]$' \"$config\")\" -eq 16; "
             f"test \"$(grep -Ec '^enable_leg[1-4]_(hipx|hipy|knee|foot)=1$' \"$config\")\" -eq {enabled_count}; "
+            f"{exact_switch_checks}; "
             f"grep -qx 'enable_legs_mask=0x{legs_mask:X}' \"$config\"; "
             "printf 'MXX5_CONFIG '; grep '^enable_legs_mask=' \"$config\"; "
             "grep -E '^enable_leg[1-4]_(hipx|hipy|knee|foot)=1$' \"$config\" || true; "
+            f"fuse_probe=$(env {inspection_probe_environment}{stage_probe_environment}"
+            f"CD1_HARD_FUSE_MASK=0x{hard_fuse_mask:04X} "
+            f"LD_PRELOAD=\"$run_tmp_dir/{TEMPERATURE_TAP_LIBRARY_NAME}\" "
+            "/bin/true 2>&1); "
+            "printf '%s\\n' \"$fuse_probe\"; "
+            f"printf '%s\\n' \"$fuse_probe\" | grep -qx {shlex.quote(fuse_ready_marker)}; "
+            f"{inspection_probe_check}"
+            f"{stage_probe_check}"
             "cd -- \"$run_tmp_dir\"; "
-            "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib ./swing_leg_run"
+            f"{vendor_launch}"
         )
         command = "sh -lc " + shlex.quote(
-            f"exec {sudo_runner} sh -c {shlex.quote(root_script)}"
+            f"exec {sudo_runner} {remote_root_shell} -c {shlex.quote(root_script)}"
         )
         channel = self._transport().open_session(timeout=15)
         # A real PTY is mandatory: byte 0x03 must be interpreted by the same
@@ -4720,26 +5319,84 @@ class RobotConnection:
             self._vendor_run_started_monotonic = time.monotonic()
             self._vendor_test_started_seen = False
             self._vendor_countdown_seen = False
+            self._vendor_hard_fuse_expected_mask = hard_fuse_mask
+            self._vendor_hard_fuse_frame_seen = False
+            self._vendor_hard_fuse_event.clear()
+            self._inspection_expected_masks = inspection_masks
+            self._inspection_phase_index = 0
+            self._inspection_complete_seen = False
+            self._inspection_violation = ""
+            self._inspection_frame_event.clear()
+            self._stage_expected_mask = normalized_stage_mask
+            self._stage_frame_event.clear()
+            self._stage_last_heartbeat_monotonic = None
+            self._stage_heartbeat_frames = 0
+            self._stage_violation = ""
             self._exclusive_control = False
             self._vendor_startup_event.clear()
+            self._vendor_reader_done.clear()
+            self._vendor_process_exit_monotonic_ns = None
+            self._vendor_service_restore_error = ""
         self._stop_requested.clear()
         self._append_log(
-            f"[运行] MXX5独立关节程序：腿 {','.join(map(str, selected_legs)) or '无'}；"
+            f"[运行] {device_model}模式 MXX5独立关节程序：腿 "
+            f"{','.join(map(str, selected_legs)) or '无'}；"
             f"掩码=0x{legs_mask:X}；关节={selected_joint_names}；"
             f"启用开关数={enabled_count}；频率={ini_values['swing_frequency']:g}Hz；"
+            f"硬熔断=0x{hard_fuse_mask:04X}({fused_joint_names})；"
+            + (
+                f"一键检测阶段={len(inspection_masks)}，计划={inspection_seconds}秒；"
+                if inspection_masks
+                else ""
+            )
+            + (
+                f"独立进程阶段掩码=0x{normalized_stage_mask:04X}；"
+                if normalized_stage_mask
+                else ""
+            )
+            +
             "源INI保持不变；停止只向当前PTY发送真实Ctrl+C（0x03）"
         )
         reader = threading.Thread(
             target=self._read_vendor_output,
-            args=(channel,),
+            args=(channel, topology.mode, sudo_password),
             daemon=True,
         )
         reader.start()
 
+        def wait_for_event(event: threading.Event, timeout_seconds: float) -> bool:
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                if event.wait(0.05):
+                    return True
+                if cancel_event is not None and cancel_event.is_set():
+                    self._stop_requested.set()
+                    try:
+                        channel.sendall(b"\x03")
+                    except Exception:
+                        pass
+                    raise RobotError("检测已取消；已向当前阶段PTY发送Ctrl+C")
+                with self._lock:
+                    if not self._running:
+                        return False
+                if time.monotonic() >= deadline:
+                    return False
+
+        if hard_fuse_mask and not wait_for_event(self._vendor_hard_fuse_event, 12.0):
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "硬熔断旁路未确认首个关节命令帧已改写；已向本次PTY发送Ctrl+C，"
+                "拒绝继续运行"
+            )
+
         # Wait for the usual five-second countdown and exact marker, but never
         # kill a live process merely because vendor stdout is delayed. The
         # explicit Stop button remains the only software stop for a live run.
-        self._vendor_startup_event.wait(12.0)
+        wait_for_event(self._vendor_startup_event, 12.0)
         with self._lock:
             test_started = self._vendor_test_started_seen
             countdown_seen = self._vendor_countdown_seen
@@ -4752,6 +5409,16 @@ class RobotConnection:
                 "厂家程序启动后立即退出，未形成持续运动循环；"
                 f"exit={exit_code}。"
             )
+        if normalized_stage_mask and not test_started:
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "当前阶段在12秒内未确认厂家‘测试开始’标志；"
+                "已向当前PTY发送Ctrl+C，未开始阶段计时"
+            )
         if not test_started:
             if countdown_seen:
                 self._append_log(
@@ -4763,6 +5430,32 @@ class RobotConnection:
                     f"[运行提示] 掩码0x{legs_mask:X}进程仍在运行，但12秒内未见"
                     "倒计时或‘测试开始’标志。保持运行并开放停止按钮。"
                 )
+        if inspection_masks and not wait_for_event(self._inspection_frame_event, 12.0):
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "一键检测未确认首个动态掩码指令帧；已向本次PTY发送Ctrl+C，拒绝继续"
+            )
+        if normalized_stage_mask and not wait_for_event(self._stage_frame_event, 12.0):
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception:
+                pass
+            raise RobotError(
+                "当前阶段未确认首个有效关节指令帧；已向当前PTY发送Ctrl+C，"
+                "未开始阶段计时"
+            )
+        with self._lock:
+            inspection_violation = self._inspection_violation
+            stage_violation = self._stage_violation
+        if inspection_violation:
+            raise RobotError(inspection_violation)
+        if stage_violation:
+            raise RobotError(stage_violation)
 
     def _vendor_startup_diagnostics(
         self, remote_dir: str, sudo_password: str
@@ -4873,7 +5566,12 @@ class RobotConnection:
             "[启动] 单实例检查通过；未改动服务和网卡，按厂家原始方式直接运行。"
         )
 
-    def _read_vendor_output(self, channel: paramiko.Channel) -> None:
+    def _read_vendor_output(
+        self,
+        channel: paramiko.Channel,
+        service_topology_mode: str | None = None,
+        sudo_password: str = "",
+    ) -> None:
         stdout_pending = b""
         stderr_pending = b""
 
@@ -4882,10 +5580,149 @@ class RobotConnection:
             lines = merged.split(b"\n")
             for raw in lines[:-1]:
                 line = raw.decode("utf-8", errors="replace").rstrip("\r")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                    continue
+                stage_frame_match = _STAGE_FRAME_LINE.fullmatch(line)
+                if stage_frame_match:
+                    observed_mask = int(stage_frame_match.group(1), 16)
+                    violation = ""
+                    with self._lock:
+                        expected_mask = self._stage_expected_mask
+                        if not expected_mask:
+                            violation = "收到未请求的独立阶段指令帧标志"
+                        elif observed_mask != expected_mask:
+                            violation = (
+                                "独立阶段指令帧掩码不一致："
+                                f"expected=0x{expected_mask:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        else:
+                            self._stage_last_heartbeat_monotonic = time.monotonic()
+                            self._stage_heartbeat_frames = max(
+                                1, self._stage_heartbeat_frames
+                            )
+                            self._stage_frame_event.set()
+                        if violation:
+                            self._stage_violation = violation
+                    if violation:
+                        self._append_log("[阶段闭锁] " + violation)
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                stage_heartbeat_match = _STAGE_HEARTBEAT_LINE.fullmatch(line)
+                if stage_heartbeat_match:
+                    observed_mask = int(stage_heartbeat_match.group(1), 16)
+                    observed_frames = int(stage_heartbeat_match.group(2))
+                    violation = ""
+                    with self._lock:
+                        expected_mask = self._stage_expected_mask
+                        previous_frames = self._stage_heartbeat_frames
+                        if not expected_mask:
+                            violation = "收到未请求的独立阶段指令心跳"
+                        elif observed_mask != expected_mask:
+                            violation = (
+                                "独立阶段指令心跳掩码不一致："
+                                f"expected=0x{expected_mask:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        elif observed_frames < previous_frames:
+                            violation = (
+                                "独立阶段指令帧计数倒退："
+                                f"previous={previous_frames} observed={observed_frames}"
+                            )
+                        else:
+                            self._stage_heartbeat_frames = observed_frames
+                            self._stage_last_heartbeat_monotonic = time.monotonic()
+                        if violation:
+                            self._stage_violation = violation
+                    if violation:
+                        self._append_log("[阶段闭锁] " + violation)
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                hard_fuse_match = _HARD_FUSE_FRAME_LINE.fullmatch(line)
+                if hard_fuse_match:
+                    observed_mask = int(hard_fuse_match.group(1), 16)
+                    with self._lock:
+                        expected_mask = self._vendor_hard_fuse_expected_mask
+                        if observed_mask == expected_mask:
+                            self._vendor_hard_fuse_frame_seen = True
+                            self._vendor_hard_fuse_event.set()
+                    if observed_mask != expected_mask:
+                        self._append_log(
+                            "[硬熔断] 帧改写掩码与本次请求不一致；"
+                            f"expected=0x{expected_mask:04X} "
+                            f"observed=0x{observed_mask:04X}，正在闭锁停止"
+                        )
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                inspection_phase_match = _INSPECTION_PHASE_LINE.fullmatch(line)
+                if inspection_phase_match:
+                    observed_index = int(inspection_phase_match.group(1))
+                    observed_count = int(inspection_phase_match.group(2))
+                    observed_mask = int(inspection_phase_match.group(3), 16)
+                    violation = ""
+                    with self._lock:
+                        expected_masks = self._inspection_expected_masks
+                        expected_index = self._inspection_phase_index + 1
+                        if observed_count != len(expected_masks):
+                            violation = (
+                                "一键检测远端阶段总数不一致："
+                                f"expected={len(expected_masks)} observed={observed_count}"
+                            )
+                        elif observed_index != expected_index:
+                            violation = (
+                                "一键检测远端阶段顺序不连续："
+                                f"expected={expected_index} observed={observed_index}"
+                            )
+                        elif not 1 <= observed_index <= len(expected_masks):
+                            violation = "一键检测远端阶段编号越界"
+                        elif observed_mask != expected_masks[observed_index - 1]:
+                            violation = (
+                                f"一键检测第{observed_index}阶段掩码不一致："
+                                f"expected=0x{expected_masks[observed_index - 1]:04X} "
+                                f"observed=0x{observed_mask:04X}"
+                            )
+                        else:
+                            self._inspection_phase_index = observed_index
+                        if violation:
+                            self._inspection_violation = violation
+                    if violation:
+                        self._append_log("[一键检测] " + violation + "；正在闭锁停止")
+                        self._stop_requested.set()
+                        try:
+                            channel.sendall(b"\x03")
+                        except Exception:
+                            pass
+                if line == _INSPECTION_FRAME_LINE:
+                    with self._lock:
+                        if self._inspection_expected_masks:
+                            self._inspection_frame_event.set()
+                inspection_complete_match = _INSPECTION_COMPLETE_LINE.fullmatch(line)
+                if inspection_complete_match:
+                    observed_count = int(inspection_complete_match.group(1))
+                    with self._lock:
+                        if (
+                            observed_count == len(self._inspection_expected_masks)
+                            and self._inspection_phase_index == observed_count
+                            and not self._inspection_violation
+                        ):
+                            self._inspection_complete_seen = True
+                        else:
+                            self._inspection_violation = (
+                                "一键检测完成标记与已执行阶段不一致"
+                            )
                 if _COUNTDOWN_START_LINE.search(line):
                     with self._lock:
                         self._vendor_countdown_seen = True
-                    self._vendor_startup_event.set()
                 if _is_motion_start_marker(line):
                     with self._lock:
                         self._vendor_test_started_seen = True
@@ -4911,9 +5748,17 @@ class RobotConnection:
                     break
                 time.sleep(0.04)
             if stdout_pending:
-                self._append_log(stdout_pending.decode("utf-8", errors="replace"))
+                line = stdout_pending.decode("utf-8", errors="replace")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                else:
+                    self._append_log(line)
             if stderr_pending:
-                self._append_log("[stderr] " + stderr_pending.decode("utf-8", errors="replace"))
+                line = stderr_pending.decode("utf-8", errors="replace")
+                if line.startswith("CD1_TEMPERATURE_V1 "):
+                    self._append_telemetry(line)
+                else:
+                    self._append_log("[stderr] " + line)
             code = channel.recv_exit_status()
             with self._lock:
                 started_at = self._vendor_run_started_monotonic
@@ -4939,44 +5784,85 @@ class RobotConnection:
             code = -1
             self._append_log(f"[运行] CD1 厂家程序 20260804 日志通道中断: {exc}")
         finally:
-            channel.close()
+            try:
+                channel.close()
+            except Exception as exc:
+                self._append_log(f"[运行] 厂家PTY本地关闭异常，继续执行服务收尾: {exc}")
             with self._lock:
                 if self._run_channel is channel:
                     self._run_channel = None
                 self._run_exit_code = code
                 self._running = False
+                self._vendor_process_exit_monotonic_ns = time.monotonic_ns()
             self._vendor_startup_event.set()
             self._stop_requested.set()
+            try:
+                if service_topology_mode == SERVICE_TOPOLOGY_STANDARD:
+                    self._append_log(
+                        "[恢复] 标准服务镜像的控制进程已退出；"
+                        "正在自动恢复motion_master/robot_server"
+                    )
+                    self.restore_services(sudo_password)
+                    self._append_log(
+                        "[恢复] 标准服务镜像已恢复；可安全进入下一阶段"
+                    )
+                elif service_topology_mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+                    self._append_log(
+                        "[恢复] Runtime7直连镜像不存在旧服务；"
+                        "已按兼容路径跳过恢复"
+                    )
+            except Exception as exc:
+                with self._lock:
+                    self._vendor_service_restore_error = str(exc)
+                self._append_log(f"[恢复] 标准服务自动恢复失败: {exc}")
+            finally:
+                self._vendor_reader_done.set()
 
     def stop_vendor_motion(self, remote_dir: str, sudo_password: str) -> str:
-        del sudo_password
-        _remote_dir(remote_dir)
-        # This is not a remote signal command.  It writes the literal terminal
-        # control byte generated by Ctrl+C to the exact PTY that started the
-        # vendor program.  There is deliberately no kill/pkill fallback.
-        with self._lock:
-            channel = self._run_channel
-            running = self._running
-        if not running or channel is None or channel.closed:
-            raise RobotError("当前没有可接收Ctrl+C的厂家运行终端")
-        self._stop_requested.set()
-        try:
-            channel.sendall(b"\x03")
-        except Exception as exc:
-            raise RobotError(
-                "运行终端已断开，无法发送真实Ctrl+C；请立即使用实体急停"
-            ) from exc
-        self._append_log("[停止] 已向本次厂家PTY发送真实Ctrl+C（0x03）")
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
+        with self._vendor_stop_lock:
+            del sudo_password
+            _remote_dir(remote_dir)
+            # This is not a remote signal command.  It writes the literal
+            # terminal control byte generated by Ctrl+C to the exact PTY that
+            # started the vendor program.  Serializing the whole operation
+            # prevents two GUI callbacks from writing duplicate stop bytes.
             with self._lock:
-                if not self._running:
-                    return "VENDOR_CTRL_C_ACKNOWLEDGED"
-            time.sleep(0.05)
-        raise RobotError(
-            "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
-            "请立即使用实体急停"
-        )
+                channel = self._run_channel
+                running = self._running
+            if not running or channel is None or channel.closed:
+                raise RobotError("当前没有可接收Ctrl+C的厂家运行终端")
+            self._stop_requested.set()
+            try:
+                channel.sendall(b"\x03")
+            except Exception as exc:
+                self._stop_requested.clear()
+                raise RobotError(
+                    "运行终端已断开，无法发送真实Ctrl+C；请立即使用实体急停"
+                ) from exc
+            self._append_log("[停止] 已向本次厂家PTY发送真实Ctrl+C（0x03）")
+            process_deadline = time.monotonic() + 5.0
+            while time.monotonic() < process_deadline:
+                with self._lock:
+                    process_exited = not self._running
+                if process_exited:
+                    break
+                time.sleep(0.05)
+            else:
+                raise RobotError(
+                    "厂家程序在5秒内未确认Ctrl+C退出；未执行任何其他软件停止命令，"
+                    "请立即使用实体急停"
+                )
+            # Process stop is confirmed. On standard images also wait for the
+            # bounded service recovery before allowing a new stage/disconnect.
+            cleanup_deadline = time.monotonic() + 50.0
+            while not self._vendor_reader_done.wait(0.05):
+                if time.monotonic() >= cleanup_deadline:
+                    self._append_log(
+                        "[恢复] 控制进程停止已确认，但标准服务恢复收尾50秒内未完成；"
+                        "不影响Ctrl+C确认，但禁止立即开始下一阶段"
+                    )
+                    break
+            return "VENDOR_CTRL_C_ACKNOWLEDGED"
 
     def start(
         self,
@@ -5208,8 +6094,22 @@ class RobotConnection:
         )
 
     def restore_services(self, sudo_password: str) -> str:
-        if self.running and not self._stop_requested.is_set():
+        # The vendor reader deliberately stays busy while it performs its own
+        # standard-service recovery. Only a still-running motion process is a
+        # reason to reject the restore operation.
+        with self._lock:
+            motion_process_running = self._running
+        if motion_process_running and not self._stop_requested.is_set():
             raise RobotError("测试仍在运行，不能手动恢复控制服务")
+        topology = self.inspect_runtime_service_topology()
+        if topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            message = "RUNTIME7_DIRECT_NO_SERVICES_TO_RESTORE"
+            with self._lock:
+                self._vendor_service_restore_error = ""
+            self._append_log("[恢复] Runtime7直连镜像没有旧控制服务，无需恢复")
+            return message
+        if topology.mode != SERVICE_TOPOLOGY_STANDARD:
+            raise RobotError(topology.operator_summary())
         sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
         start_services = " ".join(
             f"sudo -n systemctl start {service};" for service in CD1_RESTORE_SERVICES
@@ -5226,5 +6126,128 @@ class RobotConnection:
         code, output = self._run(script, timeout=35, stdin_text=(sudo_password + "\n") if sudo_password else "")
         if code != 0:
             raise RobotError(output or "恢复机器人服务失败")
+        with self._lock:
+            self._vendor_service_restore_error = ""
         self._append_log(f"[恢复] {output}")
+        return output
+
+    def inspect_runtime_service_topology(self) -> RuntimeServiceTopology:
+        """Inspect unit existence and active vendor owners without mutation."""
+
+        unit_names = " ".join(CD1_REQUIRED_SERVICES)
+        script = (
+            "set +e; "
+            "if ! command -v systemctl >/dev/null 2>&1; then "
+            "echo 'CD1_SERVICE_PROBE_ERROR reason=systemctl_missing'; "
+            "else "
+            f"for unit in {unit_names}; do "
+            "load=$(systemctl show \"$unit\" -p LoadState --value 2>/dev/null); "
+            "active=$(systemctl show \"$unit\" -p ActiveState --value 2>/dev/null); "
+            "test -n \"$load\" || load=unknown; "
+            "test -n \"$active\" || active=unknown; "
+            "printf 'CD1_SERVICE_UNIT unit=%s load=%s active=%s\\n' "
+            "\"$unit\" \"$load\" \"$active\"; done; fi; "
+            "for pid in $(pgrep -x swing_leg_run 2>/dev/null || true); do "
+            "state=$(ps -o stat= -p \"$pid\" 2>/dev/null | awk '{print $1}'); "
+            "case \"$state\" in ''|Z*) continue;; *) "
+            "printf 'CD1_VENDOR_PROCESS pid=%s state=%s\\n' \"$pid\" \"$state\";; esac; "
+            "done; exit 0"
+        )
+        code, output = self._run(script, timeout=10)
+        states: dict[str, tuple[str, str]] = {}
+        vendor_pids: list[int] = []
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            unit_match = re.fullmatch(
+                r"CD1_SERVICE_UNIT unit=(\S+) load=(\S+) active=(\S+)",
+                line,
+            )
+            if unit_match:
+                states[unit_match.group(1)] = (
+                    unit_match.group(2).lower(),
+                    unit_match.group(3).lower(),
+                )
+                continue
+            process_match = re.fullmatch(
+                r"CD1_VENDOR_PROCESS pid=(\d+) state=(\S+)", line
+            )
+            if process_match:
+                vendor_pids.append(int(process_match.group(1)))
+
+        motion_load, motion_active = states.get(
+            "motion_master.service", ("unknown", "unknown")
+        )
+        robot_load, robot_active = states.get(
+            "robot_server.service", ("unknown", "unknown")
+        )
+        motion_exists = motion_load not in {"not-found", "unknown", ""}
+        robot_exists = robot_load not in {"not-found", "unknown", ""}
+        if motion_exists and robot_exists:
+            mode = SERVICE_TOPOLOGY_STANDARD
+        elif motion_load == "not-found" and robot_load == "not-found":
+            mode = SERVICE_TOPOLOGY_RUNTIME7_DIRECT
+        elif "unknown" in {motion_load, robot_load} or code != 0:
+            mode = SERVICE_TOPOLOGY_UNKNOWN
+        else:
+            mode = SERVICE_TOPOLOGY_MIXED
+        topology = RuntimeServiceTopology(
+            mode=mode,
+            motion_master_load_state=motion_load,
+            robot_server_load_state=robot_load,
+            motion_master_active_state=motion_active,
+            robot_server_active_state=robot_active,
+            active_vendor_pids=tuple(sorted(set(vendor_pids))),
+            probe_detail=" ".join(output.split())[:2000],
+        )
+        with self._lock:
+            self._runtime_service_topology = topology
+        self._append_log("[服务拓扑] " + topology.operator_summary())
+        return topology
+
+    def ensure_temperature_feedback_services(self, sudo_password: str) -> str:
+        """Keep one real feedback producer available without issuing motion.
+
+        An active vendor ``swing_leg_run`` already owns the ECAN feedback
+        path, so it is left untouched. Otherwise the robot's original
+        ``robot_server`` and ``motion_master`` services are restored. This
+        method never sends a joint command and never stops a process.
+        """
+        if self.running:
+            return "VENDOR_FEEDBACK_ACTIVE owned_by_this_connection=1"
+        topology = self.inspect_runtime_service_topology()
+        if topology.active_vendor_pids:
+            # An external process already owns the only ECAN feedback source.
+            # Observe it without starting services, signalling, or reclaiming.
+            return (
+                "VENDOR_FEEDBACK_ACTIVE external_pids="
+                + ",".join(map(str, topology.active_vendor_pids))
+            )
+        if topology.mode == SERVICE_TOPOLOGY_RUNTIME7_DIRECT:
+            return "RUNTIME7_DIRECT_NO_LEGACY_FEEDBACK_SERVICES"
+        if topology.mode != SERVICE_TOPOLOGY_STANDARD:
+            raise RobotError(topology.operator_summary())
+        sudo_validate = "sudo -S -p '' -v" if sudo_password else "sudo -n -v"
+        script = (
+            f"set -e; {sudo_validate}; "
+            "if pgrep -x swing_leg_run >/dev/null 2>&1; then "
+            "echo VENDOR_FEEDBACK_ACTIVE; exit 0; fi; "
+            "sudo -n systemctl start robot_server.service motion_master.service; "
+            "i=0; while test $i -lt 30; do "
+            "m=$(systemctl is-active motion_master.service 2>/dev/null || true); "
+            "r=$(systemctl is-active robot_server.service 2>/dev/null || true); "
+            "test \"$m\" = active && test \"$r\" = active && break; "
+            "sleep 0.5; i=$((i+1)); done; "
+            "m=$(systemctl is-active motion_master.service 2>/dev/null || true); "
+            "r=$(systemctl is-active robot_server.service 2>/dev/null || true); "
+            "test \"$m\" = active && test \"$r\" = active; "
+            "echo STANDARD_FEEDBACK_ACTIVE motion_master=$m robot_server=$r"
+        )
+        code, output = self._run(
+            script,
+            timeout=25,
+            stdin_text=(sudo_password + "\n") if sudo_password else "",
+        )
+        if code != 0:
+            raise RobotError(output or "恢复标准温度反馈服务失败")
+        self._append_log("[温度] " + " ".join(output.split()))
         return output

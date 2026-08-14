@@ -37,6 +37,31 @@ from controller.reference_runtime import (
 
 
 class RemotePathTests(unittest.TestCase):
+    def test_formal_log_sink_receives_every_line_beyond_preview_limit(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        durable: list[str] = []
+        robot.set_log_sink(durable.append)
+
+        for index in range(10_000):
+            robot._append_log(f"line-{index}")
+
+        _sequence, preview = robot.logs_after(0)
+        self.assertEqual(len(preview), 4000)
+        self.assertEqual(len(durable), 10_000)
+        self.assertEqual(durable[0], "line-0")
+        self.assertEqual(durable[-1], "line-9999")
+
+    def test_telemetry_is_lossless_until_explicitly_discarded(self) -> None:
+        robot = RobotConnection(Path("unused-known-hosts"))
+        for index in range(10_000):
+            robot._append_telemetry(f"CD1_TEMPERATURE_V1 sample={index}")
+
+        sequence, rows = robot.telemetry_after(0)
+        self.assertEqual(sequence, 10_000)
+        self.assertEqual(len(rows), 10_000)
+        robot.discard_telemetry_through(sequence)
+        self.assertEqual(robot.telemetry_after(sequence), (sequence, []))
+
     def test_limit_reversal_budget_is_scoped_to_one_fatigue_segment(self) -> None:
         robot = RobotConnection(Path("unused-known-hosts"))
         plan = robot.build_reference_limit_probe_plan(
@@ -209,6 +234,12 @@ class RemotePathTests(unittest.TestCase):
         self.assertFalse(_is_motion_start_marker("5s 后测试开始... 请远离机器人！！！"))
         self.assertFalse(_is_motion_start_marker("1s 后测试开始... 请远离机器人！！！"))
         self.assertTrue(_is_motion_start_marker("测试开始！！！"))
+        reader_source = inspect.getsource(RobotConnection._read_vendor_output)
+        countdown_block = reader_source[
+            reader_source.index("if _COUNTDOWN_START_LINE.search(line):") :
+            reader_source.index("if _is_motion_start_marker(line):")
+        ]
+        self.assertNotIn("_vendor_startup_event.set()", countdown_block)
 
     def test_vendor_motion_runs_until_real_terminal_ctrl_c(self) -> None:
         source = inspect.getsource(RobotConnection.start_vendor_motion)
@@ -217,7 +248,11 @@ class RemotePathTests(unittest.TestCase):
             "stdbuf -oL -eL env LD_LIBRARY_PATH=/opt/robot/lib",
             source,
         )
-        self.assertIn("_vendor_startup_event.wait(12.0)", source)
+        self.assertIn(
+            "wait_for_event(self._vendor_startup_event, 12.0)",
+            source,
+        )
+        self.assertIn("cancel_event is not None and cancel_event.is_set()", source)
         self.assertIn("源INI保持不变", source)
         self.assertIn('channel.get_pty(term="xterm"', source)
         self.assertNotIn("channel.shutdown_write()", source)
@@ -523,9 +558,11 @@ class RemotePathTests(unittest.TestCase):
             command.count("EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED"), 2
         )
         self.assertIn("stage=pre_exec", command)
+        first_guard_marker = command.index(
+            "EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED"
+        )
         artifact_guard = command[
-            command.index("EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED") - 1800:
-            command.index("EXISTING_FACTORY_ARTIFACT_GUARD_REFUSED") + 200
+            max(0, first_guard_marker - 3600): first_guard_marker + 200
         ]
         for artifact_name, artifact_digest in CD1_EXISTING_FACTORY_HASHES.items():
             self.assertIn(artifact_name, artifact_guard)

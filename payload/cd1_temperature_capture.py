@@ -10,7 +10,11 @@ topic.  Both sources keep only their latest complete 16-joint sample.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import fcntl
 import math
+import select
 import socket
 import struct
 import time
@@ -19,6 +23,9 @@ from typing import Any
 
 JOINT_COUNT = 16
 ETH_P_ALL = 0x0003
+VENDOR_RECV_FLAGS = -0x80000000
+SIOCGIFHWADDR = 0x8927
+SO_ATTACH_FILTER = 26
 FEEDBACK_COMMAND = 0x8921
 FEEDBACK_DATA_OFFSET = 24
 FEEDBACK_PREFIX_SIZE = 40
@@ -27,6 +34,108 @@ FEEDBACK_UNIT_OFFSET = FEEDBACK_DATA_OFFSET + FEEDBACK_PREFIX_SIZE
 MINIMUM_FEEDBACK_DATA_SIZE = FEEDBACK_PREFIX_SIZE + JOINT_COUNT * JOINT_UNIT_SIZE
 JOINT_UNIT = struct.Struct("<BBBBfffhhHH")
 RAW_TEMPERATURE_SCALE = 0.01
+
+
+class SockaddrLl(ctypes.Structure):
+    _fields_ = (
+        ("sll_family", ctypes.c_ushort),
+        ("sll_protocol", ctypes.c_ushort),
+        ("sll_ifindex", ctypes.c_int),
+        ("sll_hatype", ctypes.c_ushort),
+        ("sll_pkttype", ctypes.c_ubyte),
+        ("sll_halen", ctypes.c_ubyte),
+        ("sll_addr", ctypes.c_ubyte * 8),
+    )
+
+
+class SockFilter(ctypes.Structure):
+    _fields_ = (
+        ("code", ctypes.c_ushort),
+        ("jt", ctypes.c_ubyte),
+        ("jf", ctypes.c_ubyte),
+        ("k", ctypes.c_uint32),
+    )
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = (
+        ("length", ctypes.c_ushort),
+        ("filters", ctypes.POINTER(SockFilter)),
+    )
+
+
+LIBC = ctypes.CDLL(None, use_errno=True)
+LIBC.recvfrom.argtypes = (
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_int,
+    ctypes.POINTER(SockaddrLl),
+    ctypes.POINTER(ctypes.c_uint32),
+)
+LIBC.recvfrom.restype = ctypes.c_ssize_t
+LIBC.setsockopt.argtypes = (
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+)
+LIBC.setsockopt.restype = ctypes.c_int
+
+
+def attach_feedback_filter(descriptor: socket.socket) -> object:
+    instructions = (SockFilter * 6)(
+        SockFilter(0x20, 0, 0, 12),
+        SockFilter(0x15, 0, 3, 0x44524452),
+        SockFilter(0x28, 0, 0, 18),
+        SockFilter(0x15, 0, 1, 0x2189),
+        SockFilter(0x06, 0, 0, 2048),
+        SockFilter(0x06, 0, 0, 0),
+    )
+    program = SockFprog(len(instructions), instructions)
+    if LIBC.setsockopt(
+        descriptor.fileno(),
+        socket.SOL_SOCKET,
+        SO_ATTACH_FILTER,
+        ctypes.byref(program),
+        ctypes.sizeof(program),
+    ) != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, "attach ECAN temperature filter failed")
+    return instructions
+
+
+def receive_vendor_frame(
+    descriptor: socket.socket,
+    *,
+    interface_index: int,
+    source_mac: bytes,
+) -> bytes:
+    address = SockaddrLl()
+    address.sll_family = socket.AF_PACKET
+    address.sll_ifindex = interface_index
+    address.sll_halen = len(source_mac)
+    for index, value in enumerate(source_mac):
+        address.sll_addr[index] = value
+    address_size = ctypes.c_uint32(ctypes.sizeof(address))
+    storage = ctypes.create_string_buffer(2048)
+    received = LIBC.recvfrom(
+        descriptor.fileno(),
+        storage,
+        len(storage),
+        VENDOR_RECV_FLAGS,
+        ctypes.byref(address),
+        ctypes.byref(address_size),
+    )
+    if received < 0:
+        error_number = ctypes.get_errno()
+        if error_number in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise BlockingIOError(error_number, "vendor ECAN queue is empty")
+        raise OSError(error_number, "vendor ECAN recvfrom failed")
+    if received > len(storage):
+        return b""
+    return storage.raw[:received]
 
 
 class TemperatureState:
@@ -109,23 +218,72 @@ def parse_raw_temperature_frame(
 
 class RawEcanTemperatureReader:
     def __init__(self, interface: str = "eth1") -> None:
-        self.socket = socket.socket(
+        self.interface = interface
+        self.interface_index = socket.if_nametoindex(interface)
+        self.socket: socket.socket
+        self._feedback_filter: object
+        self.source_mac = b""
+        self.state = TemperatureState()
+        self.packets = 0
+        self.feedback_candidates = 0
+        self.receive_errors = 0
+        self.socket_reopens = 0
+        self._next_reopen_at = 0.0
+        self._open_socket()
+
+    def _open_socket(self) -> None:
+        descriptor = socket.socket(
             socket.AF_PACKET,
             socket.SOCK_RAW,
             socket.htons(ETH_P_ALL),
         )
-        self.socket.bind((interface, 0))
-        self.socket.setblocking(False)
-        self.state = TemperatureState()
-        self.packets = 0
-        self.feedback_candidates = 0
+        descriptor.setblocking(False)
+        interface_request = struct.pack(
+            "256s",
+            self.interface.encode("ascii")[:15],
+        )
+        interface_response = fcntl.ioctl(
+            descriptor.fileno(),
+            SIOCGIFHWADDR,
+            interface_request,
+        )
+        self.source_mac = interface_response[18:24]
+        feedback_filter = attach_feedback_filter(descriptor)
+        self.socket = descriptor
+        self._feedback_filter = feedback_filter
+        self.socket_reopens += 1
+        # The vendor kernel provides the current ECAN receive batch to a new
+        # compatible socket but does not continuously clone later batches to
+        # a second observer. Reopening remains receive-only and gives the PC a
+        # fresh snapshot without sending init, handshake, or motion frames.
+        self._next_reopen_at = time.monotonic() + 0.18
+
+    def _reopen_if_due(self) -> None:
+        if time.monotonic() < self._next_reopen_at:
+            return
+        old_socket = self.socket
+        old_filter = self._feedback_filter
+        self._open_socket()
+        old_socket.close()
+        del old_filter
 
     def poll(self, maximum_packets: int = 64) -> None:
+        self._reopen_if_due()
         for _ in range(maximum_packets):
+            readable, _, _ = select.select([self.socket], [], [], 0.0)
+            if not readable:
+                break
             try:
-                frame = self.socket.recv(2048)
+                frame = receive_vendor_frame(
+                    self.socket,
+                    interface_index=self.interface_index,
+                    source_mac=self.source_mac,
+                )
             except BlockingIOError:
                 break
+            except OSError:
+                self.receive_errors += 1
+                continue
             self.packets += 1
             if (
                 len(frame) >= 20
@@ -139,6 +297,7 @@ class RawEcanTemperatureReader:
 
     def close(self) -> None:
         self.socket.close()
+        del self._feedback_filter
 
 
 def create_ros_capture(topic: str) -> tuple[Any, Any, TemperatureState]:
@@ -289,6 +448,10 @@ def main() -> int:
                 print(
                     f"TEMP_WAITING raw_packets={raw_packets} "
                     f"raw_candidates={raw_candidates} raw_frames={raw_frames} "
+                    f"raw_receive_errors="
+                    f"{raw_reader.receive_errors if raw_reader is not None else 0} "
+                    f"raw_socket_reopens="
+                    f"{raw_reader.socket_reopens if raw_reader is not None else 0} "
                     f"ros_frames={ros_frames}",
                     flush=True,
                 )
